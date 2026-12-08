@@ -9,6 +9,7 @@ MODULES+=			maxgradesurvey.py
 MODULES+=			conjunctavgsurvey.py
 MODULES+=			tilkryLAB1.py
 MODULES+=			datorprov.py
+MODULES+=			exam.py
 MODULES+=			participation.py
 
 .PHONY: all
@@ -21,6 +22,7 @@ all: maxgradesurvey.tex
 all: conjunctavgsurvey.tex
 all: tilkryLAB1.tex
 all: datorprov.tex
+all: exam.tex
 all: participation.tex
 all: ${MODULES}
 
@@ -32,6 +34,7 @@ grades.tex: maxgradesurvey.tex
 grades.tex: conjunctavgsurvey.tex
 grades.tex: tilkryLAB1.tex
 grades.tex: datorprov.tex
+grades.tex: exam.tex
 grades.tex: participation.tex
 
 __init__.py: init.py
