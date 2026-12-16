@@ -120,6 +120,7 @@ from canvaslms.grades.conjunctavg import (a2e_average, normalize_grade,
 from canvaslms.grades.maxgradesurvey import is_survey, survey_completed
 from canvaslms.cli import results
 from canvaslms.grades import UnknownGradeError
+from canvaslms.grades.gradealiases import pass_fail_verdict
 from canvasapi.exceptions import ResourceDoesNotExist
 
 <<helper functions>>
@@ -333,8 +334,10 @@ def missing_assignments(assignments_list, users_list,
   """
   Returns missing assignments for conjunctive average with surveys.
 
-  Surveys are missing when uncompleted; other assignments when they
-  lack a passing grade (A-E, P or complete). Raises UnknownGradeError, as
+  A survey with a known grade (A-F, P, P+, complete, Fx, incomplete,
+  must fix) is missing when that grade fails, any other survey when it
+  is uncompleted; other assignments when they lack a passing grade
+  (A-E, P or complete). Raises UnknownGradeError, as
   `summarize` does, for a grade that is neither passing nor F.
   """
   import re
@@ -342,7 +345,7 @@ def missing_assignments(assignments_list, users_list,
   surveys = [a for a in assignments_list if is_survey(a)]
   graded = [a for a in assignments_list if not is_survey(a)]
 
-  <<yield each user's uncompleted surveys>>
+  <<yield each user's failed surveys>>
 
   <<delegate graded assignments to the shared implementation>>
 @
@@ -350,7 +353,19 @@ def missing_assignments(assignments_list, users_list,
 The survey loop must apply the [[optional_assignments]] filter itself,
 since those assignments never reach the shared implementation that
 normally applies it.
-<<yield each user's uncompleted surveys>>=
+
+A survey is not graded, so completion is all the loop usually has to go on.
+But [[summarize]] reads a grade a teacher did set before it looks at
+completion (\cref{conjunctavgsurvey}): a survey graded [[F]] fails the
+group even if the student completed it, and one graded [[P]] passes even if
+the student did not.
+The report must judge such a survey the same way, or it says nothing about
+the very assignment that failed the group (issue~669).
+So a survey whose grade is a known one, A--F, [[P]] or one of its aliases,
+counts like any other mandatory assignment, by the verdict of
+\cref{pass-fail-verdict}; any other grade---the points Canvas gives a
+completed survey, or no grade at all---leaves the question to completion.
+<<yield each user's failed surveys>>=
 for user in users_list:
   for assignment in surveys:
     if optional_assignments:
@@ -363,8 +378,33 @@ for user in users_list:
     except ResourceDoesNotExist:
       submission = None
 
-    if not survey_completed(submission):
+    verdict = known_grade_verdict(submission)
+    if verdict == "F":
+      yield user, assignment, "not a passing grade (F)"
+    elif verdict is None and not survey_completed(submission):
       yield user, assignment, "mandatory survey not completed"
+@
+
+The verdict on a survey's grade must not count a missing grade as an [[F]],
+as [[pass_fail_verdict]] does for a mandatory assignment: on a survey it
+means only that nobody graded it.
+Nor may it refuse a grade it cannot read, since a points grade is what a
+survey normally carries.
+Both mean that the grade has nothing to say, so the helper answers
+[[None]] for them.
+<<helper functions>>=
+def known_grade_verdict(submission):
+  """Return P or F if the submission has a known grade, else None.
+
+  A known grade is one on an A-F or P/F scale, aliases included. A
+  missing submission, a missing grade or any other grade gives None.
+  """
+  if submission is None or submission.grade is None:
+    return None
+  try:
+    return pass_fail_verdict(submission.grade)
+  except UnknownGradeError:
+    return None
 @
 
 The letter-graded assignments keep the conjunctive rule from
@@ -418,6 +458,84 @@ class TestMissingSurveys:
         assert len(missing) == 1
         assert missing[0][1] is survey
         assert missing[0][2] == "mandatory survey not completed"
+@
+
+A survey that carries a known grade is judged by that grade in the report
+too, as it is in the summary, whether the student completed it or not: next
+to a passed exam, the report lists the survey exactly when the summary fails
+the group.
+Its grade comes from the shared table of what each grade means
+(\cref{grade-verdicts}).
+Any other grade on a survey, a score of the kind the table lists as refused,
+is no reason to refuse here: the survey is judged by completion, on both
+paths.
+An optional survey stays out of the report, failing grade or not.
+<<test functions>>=
+class TestGradedSurveys:
+    """Test that --missing judges a graded survey as the summary does."""
+
+    def survey(self, grade, completed):
+        survey = SimpleNamespace(name="Survey", grading_type="points")
+        survey.get_submission = Mock(
+            return_value=SimpleNamespace(
+                grade=grade,
+                submitted_at="2026-01-10T10:00:00Z" if completed else None,
+                graded_at=None,
+                submission_history=[],
+            )
+        )
+        return survey
+
+    def passed_exam(self):
+        exam = SimpleNamespace(name="Exam", grading_type="letter_grade")
+        exam.get_submission = Mock(
+            return_value=SimpleNamespace(
+                grade="P",
+                submitted_at="2026-01-09T10:00:00Z",
+                graded_at=None,
+                submission_history=[],
+            )
+        )
+        return exam
+
+    @pytest.mark.parametrize("completed", [True, False])
+    def test_known_grade_counts_on_both_paths(self, graded_verdict,
+                                              completed):
+        grade, verdict = graded_verdict
+        user = SimpleNamespace(id=1)
+        survey = self.survey(grade, completed)
+
+        group = [self.passed_exam(), survey]
+        summary, _, _ = summarize(user, group)
+        missing = list(missing_assignments(group, [user]))
+
+        assert (summary == "F") == (verdict == "F")
+        if verdict == "F":
+            assert missing == [(user, survey, "not a passing grade (F)")]
+        else:
+            assert missing == []
+
+    @pytest.mark.parametrize("completed", [True, False])
+    def test_other_grade_leaves_completion_to_decide(self, refused_grade,
+                                                     completed):
+        user = SimpleNamespace(id=1)
+        survey = self.survey(refused_grade, completed)
+
+        group = [self.passed_exam(), survey]
+        summary, _, _ = summarize(user, group)
+        missing = list(missing_assignments(group, [user]))
+
+        assert summary == ("P" if completed else "F")
+        assert bool(missing) == (not completed)
+
+    def test_optional_survey_never_missing(self, failing_grade):
+        user = SimpleNamespace(id=1)
+        survey = self.survey(failing_grade, completed=True)
+
+        missing = list(missing_assignments(
+            [survey], [user], optional_assignments=["Survey"]))
+
+        assert missing == []
 @
 
 A points grade on a letter-graded assignment is refused by [[summarize]]
