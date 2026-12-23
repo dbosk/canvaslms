@@ -100,21 +100,36 @@ refuses what cannot be done; [[write_rubric_change]] does it.
 The rubric can only be written once its assignment exists, that is, last.
 Without the first phase, a mistyped rubric title would be found out when
 half of the file had already been written.
+
+Two interfaces use them: the files of [[assignments edit]], and the command
+[[rubrics]] (\cref{sec:rubrics-command}), which works on a rubric for all the
+assignments that share it.
 <<[[rubrics.py]]>>=
 """Create, edit, attach and detach the rubrics of assignments."""
 
+import argparse
+import csv
 import dataclasses
+import functools
 import html
 import logging
 import math
 import re
+import subprocess
+import sys
 import types
 
 import canvasapi.canvas_object
 import canvasapi.paginated_list
+import requests
+import yaml
+from canvasapi.exceptions import CanvasException, ResourceDoesNotExist
 from canvasapi.util import combine_kwargs
 
+import canvaslms.cli
 import canvaslms.cli.content
+import canvaslms.cli.courses as courses
+import canvaslms.cli.utils as utils
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +140,12 @@ logger = logging.getLogger(__name__)
 The tests use real [[canvasapi]] objects against the fake Canvas.
 <<test [[rubrics.py]]>>=
 """Tests for writing rubrics."""
+import argparse
+import re
+from unittest.mock import patch
+
 import pytest
+from canvasapi.exceptions import CanvasException
 
 from canvaslms.cli.rubrics import *
 
@@ -156,6 +176,11 @@ The text of its link is in the user's language, so we accept any text there.
 A criterion that is aligned with a learning outcome is the exception.
 It shows the description of the outcome, which is real HTML and not ours to
 write, so we leave it as it is.
+
+The criteria come from the assignments API or the rubrics API.
+The latter adds keys of its own, and has another name for the ID of the outcome.
+A file has the keys of the assignments API whichever it was made from, so that
+its criteria can be moved between an assignment file and a rubric file.
 <<constants>>=
 QUOTE_BOX = re.compile(
     r"<div class='quoted_text_holder'>"
@@ -175,11 +200,18 @@ def export_criteria(rubric):
   """
   if not rubric:
     return None
-  return [{**criterion, "ratings": criterion.get("ratings") or [],
-           "long_description": criterion.get("long_description")
-                               if is_outcome(criterion) else
-                               plain_text(criterion.get("long_description"))}
-          for criterion in rubric]
+  exported = []
+  for criterion in rubric:
+    new = {key: criterion[key] for key in CRITERION_KEYS if key in criterion}
+    if criterion.get("learning_outcome_id"):
+      new["outcome_id"] = criterion["learning_outcome_id"]
+    if not is_outcome(criterion):
+      new["long_description"] = plain_text(criterion.get("long_description"))
+    new["ratings"] = [
+        {key: rating[key] for key in RATING_KEYS if key in rating}
+        for rating in criterion.get("ratings") or []]
+    exported.append(new)
+  return exported
 
 def is_outcome(criterion):
   """Tell whether `criterion` is aligned with a learning outcome."""
@@ -247,6 +279,18 @@ def test_outcome_description_is_left_as_html():
   outcome = {"id": "_1", "outcome_id": 7, "long_description": "<p>a</p>",
              "ratings": []}
   assert export_criteria([outcome]) == [outcome]
+
+def test_both_apis_give_the_same_file(rubric_server):
+  lab = rubric_server.add_assignment("Lab 1")
+  number = rubric_server.add_rubric("Labs", [criterion("A")], lab)
+  assignment = rubric_server.course.get_assignment(lab)
+  rubric = fetch_rubric(rubric_server.course, number)
+  assert rubric["data"] != assignment.rubric
+  assert export_criteria(rubric["data"]) == export_criteria(assignment.rubric)
+
+def test_outcome_has_the_name_of_the_assignments_api():
+  assert export_criteria([{"id": "_1", "learning_outcome_id": 7}]) == [
+      {"id": "_1", "outcome_id": 7, "ratings": []}]
 
 def test_exported_settings_are_the_writable_ones():
   assert export_settings({"id": 3, "title": "Lab", "points_possible": 1.0,
@@ -707,14 +751,22 @@ def attached_rubric(course, assignment):
   fresh = request(course, "GET", f"assignments/{assignment.id}")
   if not fresh.get("rubric_settings"):
     return None, None
-  rubric = request(course, "GET",
-                   f"rubrics/{fresh['rubric_settings']['id']}",
-                   include=["assignment_associations"])
+  rubric = fetch_rubric(course, fresh["rubric_settings"]["id"])
   for association in grading_associations(rubric):
     if association["association_id"] == assignment.id:
       return rubric, association
   raise ValueError(f"cannot find how the rubric '{rubric['title']}' is "
                    f"attached to '{assignment.name}'")
+
+def fetch_rubric(course, number):
+  """Return the rubric with ID `number`, with all its `associations`."""
+  try:
+    return request(course, "GET", f"rubrics/{number}",
+                   include=["associations"])
+  except ResourceDoesNotExist as e:
+    raise ValueError(f"Canvas cannot show the rubric {number}, which it does "
+                     f"for a rubric that is not used any more. Attach it to "
+                     f"an assignment to use it again") from e
 
 def grading_associations(rubric):
   """Return the associations that attach `rubric` to assignments."""
@@ -763,12 +815,13 @@ class RubricChange:
   association: dict = None
   shared_with: int = 0
 
-def plan_rubric_change(course, assignment, attributes):
+def plan_rubric_change(course, assignment, attributes, force=False):
   """Return the `RubricChange` that `attributes` ask for, None if nothing.
 
   `attributes` is front matter that `validate_rubric` has accepted, and
   `assignment` is None if it is yet to be created. Reads from Canvas but
-  writes nothing. Raises ValueError for a change that cannot be made.
+  writes nothing. Raises ValueError for a change that cannot be made. With
+  `force`, a rubric with assessments may be removed, but not replaced.
   """
   spec = attributes.get("rubric")
   settings = {key: value for key, value
@@ -806,7 +859,8 @@ spec = None
 <<plan to detach the rubric>>=
 if rubric is None:
   return None
-refuse_if_assessed(course, assignment, rubric, association)
+if not force:
+  refuse_if_assessed(course, assignment, rubric, association)
 return RubricChange("detach", rubric_id=rubric["id"],
                     association=association)
 @
@@ -826,8 +880,8 @@ def refuse_if_assessed(course, assignment, rubric, association):
     raise ValueError(
         f"'{assignment.name}' has {count} assessment(s) made with the rubric "
         f"'{rubric['title']}', which would be lost if it were removed or "
-        f"replaced by another. Edit its criteria instead, or remove it in "
-        f"Canvas first")
+        f"replaced by another. Edit its criteria instead, or remove it with "
+        f"'canvaslms rubrics detach --force' first")
 @
 
 Editing in place keeps the assessments, but only for the criteria that remain
@@ -978,32 +1032,47 @@ if rubric is None:
   refuse_contradicting_points(criteria)
   return RubricChange("write", settings, criteria)
 
-current = {**{key: rubric.get(key) or False for key in RUBRIC_OWN_SETTINGS},
-           **association_flags(association)}
-if "title" in settings and same_title(settings["title"], current["title"]):
-  settings["title"] = current["title"]
-known = rubric["data"]
-present = prepare_criteria(export_criteria(known), known)
-criteria = present if spec is None else prepare_criteria(spec, known)
-changed = {key for key, value in settings.items() if current[key] != value}
-if comparable(criteria) == comparable(present):
-  if not changed:
-    return None
-  if not changed.intersection(RUBRIC_OWN_SETTINGS):
-    return RubricChange("flags", settings, association=association)
-
-refuse_contradicting_points(criteria)
-settings.setdefault("title", current["title"])
+change = plan_rubric_edit(rubric, association, settings, spec)
+if change is None or change.action == "flags":
+  return change
 if rubric["context_type"] == "Course" and rubric["context_id"] != course.id:
   refuse_if_assessed(course, assignment, rubric, association)
-  own = {key: current[key] for key in RUBRIC_OWN_SETTINGS}
   return RubricChange(
-      "write", {**own, **inherit_flags(association, settings)},
-      prepare_criteria(spec or present))
+      "write", {**own_settings(rubric),
+                **inherit_flags(association, change.settings)},
+      prepare_criteria(spec or export_criteria(rubric["data"])))
 refuse_if_criteria_lose_assessments(course, assignment, rubric, association,
-                                    criteria)
-return RubricChange("write", settings, criteria, rubric["id"], association,
-                    len(grading_associations(rubric)) - 1)
+                                    change.criteria)
+return change
+<<functions>>=
+def plan_rubric_edit(rubric, association, settings, spec):
+  """Return the `RubricChange` that edits `rubric`, None if nothing changes.
+
+  `association` is what the change is written through, and `spec` the
+  criteria, or None to keep those the rubric has. Raises ValueError if Canvas
+  would change the criteria.
+  """
+  settings = dict(settings)
+  current = {**own_settings(rubric), **association_flags(association)}
+  if "title" in settings and same_title(settings["title"], current["title"]):
+    settings["title"] = current["title"]
+  known = rubric["data"]
+  present = prepare_criteria(export_criteria(known), known)
+  criteria = present if spec is None else prepare_criteria(spec, known)
+  changed = {key for key, value in settings.items() if current[key] != value}
+  if comparable(criteria) == comparable(present):
+    if not changed:
+      return None
+    if not changed.intersection(RUBRIC_OWN_SETTINGS):
+      return RubricChange("flags", settings, association=association)
+  refuse_contradicting_points(criteria)
+  settings.setdefault("title", current["title"])
+  return RubricChange("write", settings, criteria, rubric["id"], association,
+                      len(grading_associations(rubric)) - 1)
+
+def own_settings(rubric):
+  """Return the settings that belong to `rubric` itself."""
+  return {key: rubric.get(key) or False for key in RUBRIC_OWN_SETTINGS}
 @
 
 
@@ -1020,7 +1089,10 @@ That is what the flags of a criterion need, but the other flags are true only
 as [[1]], and take [[true]] for false.
 <<functions>>=
 def rubric_form(change, target):
-  """Return the form fields that write `change` for assignment `target`."""
+  """Return the form fields that write `change`, attached to `target`.
+
+  `target` is from `assignment_target` or `course_target`.
+  """
   settings = change.settings
   rubric = {"title": settings["title"], "criteria": {
       str(i): {**criterion, "ratings": dict(enumerate(criterion["ratings"]))}
@@ -1034,9 +1106,13 @@ def rubric_form(change, target):
   return form
 
 def association_form(settings, target):
-  """Return the fields that attach a rubric to the assignment `target`."""
-  return {"association_id": target, "association_type": "Assignment",
-          "purpose": "grading", **flag_form(settings, ASSOCIATION_FLAGS)}
+  """Return the fields that attach a rubric to `target`."""
+  return {**target, **flag_form(settings, ASSOCIATION_FLAGS)}
+
+def assignment_target(assignment):
+  """Return the fields of an association that attaches to `assignment`."""
+  return {"association_id": assignment.id, "association_type": "Assignment",
+          "purpose": "grading"}
 
 def flag_form(settings, names):
   """Return the form fields for those flags in `names` that are set."""
@@ -1069,7 +1145,7 @@ def write_rubric_change(course, assignment, change, keep_points=True):
   elif change.action == "attach":
     request(course, "POST", "rubric_associations", rubric_association={
         "rubric_id": change.rubric_id,
-        **association_form(change.settings, assignment.id)})
+        **association_form(change.settings, assignment_target(assignment))})
   elif change.action == "flags":
     request(course, "PUT", f"rubric_associations/{change.association['id']}",
             rubric_association=flag_form(change.settings, ASSOCIATION_FLAGS))
@@ -1093,21 +1169,26 @@ The last assignment left with a rubric that was shared gets a copy as well,
 and then there is nobody to share with.
 <<write the criteria and settings of [[change]]>>=
 change.settings.setdefault("title", assignment.name)
-form = rubric_form(change, assignment.id)
-if keep_points:
-  form["skip_updating_points_possible"] = "true"
-if change.rubric_id is None:
-  answer = request(course, "POST", "rubrics", **form)
-else:
-  answer = request(course, "PUT", f"rubrics/{change.rubric_id}", **form)
-  if answer["rubric"]["id"] != change.rubric_id:
-    reason = (f"is shared with {change.shared_with} other assignment(s), "
-              f"which keep it unchanged" if change.shared_with else
-              "is locked, since other assignments have used it")
-    logger.warning(
-        f"The rubric '{change.settings['title']}' {reason}; "
-        f"'{assignment.name}' now has a rubric of its own, "
-        f"'{answer['rubric']['title']}'")
+written = send_rubric(course, change, assignment_target(assignment),
+                      keep_points)
+if change.rubric_id and written["id"] != change.rubric_id:
+  reason = (f"is shared with {change.shared_with} other assignment(s), "
+            f"which keep it unchanged" if change.shared_with else
+            "is locked, since other assignments have used it")
+  logger.warning(
+      f"The rubric '{change.settings['title']}' {reason}; "
+      f"'{assignment.name}' now has a rubric of its own, "
+      f"'{written['title']}'")
+<<functions>>=
+def send_rubric(course, change, target, keep_points=True):
+  """Create or update the rubric of `change` and return what Canvas made."""
+  form = rubric_form(change, target)
+  if keep_points:
+    form["skip_updating_points_possible"] = "true"
+  if change.rubric_id is None:
+    return request(course, "POST", "rubrics", **form)["rubric"]
+  return request(course, "PUT", f"rubrics/{change.rubric_id}",
+                 **form)["rubric"]
 @
 
 The assignment object is the one in the cache, so it must learn what
@@ -1591,4 +1672,939 @@ def test_assessments_of_other_assignments_do_not_matter(rubric_server, kind):
   change_rubric(rubric_server, one, rubric=[])
   assert rubric_server.rubric_of(one) is None
   assert len(rubric_server.assessments) == 1
+@
+
+
+\section{The [[rubrics]] command}
+\label{sec:rubrics-command}
+
+Assignment files suit a rubric that belongs to one assignment.
+A rubric shared by all labs of a course has no such home: written in every lab
+file it would be changed in one of them and copied (\cref{rubric-copies}).
+The [[rubrics]] command works on the rubric itself.
+\begin{minted}{bash}
+canvaslms rubrics edit -c tilkry27 -f labs.yaml --create
+canvaslms rubrics attach -c tilkry27 -R "^Lab presentation$" -a "^Lab"
+canvaslms rubrics edit -c tilkry27 -R "^Lab presentation$"
+\end{minted}
+
+[[list]] and [[view]] read, [[edit]] changes a rubric for every assignment
+that uses it, [[attach]] and [[detach]] connect it to assignments, and
+[[delete]] removes it.
+All of them write through the functions above, so an assignment is treated
+the same whether its rubric is named in its file or on the command line.
+<<functions>>=
+def add_command(subp):
+  """Add the `rubrics` command to the argparse subparsers `subp`."""
+  from canvaslms.cli.assignments import add_assignment_option
+  parser = subp.add_parser("rubrics",
+      help="Work with the rubrics of a course",
+      description="Lists, shows, creates, edits, attaches, detaches and "
+                  "deletes rubrics. To grade with a rubric, see "
+                  "'canvaslms grade'; a rubric can also be written in the "
+                  "file of its assignment, see 'canvaslms assignments edit'.")
+  commands = parser.add_subparsers(dest="rubrics_command", required=True,
+                                   help="Available rubric commands")
+  <<add rubrics subcommands to [[commands]]>>
+@
+
+The commands need the assignments module, which imports this one to write the
+rubric of a file.
+We therefore import it when it is needed, as [[modules add-item]] does.
+
+
+\subsection{Selecting rubrics}
+
+A rubric is named by its title or ID, or by an assignment that uses it.
+The second way saves looking up the title of \enquote{the rubric of Lab 1}.
+<<functions>>=
+def add_rubric_option(parser, required=False):
+  """Add -R/--rubric, which selects rubrics by title or ID."""
+  parser.add_argument("-R", "--rubric", metavar="REGEX", required=required,
+      help="Regex matching the title or Canvas ID of the rubric")
+
+def selected_rubrics(canvas, args):
+  """Return (course, rubric) for the rubrics that -R, or -a, -A, -M select.
+
+  The rubrics are as `fetch_rubric` returns them. Raises EmptyListError if
+  there are none.
+  """
+  import canvaslms.cli.assignments as assignments
+  by_assignment = args.assignment or args.assignment_group or args.module
+  if args.rubric and by_assignment:
+    raise ValueError("select the rubric either with -R or with an "
+                     "assignment, not both")
+  if args.rubric:
+    found = [(course, rubric.id)
+             for course in courses.process_course_option(canvas, args)
+             for rubric in matching_rubrics(course, args.rubric)]
+  elif by_assignment:
+    found = [(assignment.course, rubric["id"])
+             for assignment in assignments.process_assignment_option(
+                 canvas, args)
+             for rubric, _ in [attached_rubric(assignment.course, assignment)]
+             if rubric]
+  else:
+    raise ValueError("select a rubric with -R, or with an assignment that "
+                     "uses it (-a, -A or -M)")
+  if not found:
+    raise canvaslms.cli.EmptyListError("No rubrics match")
+  unique = {(course.id, number): course for course, number in found}
+  return [(course, fetch_rubric(course, number))
+          for (_, number), course in unique.items()]
+
+def matching_rubrics(course, regex):
+  """Return the rubrics of `course` whose title or ID matches `regex`."""
+  try:
+    pattern = re.compile(regex)
+  except re.error as e:
+    raise ValueError(f"invalid regex '{regex}': {e}") from e
+  return [rubric for rubric in course.get_rubrics()
+          if pattern.search(rubric.title or "")
+          or pattern.search(str(rubric.id))]
+@
+
+Every command can meet something it must refuse, which the functions above
+report as a [[ValueError]].
+The user should see the message, not a traceback, so each command is wrapped
+in the same way.
+<<functions>>=
+def reports_errors(command):
+  """Decorate `command` to end with the message of a ValueError."""
+  @functools.wraps(command)
+  def reporting(config, canvas, args):
+    try:
+      command(config, canvas, args)
+    except ValueError as e:
+      canvaslms.cli.err(1, str(e))
+  return reporting
+@
+
+
+\subsection{Listing rubrics}
+
+The listing has one rubric per line: course, title, points, number of criteria
+and ID.
+It leaves out the assignments, which Canvas only tells for one rubric at a
+time; [[rubrics view]] shows them.
+<<functions>>=
+@reports_errors
+def rubrics_list_command(config, canvas, args):
+  """List the rubrics of the matching courses."""
+  output = csv.writer(sys.stdout, delimiter=args.delimiter)
+  for course in courses.process_course_option(canvas, args):
+    for rubric in matching_rubrics(course, args.regex):
+      output.writerow([course.course_code, rubric.title,
+                       rubric.points_possible, len(rubric.data or []),
+                       rubric.id])
+<<add rubrics subcommands to [[commands]]>>=
+list_parser = commands.add_parser("list",
+    help="List the rubrics of a course",
+    description="Lists rubrics. Output: course, title, points, number of "
+                "criteria, Canvas ID.")
+list_parser.set_defaults(func=rubrics_list_command)
+list_parser.add_argument("regex", nargs="?", default=".*",
+    help="Regex matching the title or Canvas ID, default: '.*'")
+courses.add_course_option(list_parser, required=True)
+@
+
+
+\subsection{The rubric file, and [[rubrics view]]}
+\label{sec:rubric-file}
+
+A rubric file has no body, so it is plain YAML rather than Markdown with front
+matter.
+The criteria are written as in an assignment file:
+\begin{minted}{yaml}
+title: Lab presentation
+free_form_criterion_comments: false
+criteria:
+- description: Can explain the solution
+  ratings:
+  - {description: Pass, points: 0.25}
+  - {description: Fail, points: 0}
+\end{minted}
+The settings [[hide_points]], [[hide_score_total]] and
+[[use_rubric_for_grading]] are missing on purpose.
+They belong to each assignment's use of the rubric, not to the rubric.
+
+A file may also have a [[regex]], with the same meaning as in the other files:
+it names the rubric to edit, so that the title can be changed.
+
+We write letters such as \enquote{å} as they are: the file is for a person to
+edit.
+<<constants>>=
+RUBRIC_FILE_KEYS = ("regex", "criteria") + RUBRIC_OWN_SETTINGS
+<<functions>>=
+def rubric_to_text(rubric):
+  """Return the contents of a file for `rubric`, the API's dictionary."""
+  return yaml.safe_dump(
+      {**own_settings(rubric),
+       "criteria": export_criteria(rubric["data"])},
+      sort_keys=False, allow_unicode=True)
+
+def rubric_from_text(text):
+  """Return the settings, criteria and regex of a rubric file's contents.
+
+  Raises ValueError, naming every mistake, if the file is not valid.
+  """
+  try:
+    found = yaml.safe_load(text)
+  except yaml.YAMLError as e:
+    raise ValueError(f"not valid YAML: {e}") from e
+  if not isinstance(found, dict):
+    raise ValueError("a rubric file must have the keys title and criteria")
+  errors = [f"unknown key '{key}'" for key in found
+            if key not in RUBRIC_FILE_KEYS]
+  criteria, regex = found.get("criteria"), found.get("regex")
+  if not isinstance(criteria, list) or not criteria:
+    errors.append("criteria: must be a list with at least one criterion")
+    criteria = None
+  if regex is not None and not isinstance(regex, str):
+    errors.append("regex: must be a string")
+  settings = {key: found[key] for key in RUBRIC_OWN_SETTINGS
+              if found.get(key) is not None}
+  errors += validate_rubric({"rubric": criteria, "rubric_settings": settings})
+  if errors:
+    raise ValueError("\n".join(errors))
+  return settings, criteria, regex
+@
+
+[[rubrics view]] prints such a file, with the assignments that use the rubric
+as a comment at the top.
+Several rubrics are separated as YAML documents.
+<<functions>>=
+@reports_errors
+def rubrics_view_command(config, canvas, args):
+  """Print the selected rubrics as rubric files."""
+  print("---\n".join(
+      f"# {course.course_code}, rubric {rubric['id']}, {used_by(course, rubric)}"
+      f"\n{rubric_to_text(rubric)}"
+      for course, rubric in selected_rubrics(canvas, args)), end="")
+
+def used_by(course, rubric):
+  """Return a phrase that names the assignments using `rubric`."""
+  names = [assignment.name for assignment, _ in uses(course, rubric)]
+  return "used by " + (", ".join(names) if names else "no assignment")
+
+def uses(course, rubric):
+  """Return (assignment, association) for the assignments using `rubric`."""
+  return [(course.get_assignment(association["association_id"]), association)
+          for association in grading_associations(rubric)]
+<<add rubrics subcommands to [[commands]]>>=
+view_parser = commands.add_parser("view",
+    help="Show rubrics as files that 'rubrics edit -f' reads",
+    description="Prints the selected rubrics as YAML, in the format that "
+                "'rubrics edit -f' reads, with the assignments that use them "
+                "in a comment.")
+view_parser.set_defaults(func=rubrics_view_command)
+add_rubric_option(view_parser)
+add_assignment_option(view_parser, ungraded=False, required=True)
+@
+
+What is printed must be a file that [[edit]] accepts and finds nothing to
+change in.
+<<test functions>>=
+def run_rubrics(server, *arguments):
+  """Run `canvaslms rubrics` with `arguments` on the server's course."""
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  verb, *rest = arguments
+  args = parser.parse_args(["rubrics", verb, "-c", "SBX101", *rest])
+  args.delimiter = "\t"
+  with patch("canvaslms.cli.courses.process_course_option",
+             return_value=[server.course]):
+    args.func({}, None, args)
+
+def test_list_shows_the_rubrics(rubric_server, capsys):
+  number = rubric_server.add_rubric("Labs", [criterion("A"), criterion("B")])
+  rubric_server.add_rubric("Exam", [criterion("A")])
+  run_rubrics(rubric_server, "list", "^Lab")
+  assert capsys.readouterr().out == f"SBX101\tLabs\t0.5\t2\t{number}\r\n"
+
+@pytest.mark.parametrize("selection", [("-R", "^Labs$"), ("-a", "^Lab 1$")])
+def test_a_viewed_rubric_is_a_file_without_changes(
+    rubric_server, tmp_path, capsys, selection):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric(
+      "Labs", [criterion("Förklara", long_description="a < b\nc")], lab)
+  run_rubrics(rubric_server, "view", *selection)
+  text = capsys.readouterr().out
+  assert "used by Lab 1\n" in text and "Förklara" in text
+  path = tmp_path / "labs.yaml"
+  path.write_text(text)
+  run_rubrics(rubric_server, "edit", "-f", str(path))
+  assert rubric_server.writes == []
+
+@pytest.mark.parametrize("selection, message", [
+    ((), "select a rubric"), (("-R", "A", "-a", "B"), "not both"),
+    (("-R", "("), "invalid regex")])
+def test_a_rubric_must_be_selected(rubric_server, caplog, selection, message):
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "view", *selection)
+  assert message in caplog.text
+
+def test_a_rubric_that_canvas_cannot_show_is_explained(rubric_server, caplog):
+  """A copied rubric without assignments is listed but not shown."""
+  rubric_server.add_rubric("Labs", [criterion("A")])
+  rubric_server.unshown = True
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "view", "-R", "^Labs$")
+  assert "Attach it to an assignment" in caplog.text
+
+@pytest.mark.parametrize("text, message", [
+    ("title: [", "not valid YAML"),
+    ("Labs", "must have the keys"),
+    ("title: Labs", "criteria: must be a list"),
+    ("title: Labs\ncriteria: ^Labs$", "criteria: must be a list"),
+    ("title: Labs\ncriteria: []", "criteria: must be a list"),
+    ("title: Labs\ncriteria: [{description: A}]", "criterion 1"),
+    ("title: Labs\nhide_points: true\ncriteria: []", "'hide_points'"),
+    ("regex: 7\ncriteria: []", "regex: must be a string")])
+def test_mistakes_in_a_rubric_file_are_named(text, message):
+  with pytest.raises(ValueError, match=re.escape(message)):
+    rubric_from_text(text)
+@
+
+
+\subsection{Changing a rubric for all its assignments}
+\label{sec:rubric-edit-shared}
+
+Canvas will not change a rubric that several assignments use
+(\cref{rubric-copies}).
+It will once a single assignment is left, and that is our way in: we detach
+all assignments but one, edit, and attach the others again with the settings
+they had.
+The rubric keeps its ID and title throughout.
+
+Detaching loses the assessments (\cref{rubric-forgets}), so if any of the
+assignments has some, we change nothing at all.
+Making a new rubric for the assignments without assessments would avoid the
+refusal, but then students are assessed by different criteria on assignments
+that the teacher believes share a rubric.
+The teacher can still change one assignment at a time with
+[[assignments edit]], which keeps its assessments and says that it makes a
+copy.
+A rubric with one assignment, or none, needs none of this.
+It is edited in place, and the assessments stay as long as their criteria do.
+<<functions>>=
+def refuse_if_shared_and_assessed(course, rubric):
+  """Raise ValueError if several assignments use `rubric` and any is assessed.
+  """
+  if len(grading_associations(rubric)) < 2:
+    return
+  counts = [(assignment, len(assessed_criteria(course, assignment, rubric,
+                                               association)))
+            for assignment, association in uses(course, rubric)]
+  assessed = [f"'{assignment.name}' ({count})"
+              for assignment, count in counts if count]
+  if assessed:
+    raise ValueError(
+        f"the rubric '{rubric['title']}' is shared, and changing it would "
+        f"lose the assessments made with it: {', '.join(assessed)}. Nothing "
+        f"was changed. To change it for one assignment, which then gets a "
+        f"copy and keeps its assessments, use 'canvaslms assignments edit'")
+@
+
+As for one assignment, finding out what to do is separate from doing it, so
+that the editor below can go back to the text when a change is refused.
+<<functions>>=
+def plan_shared_edit(course, rubric, settings, criteria):
+  """Return the `RubricChange` that edits `rubric` for all its assignments.
+
+  Returns None if there is nothing to change. Raises ValueError if the change
+  must not be made.
+  """
+  if rubric["context_type"] != "Course" or rubric["context_id"] != course.id:
+    raise ValueError(f"the rubric '{rubric['title']}' belongs to another "
+                     f"course or to an account, and must be edited there")
+  used = uses(course, rubric)
+  association = used[0][1] if used else course_association(course, rubric)
+  change = plan_rubric_edit(rubric, association, settings, criteria)
+  if change and used:
+    refuse_if_shared_and_assessed(course, rubric)
+    refuse_if_criteria_lose_assessments(course, used[0][0], rubric,
+                                        association, change.criteria)
+  return change
+@
+
+The points of the assignments are to stay as they are, which means as they are
+in Canvas and not in the cache, so we begin by asking for them.
+
+The assignments we detach must be attached again whatever happens in between,
+hence the [[finally]].
+An assignment counts as detached from before the request: if the connection
+breaks we cannot know whether Canvas carried it out, and attaching a rubric
+that is already attached does no harm.
+If one cannot be attached again we go on with the others, and tell the user
+how to repair the rest.
+<<functions>>=
+def write_shared_edit(course, rubric, change):
+  """Carry out `change`, from `plan_shared_edit`, and say what was done."""
+  if change is None:
+    report(f"The rubric '{rubric['title']}' needs no change")
+    return
+  used = uses(course, rubric)
+  if used:
+    <<edit the rubric of the assignments [[used]]>>
+  else:
+    send_rubric(course, change, course_target(course))
+  report(f"Updated the rubric '{rubric['title']}', {used_by(course, rubric)}")
+
+def report(message):
+  """Tell the user what was done, on standard error."""
+  print(message, file=sys.stderr)
+<<edit the rubric of the assignments [[used]]>>=
+for assignment, _ in used:
+  refresh_rubric(course, assignment)
+detached = []
+try:
+  for assignment, association in used[1:]:
+    detached.append((assignment, association))
+    write_rubric_change(course, assignment, RubricChange(
+        "detach", association=association))
+  write_rubric_change(course, used[0][0], change)
+finally:
+  attach_again(course, rubric, detached)
+<<functions>>=
+def attach_again(course, rubric, detached):
+  """Attach `rubric` to assignments, given with their old associations."""
+  failed = []
+  for assignment, association in detached:
+    try:
+      write_rubric_change(course, assignment, RubricChange(
+          "attach", association_flags(association), rubric_id=rubric["id"]))
+    except (ValueError, CanvasException,
+            requests.exceptions.RequestException) as e:
+      logger.error(f"Could not attach the rubric to '{assignment.name}' "
+                   f"again: {e}")
+      failed.append(str(assignment.id))
+  if failed:
+    raise ValueError(
+        f"some assignments lost the rubric '{rubric['title']}'. Attach it "
+        f"with: canvaslms rubrics attach -c '^{course.id}$' "
+        f"-R '^{rubric['id']}$' -a '^({'|'.join(failed)})$'")
+@
+
+A rubric that no assignment uses exists only because the course lists it,
+through an association of its own.
+That association takes the place of the assignment's in the request.
+<<functions>>=
+def course_association(course, rubric):
+  """Return the association that lists `rubric` in `course`."""
+  for association in rubric.get("associations") or []:
+    if (association["association_type"] == "Course"
+        and association["association_id"] == course.id):
+      return association
+  raise ValueError(f"the rubric '{rubric['title']}' is not used by any "
+                   f"assignment, and not listed in the course either")
+
+def course_target(course):
+  """Return the fields of an association that lists a rubric in `course`."""
+  return {"association_id": course.id, "association_type": "Course",
+          "purpose": "bookmark"}
+@
+
+Let's verify that all assignments get the new version of the same rubric, with
+their settings and points as before.
+<<test functions>>=
+LABS_FILE = """title: Labs
+criteria:
+- description: New
+  ratings:
+  - {description: Pass, points: 0.25}
+  - {description: Fail, points: 0}
+"""
+
+@pytest.fixture
+def labs_file(tmp_path):
+  path = tmp_path / "labs.yaml"
+  path.write_text(LABS_FILE)
+  return str(path)
+
+def shared_rubric(server):
+  """Add three assignments that share a rubric; return them and its ID."""
+  labs = [server.add_assignment(f"Lab {i}", points_possible=2.0)
+          for i in (1, 2, 3)]
+  number = server.add_rubric("Labs", [criterion("Old")], *labs)
+  server.association_of(labs[1]).update(use_for_grading=True,
+                                        hide_score_total=True)
+  server.association_of(labs[2])["hide_points"] = True
+  return labs, number
+
+def test_edit_changes_a_shared_rubric_for_all(rubric_server, labs_file):
+  labs, number = shared_rubric(rubric_server)
+  run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert list(rubric_server.rubrics) == [number]
+  assert rubric_server.rubrics[number]["title"] == "Labs"
+  assert descriptions(rubric_server.rubrics[number]) == ["New"]
+  flags = [[rubric_server.association_of(lab)[flag] for flag in (
+      "use_for_grading", "hide_score_total", "hide_points")] for lab in labs]
+  assert flags == [[False, False, False], [True, True, False],
+                   [False, False, True]]
+  assert [rubric_server.assignments[lab]["points_possible"]
+          for lab in labs] == [2.0, 2.0, 2.0]
+
+def test_cached_assignments_follow_a_shared_edit(rubric_server, labs_file):
+  labs, _ = shared_rubric(rubric_server)
+  cached = [rubric_server.course.get_assignment(lab) for lab in labs]
+  run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert [descriptions({"data": lab.rubric}) for lab in cached] == (
+      [["New"]] * 3)
+
+def test_a_shared_edit_does_not_restore_old_points(rubric_server, labs_file):
+  """The cached assignments may be older than the points in Canvas."""
+  labs, _ = shared_rubric(rubric_server)
+  for lab in labs:
+    rubric_server.course.get_assignment(lab)
+    rubric_server.assignments[lab]["points_possible"] = 3.0
+  run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert [rubric_server.assignments[lab]["points_possible"]
+          for lab in labs] == [3.0] * 3
+
+@pytest.mark.parametrize("assessed", [0, 1])
+def test_a_shared_rubric_with_assessments_is_left_alone(
+    rubric_server, labs_file, caplog, assessed):
+  labs, number = shared_rubric(rubric_server)
+  rubric_server.assess(labs[assessed])
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert f"'Lab {assessed + 1}' (1)" in caplog.text
+  assert rubric_server.writes == []
+
+def test_a_rubric_with_one_assignment_keeps_its_assessments(
+    rubric_server, labs_file, caplog):
+  lab = rubric_server.add_assignment("Lab 1")
+  number = rubric_server.add_rubric("Labs", [criterion("Old")], lab)
+  rubric_server.assess(lab)
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert "assessed on criteria that are not in" in caplog.text
+  assert rubric_server.writes == []
+  with open(labs_file, "a") as file:
+    file.write("- {description: Old, ratings: [{description: P, points: 1}]}")
+  run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert descriptions(rubric_server.rubrics[number]) == ["New", "Old"]
+  assert len(rubric_server.assessments) == 1
+
+def test_a_failed_edit_attaches_the_rubric_again(rubric_server, labs_file):
+  labs, number = shared_rubric(rubric_server)
+  rubric_server.failing = lambda method, path: (
+      method == "PUT" and path.startswith("/rubrics/"))
+  with pytest.raises(CanvasException):
+    run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert [rubric_server.rubric_of(lab)["id"] for lab in labs] == [number] * 3
+  assert descriptions(rubric_server.rubrics[number]) == ["Old"]
+
+@pytest.mark.parametrize("refusal", [
+    None, {"error": True, "messages": ["Nope"]}])
+def test_a_failed_attachment_does_not_stop_the_others(
+    rubric_server, labs_file, caplog, refusal):
+  """Whether Canvas fails or answers with a refusal."""
+  labs, number = shared_rubric(rubric_server)
+  attempts = []
+  def first_attachment(method, path):
+    if path == "/rubric_associations":
+      attempts.append(path)
+      return len(attempts) == 1 and (refusal or True)
+  rubric_server.failing = first_attachment
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert rubric_server.rubric_of(labs[1]) is None
+  assert rubric_server.rubric_of(labs[2])["id"] == number
+  assert f"-R '^{number}$' -a '^({labs[1]})$'" in caplog.text
+
+def test_rubric_of_another_course_must_be_edited_there(rubric_server,
+                                                       labs_file, caplog):
+  rubric_server.add_rubric("Labs", [criterion("Old")], context_id=2)
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert "must be edited there" in caplog.text
+  assert rubric_server.writes == []
+@
+
+
+\subsection{[[rubrics edit]]}
+
+From a file, [[edit]] looks for the rubric by [[-R]] or [[-a]], then by the
+[[regex]] of the file, then by its exact title, as [[assignments edit]] does.
+With [[--create]] a rubric that is not found is created.
+Such a rubric has no assignment yet.
+Canvas deletes a rubric when its last association goes, so we give it one with
+the course, and it then also survives being detached from all assignments.
+<<functions>>=
+@reports_errors
+def rubrics_edit_command(config, canvas, args):
+  """Edit or create rubrics, from a file or in the user's editor."""
+  if args.file:
+    <<edit the rubric of [[args.file]]>>
+  elif args.create:
+    raise ValueError("--create needs a file, given with -f")
+  else:
+    for course, rubric in selected_rubrics(canvas, args):
+      edit_in_editor(course, rubric)
+@
+
+<<edit the rubric of [[args.file]]>>=
+try:
+  with open(args.file, encoding="utf-8") as file:
+    settings, criteria, regex = rubric_from_text(file.read())
+except (OSError, UnicodeDecodeError) as e:
+  raise ValueError(f"cannot read {args.file}: {e}") from e
+if args.assignment or args.assignment_group or args.module:
+  found = selected_rubrics(canvas, args)
+else:
+  regex = args.rubric or regex
+  if regex is None and "title" not in settings:
+    raise ValueError(f"{args.file} has neither title nor regex, so -R or -a "
+                     f"must say which rubric to edit")
+  args.rubric = regex or f"^{re.escape(settings['title'])}$"
+  try:
+    found = selected_rubrics(canvas, args)
+  except canvaslms.cli.EmptyListError:
+    if not args.create:
+      raise ValueError(f"no rubric matches '{args.rubric}'; use --create to "
+                       f"create it") from None
+    <<create the rubric in the selected courses>>
+    return
+if len(found) > 1:
+  titles = ", ".join(f"'{rubric['title']}' ({rubric['id']})"
+                     for _, rubric in found)
+  raise ValueError(f"a file is for one rubric, but these match: {titles}")
+(course, rubric), = found
+write_shared_edit(course, rubric, plan_shared_edit(course, rubric, settings,
+                                                   criteria))
+@
+
+<<create the rubric in the selected courses>>=
+if "title" not in settings:
+  raise ValueError("a new rubric needs a title")
+for course in courses.process_course_option(canvas, args):
+  created = send_rubric(
+      course, RubricChange("write", dict(settings), prepare_criteria(criteria)),
+      course_target(course))
+  report(f"Created the rubric '{created['title']}' in {course.course_code}")
+@
+
+In the editor, the user sees what would change before anything is written, and
+can go back to the editor from there, or after a mistake in the YAML or a
+change that must be refused; the text is never thrown away without asking.
+We refuse a shared rubric with assessments \emph{before} the editor opens,
+since nobody wants to hear that when the work is done.
+<<functions>>=
+def edit_in_editor(course, rubric):
+  """Let the user edit `rubric` in their editor, and write the result."""
+  refuse_if_shared_and_assessed(course, rubric)
+  original = text = (f"# This rubric is {used_by(course, rubric)}\n"
+                     f"{rubric_to_text(rubric)}")
+  while True:
+    try:
+      text = utils.edit_text(text, ".yaml")
+    except (OSError, subprocess.CalledProcessError) as e:
+      raise ValueError(f"the editor failed: {e}") from e
+    answer = utils.show_diff_and_confirm(original, text, rubric["title"])
+    if answer == "discard":
+      return
+    if answer == "accept":
+      try:
+        settings, criteria, _ = rubric_from_text(text)
+        change = plan_shared_edit(course, rubric, settings, criteria)
+      except ValueError as e:
+        logger.error(str(e))
+        if not utils.confirm("Edit again?"):
+          return
+      else:
+        write_shared_edit(course, rubric, change)
+        return
+<<add rubrics subcommands to [[commands]]>>=
+edit_parser = commands.add_parser("edit",
+    help="Edit a rubric for all assignments that use it, or create one",
+    description="Edits rubrics in $EDITOR, or one rubric from a YAML file "
+        "with the keys title, free_form_criterion_comments and criteria, as "
+        "'rubrics view' prints it. All assignments that use the rubric get "
+        "the new version. If several use it and any of them has been assessed "
+        "with it, nothing is changed, since Canvas would lose the "
+        "assessments; 'assignments edit' can change the rubric of one of "
+        "them. The rubric of a file is found by -R or -a, else by the key "
+        "regex, else by its exact title.")
+edit_parser.set_defaults(func=rubrics_edit_command)
+add_rubric_option(edit_parser)
+add_assignment_option(edit_parser, ungraded=False, required=True)
+edit_parser.add_argument("-f", "--file", help="Read the rubric from this file")
+edit_parser.add_argument("--create", action="store_true",
+    help="Create the rubric of the file if the course has no such rubric")
+@
+
+<<test functions>>=
+def test_create_makes_a_rubric_that_outlives_its_assignments(rubric_server,
+                                                             labs_file):
+  lab = rubric_server.add_assignment("Lab 1")
+  run_rubrics(rubric_server, "edit", "-f", labs_file, "--create")
+  (listed,) = rubric_server.associations.values()
+  assert (listed["association_type"], listed["purpose"]) == (
+      "Course", "bookmark")
+  run_rubrics(rubric_server, "attach", "-R", "^Labs$", "-a", "^Lab 1$")
+  assert rubric_server.rubric_of(lab)["title"] == "Labs"
+  run_rubrics(rubric_server, "detach", "-a", "^Lab 1$")
+  assert rubric_server.rubric_of(lab) is None
+  assert [r["title"] for r in rubric_server.rubrics.values()] == ["Labs"]
+
+def test_create_twice_makes_one_rubric(rubric_server, labs_file):
+  for _ in range(2):
+    run_rubrics(rubric_server, "edit", "-f", labs_file, "--create")
+  assert rubric_server.writes == [("POST", "/rubrics")]
+
+def test_an_unused_rubric_is_edited_in_place(rubric_server, labs_file):
+  run_rubrics(rubric_server, "edit", "-f", labs_file, "--create")
+  (number,) = rubric_server.rubrics
+  with open(labs_file, "a") as file:
+    file.write("regex: ^Labs$\n")
+  text = open(labs_file).read().replace("title: Labs", "title: Presentations")
+  with open(labs_file, "w") as file:
+    file.write(text)
+  run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert list(rubric_server.rubrics) == [number]
+  assert rubric_server.rubrics[number]["title"] == "Presentations"
+
+def test_a_missing_rubric_is_only_created_on_request(rubric_server, labs_file,
+                                                     caplog):
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-f", labs_file)
+  assert "use --create" in caplog.text
+  assert rubric_server.writes == []
+
+def test_a_file_edits_one_rubric(rubric_server, labs_file, caplog):
+  for title in ("Lab A", "Lab B"):
+    rubric_server.add_rubric(title, [criterion("Old")])
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-f", labs_file, "-R", "^Lab")
+  assert "'Lab A'" in caplog.text and "'Lab B'" in caplog.text
+  assert rubric_server.writes == []
+
+@pytest.mark.parametrize("answers, expected", [
+    ("a", "Better"), ("d", "Old"), ("ea", "Better")])
+def test_edit_in_the_editor(rubric_server, monkeypatch, answers, expected):
+  lab = rubric_server.add_assignment("Lab 1")
+  number = rubric_server.add_rubric("Labs", [criterion("Old")], lab)
+  monkeypatch.setenv("EDITOR", "sed -i s/Old/Better/")
+  replies = iter(answers)
+  monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+  run_rubrics(rubric_server, "edit", "-a", "^Lab 1$")
+  assert descriptions(rubric_server.rubrics[number]) == [expected]
+
+def test_a_mistake_in_the_editor_can_be_corrected(rubric_server, monkeypatch,
+                                                  tmp_path, caplog):
+  number = rubric_server.add_rubric(
+      "Labs", [criterion("Old")], rubric_server.add_assignment("Lab 1"))
+  editor = tmp_path / "editor"
+  editor.write_text('#!/bin/sh\ngrep -q pointz "$1" && '
+                    'sed -i "s/pointz/points/;s/Old/Better/" "$1" || '
+                    'sed -i "s/points/pointz/" "$1"\n')
+  editor.chmod(0o755)
+  monkeypatch.setenv("EDITOR", str(editor))
+  replies = iter("aya")
+  monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+  run_rubrics(rubric_server, "edit", "-R", "^Labs$")
+  assert "pointz" in caplog.text
+  assert descriptions(rubric_server.rubrics[number]) == ["Better"]
+
+def test_a_refused_change_can_be_corrected(rubric_server, monkeypatch, caplog):
+  lab = rubric_server.add_assignment("Lab 1")
+  number = rubric_server.add_rubric("Labs", [criterion("Old")], lab)
+  rubric_server.assess(lab)
+  monkeypatch.setenv("EDITOR", "sed -i 's/ id: _.*/ id: x/;s/Old/Better/'")
+  replies = iter("aya")
+  def answer(prompt):
+    if "Edit again" in prompt:
+      monkeypatch.setenv("EDITOR", "sed -i 's/Better/Old/;s/^title.*/title: X/'")
+    return next(replies)
+  monkeypatch.setattr("builtins.input", answer)
+  run_rubrics(rubric_server, "edit", "-R", "^Labs$")
+  assert "has been assessed on" in caplog.text
+  assert rubric_server.rubrics[number]["title"] == "X"
+
+def test_the_editor_is_not_opened_in_vain(rubric_server, monkeypatch, caplog):
+  labs, _ = shared_rubric(rubric_server)
+  rubric_server.assess(labs[0])
+  monkeypatch.setenv("EDITOR", "false")
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "edit", "-R", "^Labs$")
+  assert "'Lab 1' (1)" in caplog.text
+@
+
+
+\subsection{[[rubrics attach]] and [[rubrics detach]]}
+
+These do for many assignments what a string or [[[]]] under [[rubric]] does for
+the assignment of a file, so they ask [[plan_rubric_change]] for the same
+thing.
+All changes are planned before the first is written: if the fifth of ten
+assignments must be refused, the first four are left alone too.
+
+When nothing uses a rubric any more, Canvas deletes it (\cref{rubric-forgets}).
+Somebody who detaches a rubric to attach it elsewhere would be surprised, so
+we look at the end whether the detached rubrics are still there.
+<<functions>>=
+def change_assignments(canvas, args, attributes, done, force=False):
+  """Give the selected assignments the rubric `attributes`, or none of them.
+
+  `done` says what was done, for the report.
+  """
+  import canvaslms.cli.assignments as assignments
+  plans = [(assignment, plan_rubric_change(assignment.course, assignment,
+                                           attributes, force))
+           for assignment in assignments.process_assignment_option(
+               canvas, args)]
+  detached = {}
+  for assignment, change in plans:
+    if change is None:
+      report(f"'{assignment.name}' needs no change")
+    else:
+      refresh_rubric(assignment.course, assignment)
+      title = (assignment.rubric_settings or {}).get("title")
+      write_rubric_change(assignment.course, assignment, change)
+      report(f"{done} '{assignment.name}'")
+      if change.action == "detach":
+        detached[change.rubric_id] = (assignment.course, title)
+  for number, (course, title) in detached.items():
+    if number not in [rubric.id for rubric in course.get_rubrics()]:
+      report(f"The rubric '{title}' is no longer in {course.course_code}, "
+             f"since nothing else used it")
+
+@reports_errors
+def rubrics_attach_command(config, canvas, args):
+  """Attach one rubric to the selected assignments."""
+  change_assignments(canvas, args, {
+      "rubric": args.rubric,
+      "use_rubric_for_grading": args.use_for_grading}, "Attached the rubric to")
+
+@reports_errors
+def rubrics_detach_command(config, canvas, args):
+  """Remove the rubrics of the selected assignments."""
+  change_assignments(canvas, args, {"rubric": []}, "Removed the rubric from",
+                     args.force)
+<<add rubrics subcommands to [[commands]]>>=
+attach_parser = commands.add_parser("attach",
+    help="Attach a rubric to assignments",
+    description="Attaches one rubric to all selected assignments, in place of "
+                "any rubric they have. Nothing is changed if one of them has "
+                "assessments made with another rubric.")
+attach_parser.set_defaults(func=rubrics_attach_command)
+add_rubric_option(attach_parser, required=True)
+add_assignment_option(attach_parser, ungraded=False, required=True)
+attach_parser.add_argument("--use-for-grading", default=None,
+    action=argparse.BooleanOptionalAction,
+    help="Let the rubric set the grade, or not; by default left as it is, "
+         "which for a newly attached rubric is not")
+
+detach_parser = commands.add_parser("detach",
+    help="Remove the rubric from assignments",
+    description="Removes the rubrics of the selected assignments. Canvas "
+                "deletes a rubric that nothing uses any more, unless it was "
+                "created with 'rubrics edit --create'.")
+detach_parser.set_defaults(func=rubrics_detach_command)
+add_assignment_option(detach_parser, ungraded=False, required=True)
+detach_parser.add_argument("--force", "-F", action="store_true",
+    help="Remove the rubric also from assignments that have been assessed "
+         "with it, which loses the assessments")
+@
+
+<<test functions>>=
+def test_attach_gives_many_assignments_one_rubric(rubric_server):
+  labs = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2, 3)]
+  exam = rubric_server.add_assignment("Exam")
+  number = rubric_server.add_rubric("Labs", [criterion("A")], exam)
+  run_rubrics(rubric_server, "attach", "-R", "^Labs$", "-a", "^Lab",
+              "--use-for-grading")
+  assert [rubric_server.rubric_of(lab)["id"] for lab in labs] == [number] * 3
+  assert all(rubric_server.association_of(lab)["use_for_grading"]
+             for lab in labs)
+  assert [rubric_server.assignments[lab]["points_possible"]
+          for lab in labs] == [5.0] * 3
+
+@pytest.mark.parametrize("arguments", [
+    ("attach", "-R", "^Other$"), ("detach",)])
+def test_one_assessed_assignment_stops_all(rubric_server, caplog, arguments):
+  labs, number = shared_rubric(rubric_server)
+  rubric_server.add_rubric("Other", [criterion("A")])
+  rubric_server.assess(labs[2])
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, *arguments, "-a", "^Lab")
+  assert "'Lab 3' has 1 assessment" in caplog.text
+  assert rubric_server.writes == []
+
+def test_detach_tells_when_the_rubric_goes(rubric_server, capsys):
+  labs, _ = shared_rubric(rubric_server)
+  run_rubrics(rubric_server, "detach", "-a", "^Lab [12]$")
+  assert "no longer" not in capsys.readouterr().err
+  run_rubrics(rubric_server, "detach", "-a", "^Lab 3$")
+  assert "'Labs' is no longer in SBX101" in capsys.readouterr().err
+
+def test_detach_can_be_forced(rubric_server):
+  labs, _ = shared_rubric(rubric_server)
+  rubric_server.assess(labs[2])
+  run_rubrics(rubric_server, "detach", "-a", "^Lab", "--force")
+  assert [rubric_server.rubric_of(lab) for lab in labs] == [None] * 3
+@
+
+
+\subsection{[[rubrics delete]]}
+
+Deleting a rubric takes it, and the assessments made with it, from every
+assignment that uses it.
+We therefore show how many there are of each before we ask, in the manner of
+[[modules delete]].
+Afterwards the cached assignments are read again, or [[assignments view]]
+would go on showing the rubric.
+<<functions>>=
+@reports_errors
+def rubrics_delete_command(config, canvas, args):
+  """Delete the selected rubrics, after confirmation."""
+  found = [(course, rubric, uses(course, rubric))
+           for course, rubric in selected_rubrics(canvas, args)]
+  for course, rubric, used in found:
+    assessments = sum(
+        len(assessed_criteria(course, assignment, rubric, association))
+        for assignment, association in used)
+    print(f"{course.course_code}\t{rubric['title']}\t{len(used)} "
+          f"assignment(s)\t{assessments} assessment(s)", file=sys.stderr)
+  if not args.force and not utils.confirm(
+      f"Delete {len(found)} rubric(s)? Assessments made with them are lost."):
+    canvaslms.cli.err(1, "Aborted, nothing deleted")
+  for course, rubric, used in found:
+    request(course, "DELETE", f"rubrics/{rubric['id']}")
+    for assignment, _ in used:
+      refresh_rubric(course, assignment)
+    report(f"Deleted the rubric '{rubric['title']}' in {course.course_code}")
+<<add rubrics subcommands to [[commands]]>>=
+delete_parser = commands.add_parser("delete",
+    help="Delete rubrics",
+    description="Deletes the selected rubrics, along with the assessments "
+                "made with them.")
+delete_parser.set_defaults(func=rubrics_delete_command)
+add_rubric_option(delete_parser)
+add_assignment_option(delete_parser, ungraded=False, required=True)
+delete_parser.add_argument("--force", "-F", action="store_true",
+    help="Skip the confirmation prompt; without it, declining or a closed "
+         "input deletes nothing and exits with status 1")
+@
+
+<<test functions>>=
+def test_delete_asks_first(rubric_server, monkeypatch, capsys):
+  labs, number = shared_rubric(rubric_server)
+  rubric_server.assess(labs[0])
+  cached = rubric_server.course.get_assignment(labs[0])
+  replies = iter("ny")
+  monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+  with pytest.raises(SystemExit):
+    run_rubrics(rubric_server, "delete", "-R", "^Labs$")
+  assert number in rubric_server.rubrics
+  assert "3 assignment(s)\t1 assessment(s)" in capsys.readouterr().err
+  run_rubrics(rubric_server, "delete", "-R", "^Labs$")
+  assert rubric_server.rubrics == {} and cached.rubric is None
+
+def test_delete_can_be_forced(rubric_server):
+  rubric_server.add_rubric("Labs", [criterion("A")])
+  run_rubrics(rubric_server, "delete", "-R", "^Labs$", "--force")
+  assert rubric_server.rubrics == {}
 @
