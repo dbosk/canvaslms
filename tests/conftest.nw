@@ -130,7 +130,16 @@ making real API calls. Each fixture is a real canvasapi object built
 offline (or, for the Canvas client itself, an autospecced mock), so it
 has only the attributes and methods the real object has.
 """
+import html
+import itertools
+import json
+import re
+import urllib.parse
+
+import canvasapi
+import canvasapi.course
 import pytest
+import responses
 from unittest.mock import MagicMock, Mock
 from datetime import datetime, timezone
 import arrow
@@ -143,6 +152,8 @@ import arrow
 <<mock configuration fixture>>
 <<grading objects fixture>>
 <<grade verdict fixtures>>
+<<rubric server functions>>
+<<rubric server fixture>>
 @
 
 \subsection{The mock Canvas API instance}
@@ -701,6 +712,429 @@ def refused_grade(request):
     """A grade on no A-F or P/F scale, which must be refused."""
     return request.param
 @
+
+\section{A Canvas that knows rubrics}
+\label{sec:rubric-server}
+
+The rubric code is about what Canvas does \emph{between} requests: a rubric
+used by two assignments is copied when it is edited, attaching one removes
+another, and detaching the last one deletes it.
+A fixed answer per request cannot show that, so these tests get a small
+Canvas with a state of its own, and look at the state afterwards.
+
+It is written by hand, and a fake is only as good as what it imitates.
+Every rule in it was therefore observed first, in the sandbox course in
+December 2026:
+\begin{itemize}
+\item an update replaces all criteria, and keeps the IDs it is given;
+\item [[long_description]] is escaped and marked up each time it is written,
+  and lines that start with [[>]] are folded away as quoted text;
+\item a criterion is worth its highest rating;
+\item a title that is taken gets a number, \enquote{Lab (1)};
+\item a rubric with two assignments is copied when one of them edits it, and
+  the association moves to the copy, even if only a flag of the association
+  was to change;
+\item the assessments follow the association, but are still listed under the
+  original rubric and not under the copy;
+\item asked for the assessments of a rubric, Canvas tells which criteria they
+  are about only if asked for the full style, and the submissions tell only
+  of those that set the grade;
+\item the original stays locked after the copy, so the next edit of it gives
+  a copy too, although a single assignment is left; attaching or detaching
+  an assignment is what makes Canvas count again;
+\item the flags can be changed on the association itself, without a copy;
+\item [[hide_points]] turns [[use_for_grading]] and [[hide_score_total]]
+  off;
+\item an assignment has one rubric, and its [[points_possible]] follows a
+  rubric used for grading unless the request says otherwise;
+\item removing the last association deletes the rubric, unless the course
+  has it bookmarked.
+\end{itemize}
+Two rules come from Canvas's source instead, as the sandbox had no example: a
+criterion aligned with a learning outcome gets the description of the outcome
+whatever is sent, and a provisional grade in moderated grading is an assessment
+of another artifact than the submission.
+It answers through [[responses]], so that everything from the command to
+the encoded form fields is the real code.
+<<rubric server fixture>>=
+class RubricServer:
+    """A course with assignments and rubrics, behind the Canvas API."""
+
+    SERVER = "https://canvas.example.invalid"
+    COURSE = f"{SERVER}/api/v1/courses/1"
+
+    def __init__(self, mock):
+        self.assignments, self.rubrics, self.associations = {}, {}, {}
+        self.assessments = []
+        self.writes = []
+        self.failing, self.refusal = None, None
+        self.ignored_flags = ()
+        self.ids = itertools.count(100)
+        for method, path, answer in (
+                ("GET", r"/assignments", self.list_assignments),
+                ("POST", r"/assignments", self.write_assignment),
+                ("GET", r"/assignments/(\d+)", self.show_assignment),
+                ("PUT", r"/assignments/(\d+)", self.write_assignment),
+                ("GET", r"/rubrics", self.list_rubrics),
+                ("POST", r"/rubrics", self.write_rubric),
+                ("GET", r"/rubrics/(\d+)", self.show_rubric),
+                ("PUT", r"/rubrics/(\d+)", self.write_rubric),
+                ("DELETE", r"/rubrics/(\d+)", self.delete_rubric),
+                ("POST", r"/rubric_associations", self.attach),
+                ("PUT", r"/rubric_associations/(\d+)", self.set_flags),
+                ("DELETE", r"/rubric_associations/(\d+)", self.detach),
+                ("GET", r"/assignments/(\d+)/submissions",
+                 self.list_submissions),
+                ("GET", r"/assignments/(\d+)/peer_reviews",
+                 self.list_peer_reviews),
+                ("GET", r"/assignment_groups", lambda *_: [
+                    {"id": 1, "name": "Labs"}]),
+                ("GET", r"/modules", lambda *_: [])):
+            url = re.compile(re.escape(self.COURSE) + path + r"(\?.*)?$")
+            mock.add_callback(method, url, self.answering(url, answer))
+        self.course = canvasapi.course.Course(
+            canvasapi.Canvas(self.SERVER, "token")._Canvas__requester,
+            {"id": 1, "course_code": "SBX101", "name": "Sandbox"})
+
+    def answering(self, url, answer):
+        """Return a callback that hands `answer` the ID and the form."""
+        def callback(request):
+            path = request.url.split("/courses/1")[1].split("?")[0]
+            if request.method != "GET":
+                self.writes.append((request.method, path))
+                if self.failing and self.failing(request.method, path):
+                    return 500, {}, "{}"
+                if self.refusal:
+                    return 200, {}, json.dumps(self.refusal)
+            form = nested_form(request.body or
+                               urllib.parse.urlsplit(request.url).query)
+            number = url.match(request.url).group(1)
+            found = answer(int(number) if number and number.isdigit()
+                           else None, form)
+            if found is None:
+                return 404, {}, json.dumps({"errors": "Not Found"})
+            return 200, {}, json.dumps(found)
+        return callback
+
+    <<rubric server setup>>
+    <<rubric server assignments>>
+    <<rubric server rubrics>>
+    <<rubric server associations>>
+@
+
+Forms arrive encoded as [[rubric[criteria][0][points]]], so we fold them
+back into the nested structure that Rails sees.
+<<rubric server functions>>=
+def nested_form(body):
+    """Return a form body as nested dictionaries, as Rails reads it."""
+    form = {}
+    for key, value in urllib.parse.parse_qsl(body or "",
+                                             keep_blank_values=True):
+        *outer, last = re.findall(r"[^\[\]]+", key)
+        level = form
+        for name in outer:
+            level = level.setdefault(name, {})
+        if key.endswith("[]"):
+            level.setdefault(last, []).append(value)
+        else:
+            level[last] = value
+    return form
+@
+
+The quoted lines are the odd part of how Canvas marks up a description.
+[[rubrics.nw]] compares this function with what the sandbox answered.
+<<rubric server functions>>=
+def format_message(text):
+    """Return `text` as Canvas shows it, but without links around URLs."""
+    escaped = html.escape(text.strip()).replace("&#x27;", "&#39;")
+    formatted = ""
+    groups = [list(lines) for _, lines in itertools.groupby(
+        escaped.split("\n"), lambda line: line.startswith("&gt;"))]
+    for i, lines in enumerate(groups):
+        last = i == len(groups) - 1
+        block = "<br/>\r\n".join(lines)
+        if lines[0].startswith("&gt;"):
+            formatted += (
+                "<div class='quoted_text_holder'>"
+                "<a href='#' class='show_quoted_text_link'>show quoted text</a>"
+                "<div class='quoted_text' style='display: none;'>"
+                + block + ("</div></div>" if last else
+                           "<br/>\r</div></div>\n"))
+        else:
+            formatted += block + ("" if last else "<br/>\r\n")
+    return formatted
+@
+
+A test sets up its course with these methods, which go around the API, so
+that [[writes]] holds only what the code under test did.
+<<rubric server setup>>=
+def add_assignment(self, name, **fields):
+    """Add an assignment to the course and return its ID."""
+    number = next(self.ids)
+    self.assignments[number] = {
+        "id": number, "name": name, "course_id": 1, "description": "",
+        "published": False, "due_at": None, "unlock_at": None,
+        "lock_at": None, "points_possible": 5.0, "assignment_group_id": 1,
+        "submission_types": ["none"], "grading_type": "points",
+        "position": number,
+        "html_url": f"{self.SERVER}/courses/1/assignments/{number}",
+        **fields}
+    return number
+
+def add_rubric(self, title, criteria, *assignments, **fields):
+    """Add a rubric used by `assignments` and return its ID."""
+    form = {"title": title, "criteria": {
+        str(i): {**criterion, "ratings": dict(enumerate(
+            criterion["ratings"]))} for i, criterion in enumerate(criteria)}}
+    number = next(self.ids)
+    self.rubrics[number] = {"id": number, "context_type": "Course",
+                            "context_id": 1, "title": title,
+                            "free_form_criterion_comments": False}
+    self.store_criteria(self.rubrics[number], form)
+    self.rubrics[number].update(fields)
+    for assignment in assignments:
+        self.associate(number, assignment, "Assignment", "grading")
+    return number
+
+def assess(self, assignment, kind="grading", artifact="Submission"):
+    """Assess a student's submission to `assignment` with its rubric.
+
+    A provisional grade is another `artifact`, which moderated grading uses.
+    """
+    association = self.association_of(assignment)
+    rubric = self.rubrics[association["rubric_id"]]
+    self.assessments.append(
+        {"id": next(self.ids), "rubric_id": rubric["id"],
+         "rubric_association_id": association["id"],
+         "artifact_type": artifact, "assessment_type": kind,
+         "data": [{"criterion_id": criterion["id"], "points": 0.25}
+                  for criterion in rubric["data"]]})
+
+def association_of(self, assignment):
+    """Return the grading association of `assignment`, or None."""
+    return next((a for a in self.associations.values()
+                 if a["association_id"] == assignment
+                 and a["purpose"] == "grading"), None)
+
+def rubric_of(self, assignment):
+    """Return the rubric attached to `assignment`, or None."""
+    association = self.association_of(assignment)
+    return association and self.rubrics[association["rubric_id"]]
+@
+
+<<rubric server assignments>>=
+def assignment_json(self, number):
+    found = dict(self.assignments[number])
+    association = self.association_of(number)
+    if association:
+        rubric = self.rubrics[association["rubric_id"]]
+        found["use_rubric_for_grading"] = association["use_for_grading"]
+        found["rubric"] = [
+            {k: v for k, v in criterion.items()
+             if k not in ("learning_outcome_id", "mastery_points")}
+            for criterion in rubric["data"]]
+        found["rubric_settings"] = {
+            "id": rubric["id"], "title": rubric["title"],
+            "points_possible": rubric["points_possible"],
+            "free_form_criterion_comments":
+                rubric["free_form_criterion_comments"],
+            "hide_score_total": association["hide_score_total"],
+            "hide_points": association["hide_points"]}
+    return found
+
+def list_assignments(self, _, form):
+    return [self.assignment_json(number) for number in self.assignments]
+
+def show_assignment(self, number, form):
+    if number in self.assignments:
+        return self.assignment_json(number)
+
+def assessments_of(self, number):
+    """Return the assessments of assignment `number`, whatever the rubric."""
+    association = self.association_of(number)
+    return [a for a in self.assessments if association
+            and a["rubric_association_id"] == association["id"]]
+
+def list_submissions(self, number, form):
+    asked = "rubric_assessment" in form.get("include", [])
+    return [{"id": 1, "user_id": 1, "assignment_id": number}] + [
+        {"id": a["id"], "user_id": a["id"], "assignment_id": number,
+         **({"rubric_assessment": {
+             d["criterion_id"]: {"points": d["points"]} for d in a["data"]}}
+            if asked else {})}
+        for a in self.assessments_of(number)
+        if (a["assessment_type"], a["artifact_type"]) == (
+            "grading", "Submission")]
+
+def list_peer_reviews(self, number, form):
+    return [{"id": 1, "workflow_state": "assigned"}] + [
+        {"id": a["id"], "workflow_state": "completed"}
+        for a in self.assessments_of(number)
+        if a["assessment_type"] == "peer_review"]
+
+def write_assignment(self, number, form):
+    fields = form["assignment"]
+    if "points_possible" in fields:
+        fields["points_possible"] = float(fields["points_possible"])
+    if number is None:
+        number = self.add_assignment(
+            fields.pop("name"), **{"points_possible": 0.0, **fields})
+    else:
+        self.assignments[number].update(fields)
+    return self.assignment_json(number)
+@
+
+<<rubric server rubrics>>=
+def list_rubrics(self, _, form):
+    return [rubric for rubric in self.rubrics.values()
+            if rubric["context_type"] == "Course"]
+
+def show_rubric(self, number, form):
+    if number in self.rubrics:
+        return {**self.rubrics[number],
+                "associations": [a for a in self.associations.values()
+                                 if a["rubric_id"] == number],
+                "assessments": [
+                    a if form.get("style") == "full" else
+                    {k: v for k, v in a.items() if k != "data"}
+                    for a in self.assessments if a["rubric_id"] == number]}
+
+def store_criteria(self, rubric, form):
+    title, taken = form["title"], [r["title"] for r in self.rubrics.values()
+                                   if r is not rubric]
+    numbered = (f"{title} ({n})" for n in itertools.count(1))
+    rubric["title"] = title if title not in taken else next(
+        t for t in numbered if t not in taken)
+    if "free_form_criterion_comments" in form:
+        rubric["free_form_criterion_comments"] = (
+            form["free_form_criterion_comments"] == "1")
+    rubric["data"] = []
+    for _, sent in sorted(form["criteria"].items(), key=lambda i: int(i[0])):
+        ratings = [{"id": r.get("id") or f"_{next(self.ids)}",
+                    "description": r["description"],
+                    "long_description": r.get("long_description", ""),
+                    "points": float(r["points"])}
+                   for r in sent.get("ratings", {}).values()]
+        ratings.sort(key=lambda r: (-r["points"], r["description"]))
+        criterion = {
+            "id": sent.get("id") or f"_{next(self.ids)}",
+            "description": sent["description"],
+            "long_description": format_message(
+                sent.get("long_description", "")),
+            "points": ratings[0]["points"] if ratings else 0,
+            "ratings": ratings,
+            "criterion_use_range": sent.get("criterion_use_range") == "true"}
+        if "learning_outcome_id" in sent:
+            criterion["learning_outcome_id"] = int(
+                sent["learning_outcome_id"])
+            criterion["long_description"] = "<p>The outcome</p>"
+            criterion["ignore_for_scoring"] = (
+                sent.get("ignore_for_scoring") in ("true", "1"))
+        rubric["data"].append(criterion)
+    rubric["points_possible"] = sum(c["points"] for c in rubric["data"])
+
+def write_rubric(self, number, form):
+    association = self.associations.get(
+        int(form.get("rubric_association_id", 0)))
+    users = [a for a in self.associations.values()
+             if a["rubric_id"] == number and a["purpose"] == "grading"]
+    if (number is None or len(users) > 1
+            or self.rubrics[number].get("read_only")):
+        number = next(self.ids)
+        self.rubrics[number] = {"id": number, "context_type": "Course",
+                                "context_id": 1, "title": None,
+                                "free_form_criterion_comments": False}
+    self.store_criteria(self.rubrics[number], form["rubric"])
+    target = form["rubric_association"]
+    association = self.associate(
+        number, int(target["association_id"]), target["association_type"],
+        target["purpose"], association, target,
+        form.get("skip_updating_points_possible") == "true")
+    return {"rubric": self.rubrics[number],
+            "rubric_association": association}
+
+def delete_rubric(self, number, form):
+    for association in list(self.associations.values()):
+        if association["rubric_id"] == number:
+            del self.associations[association["id"]]
+    return self.rubrics.pop(number, None)
+@
+
+<<rubric server associations>>=
+def count_users(self, rubric):
+    """Lock `rubric` if several assignments use it, or unlock it."""
+    if rubric in self.rubrics:
+        self.rubrics[rubric]["read_only"] = len(
+            [a for a in self.associations.values()
+             if a["rubric_id"] == rubric and a["purpose"] == "grading"]) > 1
+
+def associate(self, rubric, target, kind, purpose, association=None,
+              form={}, skip_points=False):
+    old = self.association_of(target) if purpose == "grading" else None
+    if old and old["rubric_id"] == rubric:
+        association = association or old
+    new = association is None
+    if new:
+        association = {"id": next(self.ids), "use_for_grading": False,
+                       "hide_score_total": False, "hide_points": False}
+    if old and old is not association:
+        del self.associations[old["id"]]
+        self.assessments = [a for a in self.assessments
+                            if a["rubric_association_id"] != old["id"]]
+    association.update(rubric_id=rubric, association_id=target,
+                       association_type=kind, purpose=purpose)
+    for flag in ("use_for_grading", "hide_score_total", "hide_points"):
+        if flag in form and flag not in self.ignored_flags:
+            association[flag] = form[flag] == "1"
+    if association["hide_points"]:
+        association.update(use_for_grading=False, hide_score_total=False)
+    self.associations[association["id"]] = association
+    if association["use_for_grading"] and not skip_points:
+        self.assignments[target]["points_possible"] = (
+            self.rubrics[rubric]["points_possible"])
+    if new:
+        self.count_users(rubric)
+        if old:
+            self.count_users(old["rubric_id"])
+    return association
+
+def attach(self, _, form):
+    form = form["rubric_association"]
+    rubric = int(form["rubric_id"])
+    if rubric in self.rubrics:
+        return {"rubric": self.rubrics[rubric],
+                "rubric_association": self.associate(
+                    rubric, int(form["association_id"]),
+                    form["association_type"], form["purpose"], None, form)}
+
+def set_flags(self, number, form):
+    if number in self.associations:
+        found = self.associations[number]
+        return {"rubric_association": self.associate(
+            found["rubric_id"], found["association_id"],
+            found["association_type"], found["purpose"], found,
+            form["rubric_association"])}
+
+def detach(self, number, form):
+    association = self.associations.pop(number, None)
+    if association:
+        self.assessments = [a for a in self.assessments
+                            if a["rubric_association_id"] != number]
+        if not any(a["rubric_id"] == association["rubric_id"]
+                   for a in self.associations.values()):
+            del self.rubrics[association["rubric_id"]]
+        self.count_users(association["rubric_id"])
+    return association
+@
+
+<<rubric server fixture>>=
+@pytest.fixture
+def rubric_server():
+    """A `RubricServer` that answers all requests during the test."""
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
+        yield RubricServer(mock)
+@
+
 
 \section{Using these fixtures in tests}
 

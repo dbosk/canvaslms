@@ -6,6 +6,7 @@ MODULES+=	courses.py courses.tex
 MODULES+=	modules.py modules.tex
 MODULES+=	users.py users.tex
 MODULES+=	assignments.py assignments.tex
+MODULES+=	rubrics.py rubrics.tex
 MODULES+=	submissions.py submissions.tex
 MODULES+=	grade.py grade.tex
 MODULES+=	results.py results.tex

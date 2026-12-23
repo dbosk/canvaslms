@@ -40,6 +40,7 @@ canvaslms.pdf: ${SRC_DIR}/cli/users.tex
 canvaslms.pdf: ${SRC_DIR}/cli/utils.tex
 canvaslms.pdf: ${SRC_DIR}/cli/content.tex
 canvaslms.pdf: ${SRC_DIR}/cli/assignments.tex
+canvaslms.pdf: ${SRC_DIR}/cli/rubrics.tex
 canvaslms.pdf: ${SRC_DIR}/cli/submissions.tex
 canvaslms.pdf: ${SRC_DIR}/cli/modules.tex
 canvaslms.pdf: ${SRC_DIR}/cli/pages.tex
