@@ -660,7 +660,7 @@ src/canvaslms/
 │   ├── users.nw      # User listing
 │   ├── assignments.nw
 │   ├── submissions.nw
-│   ├── rubrics.nw    # Writing rubrics: `rubric:` in assignment files
+│   ├── rubrics.nw    # Writing rubrics: `rubric:` in assignment files, `rubrics` command
 │   ├── grade.nw      # Grading functionality
 │   ├── results.nw    # Results processing
 │   ├── calendar.nw   # Calendar events
@@ -927,7 +927,10 @@ rubric is copied on any `PUT` to it (flags go through the association instead),
 `long_description` is text in, HTML out, and replacing or detaching a rubric
 loses its assessments, as does dropping an assessed criterion's ID. Look for
 assessments with `assessed_criteria` (the assignment's submissions): after a
-copy, `rubrics/:id?include[]=assessments` lacks the earlier ones. The `rubric_server` fixture (`tests/conftest.nw`) is a
+copy, `rubrics/:id?include[]=assessments` lacks the earlier ones. `rubrics
+edit` changes a shared rubric for all its assignments by detaching all but one
+and attaching them again (`write_shared_edit`), and refuses if any is assessed.
+The `rubric_server` fixture (`tests/conftest.nw`) is a
 stateful fake Canvas with those rules; change it only after checking the rule in
 the sandbox.
 
