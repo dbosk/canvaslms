@@ -3138,10 +3138,12 @@ def test_edit_updates_rubric_and_cached_assignment(rubric_server, tmp_path):
   cached, _ = rubric_server.course.assignment_cache[number]
   assert cached.rubric[0]["ratings"][0]["description"] == "Pass"
 
-@pytest.mark.parametrize("rubric", [
-    "rubric: ^No such rubric$", "rubric: []", "rubric: [{description: A}]"])
+@pytest.mark.parametrize("rubric, message", [
+    ("rubric: ^No such rubric$", "no rubric matches"),
+    ("rubric: []", "has 1 assessment(s)"),
+    ("rubric: [{description: A}]", "needs a list of ratings")])
 def test_refused_rubric_leaves_the_assignment_unwritten(
-    rubric_server, tmp_path, rubric):
+    rubric_server, tmp_path, caplog, rubric, message):
   number = rubric_server.add_assignment("Lab")
   rubric_server.add_rubric("Lab", works(), number)
   rubric_server.assess(number)
@@ -3149,6 +3151,7 @@ def test_refused_rubric_leaves_the_assignment_unwritten(
   path.write_text(f"---\nname: Lab\n{rubric}\n---\n\nBody\n")
   with pytest.raises(SystemExit):
     run_edit(rubric_server, "-f", str(path))
+  assert message in caplog.text
   assert rubric_server.writes == []
 
 def test_unknown_rubric_does_not_create_an_assignment(rubric_server,
@@ -3180,6 +3183,42 @@ def test_interactive_edit_changes_the_rubric(rubric_server, monkeypatch):
   rubric = rubric_server.rubric_of(number)
   assert rubric["title"] == "Labs"
   assert rubric["data"][0]["description"] == "Runs"
+
+def test_untouched_rubric_does_not_undo_a_change_on_the_web(rubric_server,
+                                                            monkeypatch):
+  number = rubric_server.add_assignment("Lab")
+  rubric_server.add_rubric("Labs", works(), number)
+  list(rubric_server.course.get_assignments())
+  rubric_server.rubric_of(number)["data"][0]["description"] = "On the web"
+  monkeypatch.setenv("EDITOR", "true")
+  answers = iter(["y", "a"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  run_edit(rubric_server, "-a", "^Lab$")
+  rubric = rubric_server.rubric_of(number)
+  assert rubric["data"][0]["description"] == "On the web"
+
+@pytest.mark.parametrize("mistake, message", [
+    ("s/ratings/ratngs/", "unknown key 'ratngs'"),
+    ("s/id: _.*/id: x/", "has been assessed on")])
+def test_a_refused_interactive_edit_can_be_corrected(
+    rubric_server, monkeypatch, capsys, mistake, message):
+  """Whether the file is invalid or there are assessments to lose."""
+  number = rubric_server.add_assignment("Lab", description="<p>Do it.</p>")
+  rubric_server.add_rubric("Labs", works(), number)
+  rubric_server.assess(number)
+  monkeypatch.setenv("EDITOR", f"sed -i '{mistake};s/Works/Runs/'")
+  replies = iter(["y", "a", "e", "a"])
+  def answer(*_):
+    reply = next(replies)
+    if reply == "e":
+      assert rubric_server.writes == []
+      monkeypatch.setenv("EDITOR", "sed -i "
+          "'s/ratngs/ratings/;s/Runs/Works/;s/^name: Lab$/name: Exam/'")
+    return reply
+  monkeypatch.setattr("builtins.input", answer)
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert message in capsys.readouterr().err
+  assert rubric_server.assignments[number]["name"] == "Exam"
 @
 
 \subsection{Processing module membership}
@@ -3293,7 +3332,14 @@ and edited. The description (HTML body) is not part of the schema---it becomes
 the Markdown body rather than a YAML front matter attribute---but
 [[get_content_from_editor]] needs it in [[current_attrs]] to convert from HTML.
 We add it manually, following the same pattern used by [[syllabus.nw]].
+
+The assignment may come from the cache, and its rubric may have been changed in
+the web interface since.
+The user leaves the rubric as it is shown, but what is shown is written: a
+rubric that differs from the one in Canvas would undo that change.
+So we get the rubric from Canvas before we show it.
 <<render current assignment content>>=
+rubrics.refresh_rubric(assignment.course, assignment)
 current_attrs = canvaslms.cli.content.extract_attributes_from_object(
     assignment, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
 current_attrs['description'] = getattr(
@@ -3335,35 +3381,51 @@ attributes, body_content = result
 
 After editing, we enter the interactive confirm loop. The user can preview the
 content, accept it (which triggers the update), edit further, or discard changes.
+
+What the user accepts may still have to be refused: a date that cannot be read,
+a malformed [[modules]] list or rubric, a regex that matches nothing.
+All of that is found out before anything is written, by
+[[<<prepare the update from the interactive edit>>]].
+We then show the reason and the same menu again, so that the user can correct
+the mistake rather than lose the text to it.
 <<interactive confirm and update single assignment>>=
-title = attributes.get('name', assignment.name)
-result = canvaslms.cli.content.interactive_confirm_and_edit(
-    title, body_content, attributes,
-    canvaslms.cli.content.ASSIGNMENT_SCHEMA, "Assignment",
-    content_attr='description')
+while True:
+  title = attributes.get('name', assignment.name)
+  result = canvaslms.cli.content.interactive_confirm_and_edit(
+      title, body_content, attributes,
+      canvaslms.cli.content.ASSIGNMENT_SCHEMA, "Assignment",
+      content_attr='description')
+  if result is None:
+    break
+  attributes, body_content = final_attrs, final_content = result
+  try:
+    <<prepare the update from the interactive edit>>
+    break
+  except (ValueError, CanvasException) as e:
+    print(f"Cannot update assignment '{assignment.name}': {e}",
+          file=sys.stderr)
 
 if result is None:
   print("Discarded changes for this assignment.", file=sys.stderr)
   skipped_count += 1
   continue
 
-final_attrs, final_content = result
 <<update single assignment from interactive edit>>
 @
 
 When the user accepts, we convert the Markdown to HTML and update the assignment.
 If the user is working in HTML mode, we skip the conversion since the content
 is already HTML.
-As in the file-based path, a malformed [[modules]] list or rubric is reported
-and the assignment skipped before anything is written, and the optional
-attributes
-go through [[assignment_attributes_to_params]]
+The optional attributes go through [[assignment_attributes_to_params]]
 (\cref{sec:assignment-attributes-to-params}).
 The editor shows every date the assignment has, so a date the user empties
 is removed and one left untouched is sent back unchanged.
-<<update single assignment from interactive edit>>=
-<<reject invalid module specs before editing assignment>>
-<<reject an invalid rubric before editing assignment>>
+<<prepare the update from the interactive edit>>=
+spec_errors = rubrics.validate_rubric(final_attrs)
+if 'modules' in final_attrs:
+  spec_errors += modules.validate_module_specs(final_attrs['modules'])
+if spec_errors:
+  raise ValueError("\n".join(spec_errors))
 if args.html:
   html_content = final_content
 else:
@@ -3376,19 +3438,13 @@ update_data = {
         html_content, assignment.course, args),
   }
 }
-try:
-  update_data['assignment'].update(assignment_attributes_to_params(
-      final_attrs, assignment.course,
-      current_group=getattr(assignment, 'assignment_group_id', None),
-      current_standard=getattr(assignment, 'grading_standard_id', None)))
-  rubric_change = rubrics.plan_rubric_change(
-      assignment.course, assignment, final_attrs)
-except (ValueError, CanvasException) as e:
-  print(f"Cannot update assignment '{assignment.name}': {e}",
-        file=sys.stderr)
-  skipped_count += 1
-  continue
-
+update_data['assignment'].update(assignment_attributes_to_params(
+    final_attrs, assignment.course,
+    current_group=getattr(assignment, 'assignment_group_id', None),
+    current_standard=getattr(assignment, 'grading_standard_id', None)))
+rubric_change = rubrics.plan_rubric_change(
+    assignment.course, assignment, final_attrs)
+<<update single assignment from interactive edit>>=
 try:
   assignment.edit(**update_data)
   <<update assignment cache after edit>>
@@ -3400,27 +3456,6 @@ except Exception as e:
   logger.error(f"Error updating assignment '{assignment.name}': {e}")
   print(f"Error updating assignment '{assignment.name}': {e}", file=sys.stderr)
   skipped_count += 1
-@
-
-<<reject invalid module specs before editing assignment>>=
-if 'modules' in final_attrs:
-  spec_errors = modules.validate_module_specs(final_attrs['modules'])
-  if spec_errors:
-    for error in spec_errors:
-      print(f"Invalid modules for assignment '{assignment.name}': {error}",
-            file=sys.stderr)
-    skipped_count += 1
-    continue
-@
-
-<<reject an invalid rubric before editing assignment>>=
-rubric_errors = rubrics.validate_rubric(final_attrs)
-if rubric_errors:
-  for error in rubric_errors:
-    print(f"Invalid rubric for assignment '{assignment.name}': {error}",
-          file=sys.stderr)
-  skipped_count += 1
-  continue
 @
 
 Let's verify that the editor round trip keeps the assignment's grading

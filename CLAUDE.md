@@ -925,7 +925,9 @@ is written; `write_rubric_change` writes after it. "What Canvas does with a
 rubric" there lists behaviour observed live that is easy to get wrong: a shared
 rubric is copied on any `PUT` to it (flags go through the association instead),
 `long_description` is text in, HTML out, and replacing or detaching a rubric
-loses its assessments. The `rubric_server` fixture (`tests/conftest.nw`) is a
+loses its assessments, as does dropping an assessed criterion's ID. Look for
+assessments with `assessed_criteria` (the assignment's submissions): after a
+copy, `rubrics/:id?include[]=assessments` lacks the earlier ones. The `rubric_server` fixture (`tests/conftest.nw`) is a
 stateful fake Canvas with those rules; change it only after checking the rule in
 the sandbox.
 

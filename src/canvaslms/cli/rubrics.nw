@@ -36,7 +36,8 @@ What [[rubric]] asks for depends on its value.
   while the assessments made with a removed rubric are lost.
 \item[A list of criteria] The assignment gets these criteria.
   Its rubric is edited in place, or created if there is none.
-\item[A string] A regex naming a rubric of the course by its title or ID;
+\item[A string or number] A regex naming a rubric of the course by its title
+  or ID, or the ID itself;
   that rubric is attached, and may be shared by many assignments.
 \item[The empty list] The rubric is removed, as [[modules: []]] removes an
   assignment from its modules.
@@ -63,8 +64,10 @@ the tests (\cref{sec:rubric-server}) imitates them.
   when it is written and HTML when it is read: [[a < b]] comes back as
   [[a &lt; b]].
   Sending back what was read escapes it once more, to [[a &amp;lt; b]].
+  Lines that start with [[>]] are also folded away, as quotes are in an
+  email.
 \item\label{rubric-points} A criterion is worth its highest rating, whatever
-  [[points]] says.
+  [[points]] says, and nothing if it has no ratings.
 \item\label{rubric-titles} Titles are unique in a course: a second
   \enquote{Lab} is stored as \enquote{Lab (1)}.
 \item\label{rubric-syncs} A rubric used for grading sets the
@@ -74,9 +77,16 @@ the tests (\cref{sec:rubric-server}) imitates them.
   Editing it for one of them gives that assignment a copy, along with the
   assessments it already has.
   The association can be changed on its own, which copies nothing.
+  The original stays locked after the copy.
+  If one assignment is left with it, editing it for that one gives a copy
+  too, and the original remains in the course without any use.
 \item\label{rubric-forgets} An assignment has one rubric.
   Attaching another, or detaching the one it has, loses the assessments for
   good, and detaching a rubric that nothing else uses deletes it.
+\item\label{rubric-assessments} Asked for the assessments of a rubric, Canvas
+  gives those made with \emph{that} rubric.
+  An assignment that was given a copy keeps its assessments, but they are
+  listed under the original.
 \end{enumerate}
 
 
@@ -94,12 +104,14 @@ half of the file had already been written.
 import dataclasses
 import html
 import logging
+import math
 import re
+import types
 
-from canvasapi.exceptions import CanvasException
+import canvasapi.canvas_object
+import canvasapi.paginated_list
 from canvasapi.util import combine_kwargs
 
-import canvaslms.cli
 import canvaslms.cli.content
 
 logger = logging.getLogger(__name__)
@@ -132,18 +144,25 @@ The criteria that [[assignments view]] prints must mean the same when they
 are read back.
 Because of the escaping (\cref{rubric-escapes} above) they did not, so we
 undo it: the file holds the text that was once written.
-Canvas adds two kinds of markup to that text, line breaks and links around
-bare URLs.
-A user's own markup was escaped, so whatever tags of these kinds there are
-came from Canvas, and we can take them out before we unescape the rest.
+Canvas adds three kinds of markup to that text: line breaks, links around
+bare URLs, and a folded box around lines that start with [[>]].
+A user's own markup was escaped, so whatever tags there are came from Canvas,
+and we can take them out before we unescape the rest.
+The box goes first, since Canvas moves the line break after it.
 
 A criterion that is aligned with a learning outcome is the exception.
 It shows the description of the outcome, which is real HTML and not ours to
 write, so we leave it as it is.
+<<constants>>=
+QUOTE_BOX = ("<div class='quoted_text_holder'>"
+             "<a href='#' class='show_quoted_text_link'>show quoted text</a>"
+             "<div class='quoted_text' style='display: none;'>")
 <<functions>>=
 def plain_text(formatted):
   """Return the text that Canvas formatted as the HTML `formatted`."""
-  text = re.sub(r"<br\s*/?>(\r?\n)?", "\n", formatted or "")
+  text = (formatted or "").replace(QUOTE_BOX, "")
+  text = text.replace("</div></div>", "")
+  text = re.sub(r"<br\s*/?>(\r?\n)?", "\n", text)
   return html.unescape(re.sub(r"</?a\b[^>]*>", "", text))
 
 def export_criteria(rubric):
@@ -153,9 +172,10 @@ def export_criteria(rubric):
   """
   if not rubric:
     return None
-  return [criterion if is_outcome(criterion) else
-          {**criterion, "long_description":
-           plain_text(criterion.get("long_description"))}
+  return [{**criterion, "ratings": criterion.get("ratings") or [],
+           "long_description": criterion.get("long_description")
+                               if is_outcome(criterion) else
+                               plain_text(criterion.get("long_description"))}
           for criterion in rubric]
 
 def is_outcome(criterion):
@@ -193,8 +213,28 @@ def test_formatted_description_is_exported_as_the_text_it_was():
       "See https://example.com/x?a=1&b=2 and \"q\" it's\n\n  indented\n"
       "- item <b>x</b>")
 
+QUOTED = {
+    "> only": QUOTE_BOX + "&gt; only</div></div>",
+    "before\n> quoted\n> more\nafter": (
+        "before<br/>\r\n" + QUOTE_BOX + "&gt; quoted<br/>\r\n&gt; more<br/>\r"
+        "</div></div>\nafter"),
+    "x\n\n> q\n>> deep\n\ny": (
+        "x<br/>\r\n<br/>\r\n" + QUOTE_BOX + "&gt; q<br/>\r\n&gt;&gt; deep"
+        "<br/>\r</div></div>\n<br/>\r\ny")}
+
+@pytest.mark.parametrize("text, formatted", QUOTED.items())
+def test_quoted_lines_are_exported_as_they_were(rubric_server, text,
+                                                formatted):
+  """The fake must also give what the sandbox gave, `formatted`."""
+  assert plain_text(formatted) == text
+  number = rubric_server.add_rubric(
+      "Lab", [criterion("A", long_description=text)])
+  written = rubric_server.rubrics[number]["data"][0]["long_description"]
+  assert written == formatted
+
 def test_outcome_description_is_left_as_html():
-  outcome = {"id": "_1", "outcome_id": 7, "long_description": "<p>a</p>"}
+  outcome = {"id": "_1", "outcome_id": 7, "long_description": "<p>a</p>",
+             "ratings": []}
   assert export_criteria([outcome]) == [outcome]
 
 def test_exported_settings_are_the_writable_ones():
@@ -215,9 +255,14 @@ Canvas itself is forgiving in ways that hurt: a criterion without a
 description becomes \enquote{No Description}, one without ratings is worth
 nothing, and an unknown key is ignored.
 We refuse these.
-We also refuse [[points]] that contradict the ratings, because Canvas would
-silently replace them (\cref{rubric-points}).
-Leaving [[points]] out is the simple way to write a criterion.
+So do we with a description that YAML reads as a boolean: [[Yes]] and [[No]]
+are likely names for ratings, but would become \enquote{True} and
+\enquote{False}.
+
+There are rubrics in Canvas that break the rule about ratings, and an export
+of them must be accepted.
+Such a criterion has an empty list of ratings, which nobody writes by mistake,
+so only a missing list is refused here.
 <<constants>>=
 CRITERION_KEYS = ("id", "description", "long_description", "points",
                   "criterion_use_range", "ignore_for_scoring", "ratings",
@@ -227,15 +272,15 @@ RATING_KEYS = ("id", "description", "long_description", "points")
 def validate_rubric(attributes):
   """Return error messages for the rubric keys of the front matter."""
   spec = attributes.get("rubric")
-  errors = settings_errors(attributes, attaching=isinstance(spec, str))
+  errors = settings_errors(attributes, attaching=is_name(spec))
   if spec is None:
     return errors
-  if isinstance(spec, str):
+  if is_name(spec):
     try:
-      re.compile(spec)
+      re.compile(str(spec))
     except re.error as e:
       errors.append(f"rubric: invalid regex '{spec}': {e}")
-    if not spec:
+    if spec == "":
       errors.append("rubric: the regex is empty; use [] to remove the rubric")
     return errors
   if not isinstance(spec, list):
@@ -245,12 +290,20 @@ def validate_rubric(attributes):
     errors += criterion_errors(f"rubric, criterion {number}", criterion)
   return errors
 
+def is_name(spec):
+  """Tell whether `spec` names a rubric, by a regex or a bare ID."""
+  return isinstance(spec, (str, int)) and not isinstance(spec, bool)
+
 def item_errors(where, item, keys):
   """Return errors in what criteria and ratings have in common."""
   if not isinstance(item, dict):
     return [f"{where}: must be a mapping"]
   errors = [f"{where}: unknown key '{key}'" for key in item
             if key not in keys]
+  for key in ("description", "long_description"):
+    if isinstance(item.get(key), bool):
+      return errors + [f"{where}: YAML reads the {key} as true or false; put "
+                       f"quotes around it"]
   if not str(item.get("description") or "").strip():
     errors.append(f"{where}: needs a description")
   if item.get("points") is not None and not is_number(item["points"]):
@@ -258,8 +311,12 @@ def item_errors(where, item, keys):
   return errors
 
 def is_number(value):
-  """Tell whether `value` is a number; YAML's yes is an int to Python."""
-  return isinstance(value, (int, float)) and not isinstance(value, bool)
+  """Tell whether `value` is a number that can be points.
+
+  YAML has infinity and not-a-number, and its yes is an int to Python.
+  """
+  return (isinstance(value, (int, float)) and not isinstance(value, bool)
+          and math.isfinite(value))
 
 def criterion_errors(where, criterion):
   """Return error messages for one criterion."""
@@ -267,7 +324,7 @@ def criterion_errors(where, criterion):
   if not isinstance(criterion, dict):
     return errors
   ratings = criterion.get("ratings")
-  if not isinstance(ratings, list) or not ratings:
+  if not isinstance(ratings, list):
     return errors + [f"{where}: needs a list of ratings, since Canvas takes "
                      f"the points of a criterion from them"]
   for number, rating in enumerate(ratings, start=1):
@@ -275,12 +332,6 @@ def criterion_errors(where, criterion):
     errors += item_errors(rating_where, rating, RATING_KEYS)
     if isinstance(rating, dict) and rating.get("points") is None:
       errors.append(f"{rating_where}: needs points")
-  if not errors and criterion.get("points") is not None:
-    highest = max(rating["points"] for rating in ratings)
-    if criterion["points"] != highest:
-      errors.append(f"{where}: has {criterion['points']} points but its "
-                    f"highest rating has {highest}; leave out the points "
-                    f"of the criterion or make them agree")
   return errors
 @
 
@@ -331,6 +382,7 @@ Let's verify that each mistake is named, and that a correct file passes.
 <<test functions>>=
 @pytest.mark.parametrize("attributes", [
     {}, {"rubric": None}, {"rubric": []}, {"rubric": "^Lab$"},
+    {"rubric": 9075}, {"rubric": [criterion("A", points=0, ratings=[])]},
     {"rubric": [criterion("A", id="_1", points=0.25)],
      "rubric_settings": {"title": "Lab", "hide_points": True},
      "use_rubric_for_grading": False}])
@@ -345,12 +397,17 @@ def test_valid_rubrics_have_no_errors(attributes):
     ({"rubric": [criterion("A"), criterion(" ")]},
      "criterion 2: needs a description"),
     ({"rubric": [criterion("A", desciption="x")]}, "'desciption'"),
-    ({"rubric": [criterion("A", ratings=[])]}, "needs a list of ratings"),
+    ({"rubric": True}, "list of criteria"),
+    ({"rubric": [{"description": "A"}]}, "needs a list of ratings"),
+    ({"rubric": [criterion(True)]}, "put quotes around it"),
+    ({"rubric": [criterion("A", ratings=[
+        {"description": False, "points": 0}])]}, "put quotes around it"),
+    ({"rubric": [criterion("A", ratings=[
+        {"description": "P", "points": float("nan")}])]}, "must be a number"),
     ({"rubric": [criterion("A", ratings=[{"description": "P"}])]},
      "rating 1: needs points"),
     ({"rubric": [criterion("A", ratings=[
         {"description": "P", "points": "1"}])]}, "must be a number"),
-    ({"rubric": [criterion("A", points=2)]}, "highest rating has 0.25"),
     ({"rubric_settings": {"id": 3}}, "unknown key 'id'"),
     ({"rubric_settings": {"title": ""}}, "title must be"),
     ({"rubric_settings": {"hide_points": "no"}}, "true or false"),
@@ -406,11 +463,17 @@ def recognize(items, known):
 [[prepare_criteria]] turns the criteria of a file into the complete criteria
 to send.
 An ID that the rubric does not have is dropped.
-What a file cannot express is carried over from the rubric: the alignment
-with a learning outcome, which the assignments API shows under a different
-name than the rubrics API takes.
 Everything else is as the file says, and a key it leaves out gets its
 default, since the list replaces the criteria.
+The points are the exception, whose default is what Canvas will make them,
+the highest rating.
+
+What a file cannot express is the alignment with a learning outcome, which the
+assignments API shows under a different name than the rubrics API takes.
+We carry it over from the rubric.
+In a file for another rubric there is nothing to carry it over from.
+Such a criterion would silently turn into an ordinary one, with the outcome's
+HTML as its text, so we refuse to write it.
 <<constants>>=
 OUTCOME_KEYS = ("learning_outcome_id", "mastery_points",
                 "ignore_for_scoring")
@@ -427,18 +490,29 @@ def prepare_criteria(criteria, current=()):
         "description": str(criterion["description"]).strip(),
         "long_description": normal_text(criterion.get("long_description")),
         "criterion_use_range": bool(criterion.get("criterion_use_range")),
+        "points": criterion.get("points"),
         "ratings": [],
     }
+    if new["points"] is None:
+      new["points"] = highest_rating(criterion)
     if known:
       new["id"] = known["id"]
     if is_outcome(known):
       new.update({key: known[key] for key in OUTCOME_KEYS
                   if known.get(key) is not None})
+      new["ignore_for_scoring"] = bool(
+          criterion.get("ignore_for_scoring",
+                        known.get("ignore_for_scoring")))
+    elif is_outcome(criterion):
+      raise ValueError(
+          f"the criterion '{new['description']}' is aligned with a learning "
+          f"outcome, and this rubric has no such criterion. Add it in Canvas "
+          f"first, or remove its outcome_id to get an ordinary criterion")
     elif criterion.get("ignore_for_scoring"):
       logger.warning(f"'{new['description']}' will count towards the score: "
                      f"Canvas keeps ignore_for_scoring only for criteria "
                      f"aligned with learning outcomes")
-    ratings = criterion["ratings"]
+    ratings = criterion.get("ratings") or []
     for rating, known_rating in zip(
         ratings, recognize(ratings, known.get("ratings") or [])):
       new["ratings"].append({
@@ -450,6 +524,11 @@ def prepare_criteria(criteria, current=()):
         new["ratings"][-1]["id"] = known_rating["id"]
     prepared.append(new)
   return prepared
+
+def highest_rating(criterion):
+  """Return the points of the highest rating of `criterion`."""
+  return max((rating["points"] for rating in criterion.get("ratings") or []),
+             default=0)
 
 def normal_text(text):
   """Return `text` with the line ends and margins Canvas gives it."""
@@ -487,6 +566,10 @@ def test_equal_descriptions_are_different_criteria():
   prepared = prepare_criteria([criterion("Works"), criterion("Works")], twins)
   assert ids(prepared) == ["_1", "_3"]
 
+def test_line_ends_are_those_of_canvas():
+  prepared = prepare_criteria([criterion("A", long_description="a\r\nb\n")])
+  assert prepared[0]["long_description"] == "a\nb"
+
 def test_ids_of_another_course_are_dropped():
   assert ids(prepare_criteria([criterion("New", id="_99")], CURRENT)) == [None]
 
@@ -494,6 +577,28 @@ def test_outcome_alignment_is_carried_over():
   prepared = prepare_criteria([criterion("Explains")], CURRENT)[0]
   assert prepared["learning_outcome_id"] == 7
   assert prepared["mastery_points"] == 3.0
+
+def test_outcome_of_another_rubric_is_refused():
+  """The assignments API says outcome_id, the rubrics API the other name."""
+  for name in ("outcome_id", "learning_outcome_id"):
+    with pytest.raises(ValueError, match="learning outcome"):
+      prepare_criteria([criterion("Explains", **{name: 7})])
+
+@pytest.mark.parametrize("ignored", [True, False])
+def test_an_outcome_can_be_ignored_for_scoring(rubric_server, ignored):
+  lab = rubric_server.add_assignment("Lab 1")
+  outcome = criterion("Explains", learning_outcome_id=7,
+                      ignore_for_scoring="false" if ignored else "true")
+  rubric_server.add_rubric("Labs", [outcome], lab)
+  change_rubric(rubric_server, lab, rubric=[
+      criterion("Explains", ignore_for_scoring=ignored)])
+  data = rubric_server.rubric_of(lab)["data"][0]
+  assert data["ignore_for_scoring"] is ignored
+  assert data["learning_outcome_id"] == 7
+  change_rubric(rubric_server, lab, rubric=[
+      criterion("Explains"), criterion("New")])
+  assert rubric_server.rubric_of(lab)["data"][0]["ignore_for_scoring"] is (
+      ignored)
 
 def test_ignoring_a_criterion_canvas_will_count_is_reported(caplog):
   prepare_criteria([criterion("Works", ignore_for_scoring=True)], CURRENT)
@@ -527,6 +632,8 @@ The number that Canvas adds to a title is not a difference either.
 Seven labs whose files all say [[title: Lab]] have the rubrics
 \enquote{Lab}, \enquote{Lab (1)} and so on, and must not be renamed at each
 push.
+The price is that \enquote{Lab (1)} cannot be renamed to \enquote{Lab}, even
+if that title is free, except through another title.
 <<functions>>=
 def same_title(wanted, actual):
   """Tell whether Canvas stores the title `wanted` as `actual`."""
@@ -590,36 +697,25 @@ def grading_associations(rubric):
           and association["purpose"] == "grading"]
 @
 
-A rubric named by a regex is looked up among the rubrics of the course.
-If the regex matches several and one of them is attached already, that one
-is meant, the rule we have for assignment groups and grading schemes
-(\cref{sec:assignment-group-spec}).
-All failures become [[ValueError]]: the commands take [[EmptyListError]] to
-mean that the \emph{assignment} does not exist, and with [[--create]] they
-would answer it by creating another one.
+A rubric named by a regex or ID is looked up as an assignment group is
+(\cref{sec:resolve-named-item}): if several match and one of them is attached
+already, that one is meant.
+The attached rubric may be missing from the course's listing, if it belongs to
+the whole department, so we add it.
 <<functions>>=
-def find_rubric(course, regex, current=None):
-  """Return the ID and title of the one rubric of `course` named by `regex`.
+def find_rubric(course, spec, current=None):
+  """Return the ID of the one rubric of `course` that `spec` names.
 
   `current` is the rubric attached now, which wins if several match.
   Raises ValueError if none or several match.
   """
-  def fields(rubric):
-    return [rubric.title or "", str(rubric.id)]
-
   rubrics = list(course.get_rubrics())
-  if current and any(re.search(regex, field)
-                     for rubric in rubrics if rubric.id == current["id"]
-                     for field in fields(rubric)):
-    return current["id"], current["title"]
-  try:
-    rubric = canvaslms.cli.content.match_item_by_regex(
-        rubrics, regex, [lambda r: fields(r)[0], lambda r: fields(r)[1]],
-        item_type="rubric", name_func=lambda r: r.title or "")
-  except (canvaslms.cli.EmptyListError,
-          canvaslms.cli.MultipleMatchesError) as e:
-    raise ValueError(str(e)) from e
-  return rubric.id, rubric.title
+  if current and current["id"] not in [rubric.id for rubric in rubrics]:
+    rubrics.append(types.SimpleNamespace(id=current["id"],
+                                         title=current["title"]))
+  return canvaslms.cli.content.resolve_named_item(
+      rubrics, spec, "rubric", "rubric", current and current["id"],
+      name_attr="title")
 @
 
 
@@ -661,7 +757,7 @@ def plan_rubric_change(course, assignment, attributes):
   if assignment is not None:
     rubric, association = attached_rubric(course, assignment)
 
-  if isinstance(spec, str):
+  if is_name(spec):
     <<plan to attach the rubric named by [[spec]]>>
   if spec == []:
     <<plan to detach the rubric>>
@@ -670,11 +766,16 @@ def plan_rubric_change(course, assignment, attributes):
 
 Attaching the rubric that is attached already leaves only the settings to
 look at, which the last case does.
+A rubric that takes another's place gets an association of its own, with all
+flags off.
+A key that is not in the file must leave things as they are, so we give the
+new association the flags of the old one.
 <<plan to attach the rubric named by [[spec]]>>=
-rubric_id, title = find_rubric(course, spec, rubric)
+rubric_id = find_rubric(course, spec, rubric)
 if rubric is None or rubric["id"] != rubric_id:
   refuse_if_assessed(course, assignment, rubric, association)
-  return RubricChange("attach", settings, rubric_id=rubric_id)
+  return RubricChange("attach", {**association_flags(association), **settings},
+                      rubric_id=rubric_id)
 spec = None
 <<plan to detach the rubric>>=
 if rubric is None:
@@ -694,22 +795,69 @@ def refuse_if_assessed(course, assignment, rubric, association):
   """Raise ValueError if `assignment` has been assessed with `rubric`."""
   if rubric is None:
     return
-  count = count_assessments(course, rubric).get(association["id"], 0)
+  count = len(assessed_criteria(course, assignment, rubric, association))
   if count:
     raise ValueError(
         f"'{assignment.name}' has {count} assessment(s) made with the rubric "
         f"'{rubric['title']}', which would be lost if it were removed or "
         f"replaced by another. Edit its criteria instead, or remove it in "
         f"Canvas first")
+@
 
-def count_assessments(course, rubric):
-  """Return how many assessments each association of `rubric` has."""
-  counts = {}
-  for assessment in request(course, "GET", f"rubrics/{rubric['id']}",
-                            include=["assessments"]).get("assessments") or []:
-    key = assessment["rubric_association_id"]
-    counts[key] = counts.get(key, 0) + 1
-  return counts
+Editing in place keeps the assessments, but only for the criteria that remain
+(\cref{rubric-replaces}).
+A criterion goes when its ID does, and for a file without IDs a corrected
+spelling is enough: we recognize a criterion by its description, and the new
+one does not look like the old one.
+Guessing that they are the same would be worse, since assessments would then
+move to a criterion they were not made for.
+So we refuse this too, and tell how to say that they are the same.
+Ratings are different: an assessment has the points as well as the rating, so
+it survives that a rating goes.
+<<functions>>=
+def refuse_if_criteria_lose_assessments(course, assignment, rubric,
+                                        association, criteria):
+  """Raise ValueError if writing `criteria` would orphan assessments."""
+  kept = [criterion.get("id") for criterion in criteria]
+  lost = [known for known in rubric["data"] if known["id"] not in kept]
+  if not lost:
+    return
+  assessed = set().union(
+      *assessed_criteria(course, assignment, rubric, association))
+  names = [f"'{known['description']}' (id: {known['id']})" for known in lost
+           if known["id"] in assessed]
+  if names:
+    raise ValueError(
+        f"'{assignment.name}' has been assessed on criteria that are not in "
+        f"the new rubric: {', '.join(names)}. If a criterion only has a new "
+        f"description, give it its old id; otherwise the assessments would "
+        f"be lost")
+@
+
+It would be natural to ask Canvas for the assessments of the rubric, but for
+an assignment that has been given a copy the answer lacks those made before
+(\cref{rubric-assessments}), which are the ones we must not lose.
+The assignment's submissions have them all.
+What they do not have is the peer reviews, so those we do ask the rubric for.
+<<functions>>=
+def assessed_criteria(course, assignment, rubric, association):
+  """Return, for each assessment, the IDs of the criteria it assesses.
+
+  The assessments are those that `association` holds for `assignment`.
+  """
+  submissions = canvasapi.paginated_list.PaginatedList(
+      canvasapi.canvas_object.CanvasObject, course._requester, "GET",
+      f"courses/{course.id}/assignments/{assignment.id}/submissions",
+      _kwargs=combine_kwargs(include=["rubric_assessment"], per_page=100))
+  found = [set(submission.rubric_assessment) for submission in submissions
+           if getattr(submission, "rubric_assessment", None)]
+  assessments = request(course, "GET", f"rubrics/{rubric['id']}",
+                        include=["assessments"]).get("assessments")
+  return found + [
+      {item.get("criterion_id") for item in assessment.get("data") or []}
+      for assessment in assessments or []
+      if assessment["rubric_association_id"] == association["id"]
+      and assessment.get("assessment_type") != "grading"]
 @
 
 That leaves writing.
@@ -725,6 +873,32 @@ The settings we compare with come from two places, the rubric and the
 association.
 Canvas may have [[null]] for a flag that was never set, which is the same
 as false.
+<<functions>>=
+def association_flags(association):
+  """Return the flags of `association`, none if there is no association."""
+  if not association:
+    return {}
+  return {key: association.get(key) or False for key in ASSOCIATION_FLAGS}
+@
+
+A criterion whose [[points]] contradict its ratings is refused, because Canvas
+would silently replace them (\cref{rubric-points}).
+Leaving [[points]] out is the simple way to write a criterion.
+Some rubrics in Canvas are like that already, and must not stop an edit of
+the rest of the assignment.
+We therefore look at the points only when there is something to write.
+<<functions>>=
+def refuse_contradicting_points(criteria):
+  """Raise ValueError if Canvas would change the points of `criteria`."""
+  errors = [f"the criterion '{criterion['description']}' has "
+            f"{criterion['points']} points but its highest rating has "
+            f"{highest_rating(criterion)}; leave out the points of the "
+            f"criterion or make them agree"
+            for criterion in criteria
+            if criterion["points"] != highest_rating(criterion)]
+  if errors:
+    raise ValueError("; ".join(errors))
+@
 
 One rubric must not be edited in place: one that belongs to another course,
 which the edit would change there too.
@@ -736,11 +910,12 @@ if rubric is None:
   if not spec:
     raise ValueError("there are settings for a rubric but no rubric; list "
                      "its criteria under 'rubric'")
-  return RubricChange("write", settings, prepare_criteria(spec))
+  criteria = prepare_criteria(spec)
+  refuse_contradicting_points(criteria)
+  return RubricChange("write", settings, criteria)
 
-current = {key: rubric.get(key) or False for key in RUBRIC_OWN_SETTINGS}
-current.update({key: association.get(key) or False
-                for key in ASSOCIATION_FLAGS})
+current = {**{key: rubric.get(key) or False for key in RUBRIC_OWN_SETTINGS},
+           **association_flags(association)}
 if "title" in settings and same_title(settings["title"], current["title"]):
   settings["title"] = current["title"]
 known = rubric["data"]
@@ -753,11 +928,14 @@ if comparable(criteria) == comparable(present):
   if not changed.intersection(RUBRIC_OWN_SETTINGS):
     return RubricChange("flags", settings, association=association)
 
+refuse_contradicting_points(criteria)
 settings.setdefault("title", current["title"])
 if rubric["context_type"] == "Course" and rubric["context_id"] != course.id:
   refuse_if_assessed(course, assignment, rubric, association)
   return RubricChange("write", {**current, **settings},
                       prepare_criteria(spec or present))
+refuse_if_criteria_lose_assessments(course, assignment, rubric, association,
+                                    criteria)
 return RubricChange("write", settings, criteria, rubric["id"], association,
                     len(grading_associations(rubric)) - 1)
 @
@@ -771,17 +949,15 @@ Canvas uses the same code for both, so we send both requests ourselves.
 
 The form has its oddities, and they are kept in one place.
 Lists are sent as mappings from their indices.
-Most flags are true only as [[1]], but [[criterion_use_range]] only as
-[[true]].
+[[canvasapi]] sends a boolean as [[true]] or [[false]].
+That is what the flags of a criterion need, but the other flags are true only
+as [[1]], and take [[true]] for false.
 <<functions>>=
 def rubric_form(change, target):
   """Return the form fields that write `change` for assignment `target`."""
   settings = change.settings
   rubric = {"title": settings["title"], "criteria": {
-      str(i): {**criterion,
-               "criterion_use_range":
-                   "true" if criterion["criterion_use_range"] else "false",
-               "ratings": dict(enumerate(criterion["ratings"]))}
+      str(i): {**criterion, "ratings": dict(enumerate(criterion["ratings"]))}
       for i, criterion in enumerate(change.criteria)}}
   if "free_form_criterion_comments" in settings:
     rubric.update(flag_form(settings, ["free_form_criterion_comments"]))
@@ -834,7 +1010,7 @@ def write_rubric_change(course, assignment, change, keep_points=True):
   else:
     <<write the criteria and settings of [[change]]>>
   refresh_rubric(course, assignment)
-  if keep_points and assignment.points_possible != points:
+  if keep_points and points not in (None, assignment.points_possible):
     request(course, "PUT", f"assignments/{assignment.id}",
             assignment={"points_possible": points})
     assignment.points_possible = points
@@ -847,6 +1023,8 @@ If the rubric was shared, Canvas has now made a copy
 (\cref{rubric-copies}).
 That is what an edit of \emph{one} assignment's file should do, but the
 teacher may have forgotten that the rubric was shared, so we say it.
+The last assignment left with a rubric that was shared gets a copy as well,
+and then there is nobody to share with.
 <<write the criteria and settings of [[change]]>>=
 change.settings.setdefault("title", assignment.name)
 form = rubric_form(change, assignment.id)
@@ -857,10 +1035,12 @@ if change.rubric_id is None:
 else:
   answer = request(course, "PUT", f"rubrics/{change.rubric_id}", **form)
   if answer["rubric"]["id"] != change.rubric_id:
+    reason = (f"is shared with {change.shared_with} other assignment(s), "
+              f"which keep it unchanged" if change.shared_with else
+              "is locked, since other assignments have used it")
     logger.warning(
-        f"The rubric of '{assignment.name}' was shared with "
-        f"{change.shared_with} other assignment(s), which keep it "
-        f"unchanged; '{assignment.name}' now has a rubric of its own, "
+        f"The rubric '{change.settings['title']}' {reason}; "
+        f"'{assignment.name}' now has a rubric of its own, "
         f"'{answer['rubric']['title']}'")
 @
 
@@ -881,6 +1061,27 @@ def refresh_rubric(course, assignment):
 @
 
 With the fresh assignment at hand we can also check the outcome.
+Some Canvas servers do not let the association change [[hide_points]], and
+ignore the request without a word\footnote{%
+  According to its source, Canvas takes the setting only if the feature
+  \enquote{enhanced rubrics} is enabled.
+}.
+The user must hear that students see what was meant to be hidden.
+We leave out the two flags that [[hide_points]] turns off, which can differ
+from the request for a good reason.
+<<report what the user may not expect of [[assignment]]>>=
+actual = {**(assignment.rubric_settings or {}),
+          "use_for_grading": assignment.use_rubric_for_grading}
+overruled = (("use_for_grading", "hide_score_total")
+             if change.settings.get("hide_points") else ())
+for key in ASSOCIATION_FLAGS:
+  if key in change.settings and key not in overruled:
+    if bool(actual.get(key)) != change.settings[key]:
+      logger.warning(f"Canvas did not set {key} to "
+                     f"{str(change.settings[key]).lower()} for "
+                     f"'{assignment.name}'")
+@
+
 Canvas accepts a rubric whose points add up to something else than the
 assignment is worth, but when the rubric sets the grade, that is rarely
 meant.
@@ -928,13 +1129,11 @@ def test_list_edits_the_rubric_in_place(rubric_server):
   number = rubric_server.add_rubric(
       "Lab", [criterion("A"), criterion("B")], lab)
   old = rubric_server.rubric_of(lab)["data"][1]["id"]
-  rubric_server.assess(lab)
   change_rubric(rubric_server, lab, rubric=[criterion("B"), criterion("C")])
   rubric = rubric_server.rubric_of(lab)
   assert rubric["id"] == number and rubric["title"] == "Lab"
   assert descriptions(rubric) == ["B", "C"]
   assert rubric["data"][0]["id"] == old
-  assert len(rubric_server.assessments) == 1
 
 def test_six_criteria_become_one(rubric_server):
   lab = rubric_server.add_assignment("Lab 1", points_possible=0.25)
@@ -948,11 +1147,11 @@ def test_regex_attaches_a_rubric_of_the_course(rubric_server):
   number = rubric_server.add_rubric("Labs", [criterion("A")], labs[0])
   rubric_server.add_rubric("Labs, old", [criterion("A")], labs[1])
   change_rubric(rubric_server, labs[2], rubric="^Labs$")
-  change_rubric(rubric_server, labs[1], rubric=f"^{number}$")
+  change_rubric(rubric_server, labs[1], rubric=number)
   assert [rubric_server.rubric_of(lab)["id"] for lab in labs] == [number] * 3
 
 @pytest.mark.parametrize("regex, message", [
-    ("^Exam$", "No rubrics match"), ("^Lab", "matches 2 rubrics")])
+    ("^Exam$", "no rubric matches"), ("^Lab", "matches 2 rubrics")])
 def test_regex_must_name_one_rubric(rubric_server, regex, message):
   one, two, new = [rubric_server.add_assignment(n) for n in "ABC"]
   rubric_server.add_rubric("Lab 1", [criterion("A")], one)
@@ -1063,6 +1262,56 @@ def test_a_setting_can_be_turned_off(rubric_server):
   assert assignment.use_rubric_for_grading is False
   assert assignment.rubric_settings["free_form_criterion_comments"] is False
 
+def test_a_replaced_rubric_leaves_its_settings(rubric_server):
+  one, two = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.add_rubric("Old", [criterion("A")], one)
+  rubric_server.add_rubric("New", [criterion("A")], two)
+  rubric_server.association_of(one).update(use_for_grading=True,
+                                           hide_score_total=True)
+  assignment = change_rubric(rubric_server, one, rubric="^New$",
+                             rubric_settings={"hide_score_total": False})
+  assert assignment.use_rubric_for_grading is True
+  assert assignment.rubric_settings["hide_score_total"] is False
+
+def test_an_ignored_setting_is_reported(rubric_server, caplog):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Labs", [criterion("A")], lab)
+  rubric_server.ignored_flags = ("hide_points",)
+  change_rubric(rubric_server, lab, rubric_settings={"hide_points": True})
+  assert "did not set hide_points to true" in caplog.text
+
+def test_flags_that_hide_points_turns_off_are_not_reported(rubric_server,
+                                                           caplog):
+  one, two = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.add_rubric("Old", [criterion("A")], one)
+  rubric_server.add_rubric("New", [criterion("A")], two)
+  rubric_server.association_of(one)["use_for_grading"] = True
+  assignment = change_rubric(rubric_server, one, rubric="^New$",
+                             rubric_settings={"hide_points": True})
+  assert assignment.rubric_settings["hide_points"] is True
+  assert "did not set" not in caplog.text
+
+def test_points_that_contradict_the_ratings_are_refused(rubric_server):
+  lab = rubric_server.add_assignment("Lab 1")
+  for rubric in ([criterion("A", points=2)],
+                 [criterion("A", points=2, ratings=[])]):
+    with pytest.raises(ValueError, match="has 2 points but its highest"):
+      change_rubric(rubric_server, lab, rubric=rubric)
+  assert rubric_server.writes == []
+
+@pytest.mark.parametrize("oddity", [{"ratings": []}, {"ratings": None}, {}])
+def test_an_odd_rubric_in_canvas_does_not_stop_other_edits(rubric_server,
+                                                           oddity):
+  """Such as one whose points are not those of its highest rating."""
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Labs", [criterion("A")], lab)
+  rubric_server.rubric_of(lab)["data"][0].update(points=3.0, **oddity)
+  exported = export_criteria(rubric_server.course.get_assignment(lab).rubric)
+  change_rubric(rubric_server, lab, rubric=exported)
+  assert rubric_server.writes == []
+  with pytest.raises(ValueError, match="3.0 points but"):
+    change_rubric(rubric_server, lab, rubric=exported + [criterion("B")])
+
 def test_settings_need_a_rubric(rubric_server):
   lab = rubric_server.add_assignment("Lab 1")
   with pytest.raises(ValueError, match="no rubric"):
@@ -1103,12 +1352,15 @@ def test_editing_one_assignment_leaves_the_others_their_rubric(
   one, two = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
   number = rubric_server.add_rubric("Labs", [criterion("A")], one, two)
   rubric_server.assess(one)
-  change_rubric(rubric_server, one, rubric=[criterion("B")])
-  assert descriptions(rubric_server.rubric_of(one)) == ["B"]
+  change_rubric(rubric_server, one, rubric=[criterion("A"), criterion("B")])
+  assert descriptions(rubric_server.rubric_of(one)) == ["A", "B"]
   assert rubric_server.rubric_of(two)["id"] == number
   assert descriptions(rubric_server.rubric_of(two)) == ["A"]
   assert len(rubric_server.assessments) == 1
   assert "shared with 1 other assignment(s)" in caplog.text
+  change_rubric(rubric_server, two, rubric=[criterion("C")])
+  assert rubric_server.rubric_of(two)["id"] != number
+  assert "'Labs' is locked" in caplog.text
 
 def test_flags_of_one_assignment_leave_the_rubric_shared(rubric_server):
   one, two = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
@@ -1132,6 +1384,32 @@ def test_rubric_of_another_course_is_not_edited(rubric_server):
   assert rubric_server.rubric_of(lab)["id"] != number
   assert descriptions(rubric_server.rubric_of(lab)) == ["B"]
 
+def test_leaving_a_rubric_of_another_course(rubric_server):
+  """The settings come along, and the assessments stop it."""
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Labs", [criterion("A")], lab, context_id=2)
+  rubric_server.association_of(lab)["use_for_grading"] = True
+  rubric_server.assess(lab)
+  with pytest.raises(ValueError, match="has 1 assessment"):
+    change_rubric(rubric_server, lab, rubric=[criterion("A"), criterion("B")])
+  rubric_server.assessments.clear()
+  assignment = change_rubric(rubric_server, lab,
+                             rubric=[criterion("A"), criterion("B")])
+  assert assignment.use_rubric_for_grading is True
+
+def test_an_attached_rubric_need_not_be_listed(rubric_server):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Department", [criterion("A")], lab,
+                           context_type="Account", context_id=9)
+  change_rubric(rubric_server, lab, rubric="^Department$")
+  assert rubric_server.writes == []
+
+def test_a_refusal_by_canvas_is_an_error(rubric_server):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.refusal = {"error": True, "messages": ["Nope"]}
+  with pytest.raises(ValueError, match="Nope"):
+    change_rubric(rubric_server, lab, rubric=[criterion("A")])
+
 @pytest.mark.parametrize("rubric", [[], "^Other$"])
 def test_assessments_are_not_thrown_away(rubric_server, rubric):
   lab, other = [rubric_server.add_assignment(n) for n in ("Lab", "Other")]
@@ -1142,10 +1420,54 @@ def test_assessments_are_not_thrown_away(rubric_server, rubric):
     change_rubric(rubric_server, lab, rubric=rubric)
   assert rubric_server.writes == []
 
-def test_assessments_of_other_assignments_do_not_matter(rubric_server):
+def test_assessments_follow_an_assignment_to_its_copy(rubric_server):
+  """The rubric that was copied is the one that lists them."""
   one, two = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
   rubric_server.add_rubric("Labs", [criterion("A")], one, two)
-  rubric_server.assess(two)
+  rubric_server.assess(one)
+  change_rubric(rubric_server, one, rubric=[criterion("A"), criterion("B")])
+  with pytest.raises(ValueError, match="has 1 assessment"):
+    change_rubric(rubric_server, one, rubric=[])
+  assert rubric_server.rubric_of(one) is not None
+
+def test_peer_reviews_count_as_assessments(rubric_server):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Labs", [criterion("A")], lab)
+  rubric_server.assess(lab, kind="peer_review")
+  for rubric in ([], [criterion("B")]):
+    with pytest.raises(ValueError, match="assess"):
+      change_rubric(rubric_server, lab, rubric=rubric)
+
+@pytest.mark.parametrize("rubric", [
+    [criterion("Explains the code"), criterion("Works")],
+    [criterion("Works")]])
+def test_an_assessed_criterion_does_not_vanish(rubric_server, rubric):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric(
+      "Labs", [criterion("Explains teh code"), criterion("Works")], lab)
+  known = rubric_server.rubric_of(lab)["data"][0]["id"]
+  rubric_server.assess(lab)
+  with pytest.raises(ValueError, match=f"teh code' \\(id: {known}\\)"):
+    change_rubric(rubric_server, lab, rubric=rubric)
+  assert rubric_server.writes == []
+  change_rubric(rubric_server, lab, rubric=[
+      criterion("Explains the code", id=known), criterion("Works")])
+  assert descriptions(rubric_server.rubric_of(lab)) == [
+      "Explains the code", "Works"]
+
+def test_a_criterion_nobody_was_assessed_on_can_go(rubric_server):
+  lab = rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Labs", [criterion("A")], lab)
+  rubric_server.assess(lab)
+  change_rubric(rubric_server, lab, rubric=[criterion("A"), criterion("B")])
+  change_rubric(rubric_server, lab, rubric=[criterion("A")])
+  assert descriptions(rubric_server.rubric_of(lab)) == ["A"]
+
+@pytest.mark.parametrize("kind", ["grading", "peer_review"])
+def test_assessments_of_other_assignments_do_not_matter(rubric_server, kind):
+  one, two = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.add_rubric("Labs", [criterion("A")], one, two)
+  rubric_server.assess(two, kind)
   change_rubric(rubric_server, one, rubric=[])
   assert rubric_server.rubric_of(one) is None
   assert len(rubric_server.assessments) == 1
