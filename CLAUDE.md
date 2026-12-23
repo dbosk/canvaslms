@@ -660,6 +660,7 @@ src/canvaslms/
 │   ├── users.nw      # User listing
 │   ├── assignments.nw
 │   ├── submissions.nw
+│   ├── rubrics.nw    # Writing rubrics: `rubric:` in assignment files
 │   ├── grade.nw      # Grading functionality
 │   ├── results.nw    # Results processing
 │   ├── calendar.nw   # Calendar events
@@ -915,6 +916,18 @@ def example_command(config, canvas, args):
 - `course.get_assignments()` → Assignment objects
 - `course.get_users()` → User objects
 - `assignment.get_submissions()` → Submission objects
+
+### Rubrics
+
+All rubric writes go through `src/canvaslms/cli/rubrics.nw`:
+`plan_rubric_change` reads Canvas (uncached) and refuses, before the assignment
+is written; `write_rubric_change` writes after it. "What Canvas does with a
+rubric" there lists behaviour observed live that is easy to get wrong: a shared
+rubric is copied on any `PUT` to it (flags go through the association instead),
+`long_description` is text in, HTML out, and replacing or detaching a rubric
+loses its assessments. The `rubric_server` fixture (`tests/conftest.nw`) is a
+stateful fake Canvas with those rules; change it only after checking the rule in
+the sandbox.
 
 ### Error Handling
 
