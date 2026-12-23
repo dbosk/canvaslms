@@ -1174,9 +1174,11 @@ try:
     request(course, "PUT", f"assignments/{assignment.id}",
             assignment={"points_possible": points})
     assignment.points_possible = points
-except FAILURES as e:
-  raise ValueError(f"'{assignment.name}' should be worth {points} points, but "
-                   f"its rubric may have changed that: {e}") from e
+except (KeyboardInterrupt, *FAILURES):
+  if keep_points and points is not None:
+    logger.error(f"'{assignment.name}' should be worth {points} points, but "
+                 f"its rubric may have changed that")
+  raise
 @
 
 A new rubric is named after its assignment unless the file names it.
@@ -2089,16 +2091,20 @@ def refuse_if_not_editable(course, rubric):
                      f"attach it to an assignment")
   if shared < 2:
     return
+  refuse_if_any_assessed(course, rubric, uses(course, rubric))
+
+def refuse_if_any_assessed(course, rubric, used):
+  """Raise ValueError if any of `used`, from `uses`, has been assessed."""
   counts = [(assignment, len(assessed_criteria(course, assignment, rubric,
                                                association)))
-            for assignment, association in uses(course, rubric)]
+            for assignment, association in used]
   assessed = [f"'{assignment.name}' ({count})"
               for assignment, count in counts if count]
   if assessed:
     raise ValueError(
         f"the rubric '{rubric['title']}' is shared, and changing it would "
-        f"lose the assessments made with it: {', '.join(assessed)}. Nothing "
-        f"was changed. To change it for one assignment, which then gets a "
+        f"lose the assessments made with it: {', '.join(assessed)}. It was "
+        f"not changed. To change it for one assignment, which then gets a "
         f"copy and keeps its assessments, use 'canvaslms assignments edit'")
 
 def refuse_if_not_owned(course, rubric):
@@ -2192,14 +2198,14 @@ first, detached = used[0][0], []
 try:
   for assignment, association in used[1:]:
     refuse_if_replaced(course, assignment, rubric)
-    refuse_if_assessed(course, assignment, rubric, association)
+    refuse_if_any_assessed(course, rubric, [(assignment, association)])
     refuse_if_replaced(course, first, rubric)
     detached.append((assignment, association))
     write_rubric_change(course, assignment, RubricChange(
         "detach", association=association))
   if detached:
     refuse_if_replaced(course, first, rubric)
-    refuse_if_assessed(course, first, rubric, used[0][1])
+    refuse_if_any_assessed(course, rubric, used[:1])
   write_rubric_change(course, first, change)
 finally:
   complete = attach_again(course, rubric, detached)
@@ -2414,7 +2420,7 @@ def test_an_assessment_made_during_the_edit_is_kept(rubric_server, labs_file,
          lambda: rubric_server.assess(labs[lab]))
   with pytest.raises(SystemExit):
     run_rubrics(rubric_server, "edit", "-f", labs_file)
-  assert f"'Lab {lab + 1}' has 1 assessment" in caplog.text
+  assert f"made with it: 'Lab {lab + 1}' (1). It was not" in caplog.text
   assert len(rubric_server.assessments) == 1
   assert [rubric_server.rubric_of(lab)["id"] for lab in labs] == [number] * 3
   assert descriptions(rubric_server.rubrics[number]) == ["Old"]
@@ -2671,7 +2677,8 @@ We fetch it once more when the user has accepted, for the assignments that use
 it now.
 
 If anything goes wrong the text must not be lost, so we save it and tell where.
-Only a user who chooses to discard the changes loses them.
+Only a user who discards the changes loses them, or ends the editor with an
+error, which is how some editors are told to abandon an edit.
 <<functions>>=
 def edit_in_editor(course, rubric):
   """Let the user edit `rubric` in their editor, and write the result."""
@@ -3090,6 +3097,32 @@ def test_attach_tells_points_it_could_not_put_back(rubric_server, caplog):
     run_rubrics(rubric_server, "attach", "-R", "^Labs$", "-a", "^Lab 1$",
                 "--use-for-grading")
   assert "'Lab 1' should be worth 5.0 points" in caplog.text
+
+def test_an_interruption_tells_the_points(rubric_server, caplog):
+  rubric_server.add_assignment("Lab 1")
+  rubric_server.add_rubric("Labs", [criterion("A")])
+  def interrupt(method, path):
+    if path.startswith("/assignments"):
+      raise KeyboardInterrupt
+  rubric_server.failing = interrupt
+  with pytest.raises(KeyboardInterrupt):
+    run_rubrics(rubric_server, "attach", "-R", "^Labs$", "-a", "^Lab 1$",
+                "--use-for-grading")
+  assert "'Lab 1' should be worth 5.0 points" in caplog.text
+
+@pytest.mark.parametrize("points, keep_points", [(None, True), (0.0, False)])
+def test_points_that_nobody_set_are_not_told(rubric_server, monkeypatch,
+                                             caplog, points, keep_points):
+  lab = rubric_server.add_assignment("Lab 1", points_possible=points)
+  assignment = rubric_server.course.get_assignment(lab)
+  change = plan_rubric_change(rubric_server.course, assignment,
+                              {"rubric": [criterion("A")]})
+  def fail(course, assignment):
+    raise requests.exceptions.ConnectionError("lost")
+  monkeypatch.setattr("canvaslms.cli.rubrics.refresh_rubric", fail)
+  with pytest.raises(requests.exceptions.ConnectionError):
+    write_rubric_change(rubric_server.course, assignment, change, keep_points)
+  assert "should be worth" not in caplog.text
 
 def test_a_detachment_that_stops_halfway_can_be_finished(rubric_server,
                                                          capsys):
