@@ -736,6 +736,9 @@ December 2026:
   was to change;
 \item the assessments follow the association, but are still listed under the
   original rubric and not under the copy;
+\item asked for the assessments of a rubric, Canvas tells which criteria they
+  are about only if asked for the full style, and the submissions tell only
+  of those that set the grade;
 \item the original stays locked after the copy, so the next edit of it gives
   a copy too, although a single assignment is left; attaching or detaching
   an assignment is what makes Canvas count again;
@@ -747,6 +750,10 @@ December 2026:
 \item removing the last association deletes the rubric, unless the course
   has it bookmarked.
 \end{itemize}
+Two rules come from Canvas's source instead, as the sandbox had no example: a
+criterion aligned with a learning outcome gets the description of the outcome
+whatever is sent, and a provisional grade in moderated grading is an assessment
+of another artifact than the submission.
 It answers through [[responses]], so that everything from the command to
 the encoded form fields is the real code.
 <<rubric server fixture>>=
@@ -778,6 +785,8 @@ class RubricServer:
                 ("DELETE", r"/rubric_associations/(\d+)", self.detach),
                 ("GET", r"/assignments/(\d+)/submissions",
                  self.list_submissions),
+                ("GET", r"/assignments/(\d+)/peer_reviews",
+                 self.list_peer_reviews),
                 ("GET", r"/assignment_groups", lambda *_: [
                     {"id": 1, "name": "Labs"}]),
                 ("GET", r"/modules", lambda *_: [])):
@@ -797,7 +806,8 @@ class RubricServer:
                     return 500, {}, "{}"
                 if self.refusal:
                     return 200, {}, json.dumps(self.refusal)
-            form = nested_form(request.body)
+            form = nested_form(request.body or
+                               urllib.parse.urlsplit(request.url).query)
             number = url.match(request.url).group(1)
             found = answer(int(number) if number and number.isdigit()
                            else None, form)
@@ -824,7 +834,10 @@ def nested_form(body):
         level = form
         for name in outer:
             level = level.setdefault(name, {})
-        level[last] = value
+        if key.endswith("[]"):
+            level.setdefault(last, []).append(value)
+        else:
+            level[last] = value
     return form
 @
 
@@ -883,14 +896,17 @@ def add_rubric(self, title, criteria, *assignments, **fields):
         self.associate(number, assignment, "Assignment", "grading")
     return number
 
-def assess(self, assignment, kind="grading"):
-    """Assess a student's submission to `assignment` with its rubric."""
+def assess(self, assignment, kind="grading", artifact="Submission"):
+    """Assess a student's submission to `assignment` with its rubric.
+
+    A provisional grade is another `artifact`, which moderated grading uses.
+    """
     association = self.association_of(assignment)
     rubric = self.rubrics[association["rubric_id"]]
     self.assessments.append(
         {"id": next(self.ids), "rubric_id": rubric["id"],
          "rubric_association_id": association["id"],
-         "artifact_type": "Submission", "assessment_type": kind,
+         "artifact_type": artifact, "assessment_type": kind,
          "data": [{"criterion_id": criterion["id"], "points": 0.25}
                   for criterion in rubric["data"]]})
 
@@ -933,15 +949,28 @@ def show_assignment(self, number, form):
     if number in self.assignments:
         return self.assignment_json(number)
 
-def list_submissions(self, number, form):
+def assessments_of(self, number):
+    """Return the assessments of assignment `number`, whatever the rubric."""
     association = self.association_of(number)
+    return [a for a in self.assessments if association
+            and a["rubric_association_id"] == association["id"]]
+
+def list_submissions(self, number, form):
+    asked = "rubric_assessment" in form.get("include", [])
     return [{"id": 1, "user_id": 1, "assignment_id": number}] + [
         {"id": a["id"], "user_id": a["id"], "assignment_id": number,
-         "rubric_assessment": {d["criterion_id"]: {"points": d["points"]}
-                               for d in a["data"]}}
-        for a in self.assessments
-        if association and a["rubric_association_id"] == association["id"]
-        and a["assessment_type"] == "grading"]
+         **({"rubric_assessment": {
+             d["criterion_id"]: {"points": d["points"]} for d in a["data"]}}
+            if asked else {})}
+        for a in self.assessments_of(number)
+        if (a["assessment_type"], a["artifact_type"]) == (
+            "grading", "Submission")]
+
+def list_peer_reviews(self, number, form):
+    return [{"id": 1, "workflow_state": "assigned"}] + [
+        {"id": a["id"], "workflow_state": "completed"}
+        for a in self.assessments_of(number)
+        if a["assessment_type"] == "peer_review"]
 
 def write_assignment(self, number, form):
     fields = form["assignment"]
@@ -965,8 +994,10 @@ def show_rubric(self, number, form):
         return {**self.rubrics[number],
                 "associations": [a for a in self.associations.values()
                                  if a["rubric_id"] == number],
-                "assessments": [a for a in self.assessments
-                                if a["rubric_id"] == number]}
+                "assessments": [
+                    a if form.get("style") == "full" else
+                    {k: v for k, v in a.items() if k != "data"}
+                    for a in self.assessments if a["rubric_id"] == number]}
 
 def store_criteria(self, rubric, form):
     title, taken = form["title"], [r["title"] for r in self.rubrics.values()
@@ -996,6 +1027,7 @@ def store_criteria(self, rubric, form):
         if "learning_outcome_id" in sent:
             criterion["learning_outcome_id"] = int(
                 sent["learning_outcome_id"])
+            criterion["long_description"] = "<p>The outcome</p>"
             criterion["ignore_for_scoring"] = (
                 sent.get("ignore_for_scoring") in ("true", "1"))
         rubric["data"].append(criterion)
