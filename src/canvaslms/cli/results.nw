@@ -36,7 +36,7 @@ import argparse
 import csv
 import canvasapi.exceptions
 import canvasapi.submission
-import datetime as dt
+import arrow
 import importlib
 import importlib.machinery
 import importlib.util
@@ -59,6 +59,8 @@ functionality it verifies.
 <<test [[results.py]]>>=
 """Tests for the canvaslms.cli.results module."""
 import argparse
+import datetime as dt
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -127,6 +129,11 @@ Lists results of a course for export, for instance to the `ladok report`
 command. Output format, CSV:
 
   <course code> <component code> <student identifier> <grade> <grade date> <graders ...>
+
+The grade date is the day when the student submitted or, if nothing was
+submitted, when the grade was set. It is the day in the local timezone; set
+the environment variable TZ to use another one, such as TZ=Europe/Stockholm.
+A grade that Canvas has no date for gets a warning.
 
 The graders are everyone who graded a version of the submission. When Canvas
 cannot give a submission's history, for instance for a student who has left
@@ -543,14 +550,26 @@ This gives a trivial [[yield]] statement at the end.
 for submission in submissions_list:
   if submission.grade is not None:
     if filter_grade(submission.grade, args.filter_grades):
+      day = grade_day(submission)
+      if day is None:
+        <<warn that the row of [[submission]] has no date>>
       yield [
         submission.assignment.course.course_code,
         submission.assignment.name,
         result_identifier(submission.user, args),
         submission.grade,
-        round_to_day(submission.submitted_at or submission.graded_at),
+        day,
         *all_graders(submission)
       ]
+@
+
+The rows are meant for LADOK, and an empty date in one of a few hundred is
+easily missed.
+<<warn that the row of [[submission]] has no date>>=
+canvaslms.cli.warn(
+  f"{submission.assignment.course.course_code} "
+  f"{submission.assignment.name}: {submission_owner(submission)} has "
+  f"{submission.grade} without any date, so the row has none either")
 @
 
 To create the list of submissions, [[submissions_list]], we have to do the
@@ -951,16 +970,127 @@ def test_missing_assignments_honours_optional_assignments():
 @
 
 
-\section{Fixing the dates}
+\section{Fixing the dates}\label{sec:grade-day}
 
 We want the grade date to be a date, not the timestamp supplied by Canvas.
 For instance, LADOK wants dates, not timestamps.
+
+Canvas gives its timestamps in UTC, so the date must not be cut out of the
+text.
+We used to do that, and a student who submitted half an hour past midnight on
+25 August in Sweden, [[2026-08-24T22:30:00Z]] to Canvas, had the result dated
+the 24th.
+The day that counts is the one at the course, which we take to be the one
+where the command is run; [[local_timezone]] knows whether that day has
+daylight saving time (\cref{sec:utils:local-zone}).
 <<functions>>=
 def round_to_day(timestamp):
   """
-  Takes a Canvas timestamp and returns the corresponding datetime.date object.
+  Takes a Canvas timestamp and returns the corresponding datetime.date object,
+  the day it was in the local timezone.
   """
-  return dt.date.fromisoformat(timestamp.split("T")[0])
+  return arrow.get(timestamp).to(
+    canvaslms.cli.utils.local_timezone()).date()
+@
+
+Which of its timestamps a submission is dated by is the same everywhere: the
+submission date, which says when the student did the work, or else the grading
+date, as for an oral presentation with nothing to submit.
+Every summary module had a copy of that choice and of the conversion, so each
+of them had the wrong date.
+Now they ask this function.
+
+A submission can have a grade but neither date, since Canvas does not promise
+any for grades that were entered by other means.
+That is no reason to lose the results of a whole course, so the answer is then
+[[None]].
+But neither may the result disappear unnoticed: the listing of single
+assignments prints an empty date and warns, since LADOK takes no row without
+one, and the summary of a group, which leaves out the student, names them
+(\cref{sec:undated-grades}).
+<<functions>>=
+def grade_day(submission):
+  """
+  Returns the day (a datetime.date, in the local timezone) that the result of
+  submission is dated: when it was submitted, or else graded. None if neither.
+  """
+  timestamp = submission.submitted_at or submission.graded_at
+  return round_to_day(timestamp) if timestamp else None
+@
+
+Let us verify this in a zone that is two hours ahead of UTC in the summer and
+one hour in the winter: half past ten in the evening is the next day in
+August, but not in January.
+<<test functions>>=
+@pytest.fixture
+def stockholm(monkeypatch):
+  """Pin the local timezone"""
+  monkeypatch.setenv("TZ", "Europe/Stockholm")
+  time.tzset()
+  yield
+  monkeypatch.undo()
+  time.tzset()
+
+@pytest.mark.parametrize("submitted_at, graded_at, day", [
+  ("2026-08-24T22:30:00Z", "2026-08-30T10:00:00Z", dt.date(2026, 8, 25)),
+  ("2026-08-24T21:30:00Z", None, dt.date(2026, 8, 24)),
+  ("2026-01-24T22:30:00Z", None, dt.date(2026, 1, 24)),
+  (None, "2026-12-31T23:30:00Z", dt.date(2027, 1, 1)),
+  (None, None, None),
+])
+def test_grade_day_is_local(stockholm, grading_objects, submitted_at,
+                            graded_at, day):
+  assert results_module.grade_day(grading_objects.submission(
+    "P", submitted_at=submitted_at, graded_at=graded_at)) == day
+@
+
+All the grading modules must agree, so we ask each one that the package offers
+to summarize a single assignment, including those written after this test.
+<<test functions>>=
+@pytest.mark.parametrize(
+  "name", [name for name, _ in results_module.list_grading_modules()])
+def test_every_grading_module_dates_by_the_local_day(
+    stockholm, grading_objects, name):
+  module = results_module.load_module(f"canvaslms.grades.{name}")
+  assignment = grading_objects.graded(grading_objects.submission(
+    "P", submitted_at="2026-08-24T22:30:00Z"))
+
+  [(_, _, day, *_)] = module.summarize_group(
+    [assignment], [grading_objects.user()])
+
+  assert day == dt.date(2026, 8, 25)
+@
+
+The listing of single assignments uses the same function.
+A grade without any date gets an empty field instead of stopping the export.
+<<test functions>>=
+def test_assignment_results_are_dated_by_the_local_day(
+    stockholm, grading_objects, monkeypatch, caplog):
+  submissions = [
+    grading_objects.submission("P", submitted_at="2026-08-24T22:30:00Z"),
+    grading_objects.submission("P"),
+    grading_objects.submission(None)]
+  for submission in submissions:
+    submission.user = SimpleNamespace(id=1, integration_id="i1",
+                                      login_id="stud1")
+    submission.assignment = grading_objects.graded(submission)
+    submission.assignment.course.course_code = "XX1000"
+  monkeypatch.setattr(results_module.assignments, "process_assignment_option",
+                      lambda canvas, args: [])
+  monkeypatch.setattr(results_module.users, "process_user_or_group_option",
+                      lambda canvas, args: [])
+  monkeypatch.setattr(results_module.submissions, "list_submissions",
+                      lambda *args, **kwargs: submissions)
+  monkeypatch.setattr(results_module.submissions, "filter_submissions",
+                      lambda submissions, users: submissions)
+
+  rows = results_module.summarize_assignments(None, argparse.Namespace(
+    missing=False, identifier=None, filter_grades=""))
+
+  assert [row[4] for row in rows] == [dt.date(2026, 8, 25), None]
+  assert [record.getMessage().split(": ", 1)[1]
+          for record in caplog.records] == [
+    "XX1000 Lab 1: stud1 has P without any date, so the row has none either"]
 @
 
 \section{Getting all graders for a submission}
@@ -1107,17 +1237,22 @@ they fetched themselves, which have none.
 So it is not one of the Canvas attributes that the normalization guarantees,
 and we read it with a default.
 <<functions>>=
+def student_name(user):
+  """
+  Returns the student's login ID, or their Canvas user ID if there is none.
+  """
+  user = canvaslms.cli.utils.ensure_user_attrs(user)
+  return user.login_id or f"user id {user.id}"
+
 def submission_owner(submission):
   """
-  Returns the student's login ID, or their Canvas user ID when the
-  submission carries no `user` or that user has no login ID.
+  Returns the name of the student, as `student_name`, or their Canvas user ID
+  when the submission carries no `user`.
   """
   user = getattr(submission, "user", None)
-  if user is not None:
-    user = canvaslms.cli.utils.ensure_user_attrs(user)
-    if user.login_id:
-      return user.login_id
-  return f"user id {submission.user_id}"
+  if user is None:
+    return f"user id {submission.user_id}"
+  return student_name(user)
 @
 
 Let's verify this through the [[results]] command itself, since the crash
@@ -1401,18 +1536,32 @@ We simply call the [[summary.summarize_group]] function with the assignments
 and users and process the results.
 <<produce a list of grades>>=
 <<load the correct summary module as [[summary]]>>
-for user, grade, grade_date, *graders in summary.summarize_group(
-  assignments_list, users_list):
-    <<check if we should skip based on [[grade]]>>
-    yield [
-      course.course_code,
-      assignment_group.name,
-      result_identifier(user, args),
-      grade,
-      grade_date,
-      *graders
-    ]
-@ We will now cover the [[summarize_group]] function in the [[summary]] module.
+yield from summary_rows(summary, course, assignment_group,
+                        assignments_list, users_list, args)
+@
+
+An assignment group and a module are both a name and some assignments here, so
+the rows are made in one place.
+We will cover the [[summarize_group]] function in the [[summary]] module below.
+<<functions>>=
+def summary_rows(summary, course, group, assignments_list, users_list, args):
+  """
+  Yields a row for each student's grade in `group`, an assignment group or a
+  module, whose assignments are `assignments_list`, as the module `summary`
+  summarizes them.
+  """
+  for user, grade, grade_date, *graders in summary.summarize_group(
+    assignments_list, users_list):
+      <<check if we should skip based on [[grade]]>>
+      yield [
+        course.course_code,
+        group.name,
+        result_identifier(user, args),
+        grade,
+        grade_date,
+        *graders
+      ]
+@
 
 Similarly, we want to summarize modules.
 This is very similar to assignment groups, but we work with modules instead.
@@ -1448,17 +1597,8 @@ def summarize_modules(canvas, args):
 @ We also need to handle the module case for grades.
 <<produce a list of grades for module>>=
 <<load the correct summary module as [[summary]]>>
-for user, grade, grade_date, *graders in summary.summarize_group(
-  assignments_list, users_list):
-    <<check if we should skip based on [[grade]]>>
-    yield [
-      course.course_code,
-      module.name,
-      result_identifier(user, args),
-      grade,
-      grade_date,
-      *graders
-    ]
+yield from summary_rows(summary, course, module, assignments_list,
+                        users_list, args)
 
 @ And for missing assignments in modules.
 <<produce a list of missing assignments for module>>=
@@ -1478,9 +1618,114 @@ If a student hasn't done anything, the grade and date will be [[None]].
 There is no point in including this in the result.
 Similarly, this is a good point to do the filtering of grades.
 <<check if we should skip based on [[grade]]>>=
-if grade is None or grade_date is None \
-    or not filter_grade(grade, args.filter_grades):
+if grade_date is None:
+  <<warn if [[user]] has a grade that is left out for its date>>
   continue
+if grade is None or not filter_grade(grade, args.filter_grades):
+  continue
+@
+
+\subsection{Grades without any date}\label{sec:undated-grades}
+
+But [[None]] can also mean that there are grades, and that Canvas has no date
+for any of them (\cref{sec:grade-day}).
+The student has passed and is missing from the export, and used to be so
+without a word.
+We cannot make up a date, so we say who it is.
+
+The modules in \cref{summary-modules} give no grade when they have no date, so
+that we cannot see what it would have been, and neither do we want to ask that
+of every module that a teacher has written after their example.
+So we look at the student's submissions ourselves, for grades that the output
+is to include and that have no date.
+The module has just read them, so they come from the cache.
+A student with one such grade who has more to do in the group is named as well.
+That is one name too many, but grades without dates are rare enough for the
+teacher to look at each.
+<<warn if [[user]] has a grade that is left out for its date>>=
+undated = [f"{own_grade} in {assignment_name}"
+           for own_grade, assignment_name
+           in undated_grades(user, assignments_list)
+           if filter_grade(own_grade, args.filter_grades)]
+if not undated and grade and filter_grade(grade, args.filter_grades):
+  undated = [grade]
+if undated:
+  canvaslms.cli.warn(
+    f"{course.course_code} {group.name}: left out {student_name(user)}, who "
+    f"has {', '.join(undated)} without any date")
+<<functions>>=
+def undated_grades(user, assignments_list):
+  """
+  Yields the grade and the assignment's name for each of user's submissions
+  to the assignments that has a grade but no date.
+  """
+  for assignment in assignments_list:
+    try:
+      submission = assignment.get_submission(user,
+                                             include=["submission_history"])
+    except canvasapi.exceptions.ResourceDoesNotExist:
+      continue
+    if submission.grade and grade_day(submission) is None:
+      yield submission.grade, assignment.name
+@
+
+Let's verify this for both kinds of groups, with the default module and with
+one that leaves the missing date to us, as a teacher's own may do.
+The student has an ungraded assignment in the group too, which nobody expects
+a date for.
+Nothing is said of a student who has only such assignments, or only a fail
+that the filter would have left out in any case, or whom the module leaves out
+for a reason of its own.
+<<test functions>>=
+@pytest.mark.parametrize("summarizer", ["summarize_assignment_groups",
+                                        "summarize_modules"])
+@pytest.mark.parametrize("module, grades, warnings", [
+  (None, ["P", None], ["XX1000 Labs: left out stud1, who has P in Lab 1 "
+                       "without any date"]),
+  (lambda assignments, users: [[user, "A", None] for user in users],
+   [None, None], ["XX1000 Labs: left out stud1, who has A without any date"]),
+  (lambda assignments, users: [[user, "F", None] for user in users],
+   ["F", None], []),
+  (lambda assignments, users: [[user, None, None] for user in users],
+   [("P", "2026-08-24T10:00:00Z")], []),
+  (None, [None, None], []),
+  (None, ["F", None], []),
+])
+def test_a_grade_without_any_date_is_not_left_out_silently(
+    monkeypatch, caplog, grading_objects, summarizer, module, grades,
+    warnings):
+  course = SimpleNamespace(id=1, course_code="XX1000")
+  student = MissingPathUser(1, "stud1")
+  labs = [grading_objects.graded(
+            grading_objects.submission(*(grade if isinstance(grade, tuple)
+                                         else (grade,))),
+            name=f"Lab {number}")
+          for number, grade in enumerate(grades, 1)]
+  for owner, name, result in [
+      (results_module.courses, "process_course_option", [course]),
+      (results_module.assignments, "process_assignment_option", labs),
+      (results_module.users, "process_user_or_group_option", [student]),
+      (results_module.assignments, "filter_assignment_groups",
+       [SimpleNamespace(name="Labs")]),
+      (results_module.modules, "filter_modules",
+       [SimpleNamespace(name="Labs")]),
+      (results_module.assignments, "filter_assignments_by_group", labs),
+      (results_module.modules, "filter_assignments_by_module", labs),
+      (results_module, "filter_users_by_course", [student]),
+      (results_module, "prefetch_submissions", None)]:
+    monkeypatch.setattr(owner, name, lambda *_, result=result: result)
+  if module:
+    monkeypatch.setattr(results_module, "load_module",
+                        lambda _: SimpleNamespace(summarize_group=module))
+
+  rows = list(getattr(results_module, summarizer)(None, argparse.Namespace(
+    missing=False, identifier=None, assignment_group="Labs", module="Labs",
+    summary_module="canvaslms.grades.conjunctavg",
+    filter_grades=results_module.PASSING_REGEX)))
+
+  assert rows == []
+  assert [record.getMessage().split(": ", 1)[1]
+          for record in caplog.records] == warnings
 @
 
 \subsection{When the summary module refuses a grade}
