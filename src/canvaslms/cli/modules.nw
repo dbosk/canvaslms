@@ -56,6 +56,7 @@ from canvaslms.hacks.canvasapi import (
     retry_after_miss,
 )
 import csv
+import functools
 import re
 import sys
 
@@ -951,28 +952,19 @@ def test_content_canvas_has_got_since_is_found(kind):
 @
 
 Recognising an item the module already has is the search
-[[update_item_modules]] does for content items
-(\cref{sec:updating-membership}), including the page slug resolution that
-keeps a renamed page from being added twice, plus the title comparison
-for the kinds that have nothing else.
+[[update_item_modules]] does for content items (\cref{sec:item-matcher}),
+which finds a renamed page and the quiz behind an assignment, plus the title
+comparison for the kinds that have nothing else.
 <<functions>>=
 def find_existing_item(course, module, spec, title):
   """Return the item of `module` that already is `spec`, or None."""
-  canonical_url = None
-  if spec['type'] == 'Page':
-    canonical_url = resolve_page_url(course, spec['page_url'])
-  for item in list_module_items(module):
-    if item.type != spec['type']:
-      continue
-    if 'content_id' in spec:
-      if item.content_id == spec['content_id']:
-        return item
-    elif spec['type'] == 'Page':
-      if page_item_matches(course, item, spec['page_url'], canonical_url):
-        return item
-    elif (item.title or '') == title:
-      return item
-  return None
+  item_id = spec.get('content_id', spec.get('page_url'))
+  if item_id is not None:
+    matches = item_matcher(course, spec['type'], item_id)
+  else:
+    matches = lambda item: (item.type, item.title or '') == (spec['type'],
+                                                             title)
+  return find_module_item(module, matches)
 @
 
 With the item described and the duplicate question settled, adding is one
@@ -1044,10 +1036,14 @@ options at the asked position and published on request, an existing
 header is not added again but is moved when a position says so, and
 [[--allow-duplicate]] adds it anyway.
 <<test functions>>=
-def run_modules_add_item(items, **options):
-  """Run modules add-item on one module; return (module, stderr)."""
-  module = make_cached_module("Week 1", 11, items)
-  course = make_course([module])
+def run_modules_add_item(items, course=None, **options):
+  """Run modules add-item on the module Week 1; return the module.
+
+  The module holds `items`, unless `course` is given, which must have it.
+  """
+  if course is None:
+    course = make_course([make_cached_module("Week 1", 11, items)])
+  module = course.get_modules()[0]
   args = argparse.Namespace(regex="^Week 1$", type="subheader", title=None,
                             url=None, content=None, position=None,
                             indent=None, publish=False,
@@ -2433,33 +2429,98 @@ in the course and check each module's items.
 This is necessary because Canvas does not provide a direct API to query
 \enquote{which modules contain this assignment?}---we must search.
 
-The function handles three item types, in two ways:
+\subsubsection{Recognising the item}
+\label{sec:item-matcher}
+
+What it takes to recognise the item differs by what it points at:
 \begin{description}
-\item[Assignment] Identified by [[content_id]] matching the assignment's numeric ID
-\item[Quiz] Identified by [[content_id]] matching the quiz's numeric ID; this
-  is how Canvas lists a Classic Quiz in a module (a New Quiz is an
-  assignment and appears as one)
-\item[Page] Identified by [[page_url]] matching the page's URL slug---but
+\item[Quiz and File] The item has that type, and its [[content_id]] is the
+  numeric ID of the quiz or file.
+  This is how Canvas lists a Classic Quiz in a module (a New Quiz is an
+  assignment and appears as one).
+\item[Assignment] The item stands for the assignment, which for a graded
+  Classic Quiz or discussion means that it points at the quiz or the
+  discussion (\cref{sec:assignment-items}).
+\item[Page] The item's [[page_url]] is the page's URL slug---but
   only up to the slug rewrites Canvas leaves behind when a page is renamed,
-  which is a matching rule of its own (\cref{sec:page-url-resolution})
+  which is a matching rule of its own (\cref{sec:page-url-resolution}).
 \end{description}
-The numeric types share their matching logic, so we name the set once.
-<<constants>>=
-CONTENT_ID_ITEM_TYPES = ('Assignment', 'Quiz')
+Three functions need the answer: the export of an item's modules, the update
+of them, and [[modules add-item]], which must not add what is there already.
+If they disagreed, a push would undo what an export just described, so they all
+get their test from here.
+
+An assignment is only known by its ID here, so its quiz or discussion must be
+looked up.
+Before we did that, the file of a quiz's assignment exported no modules, and
+each push of it with [[modules]] added the quiz to the module once more.
+
+Both lookups, the assignment and the canonical slug of the page, are about the
+content and not about any module, so they are made once and not in the loop
+over the modules.
+The one for the assignment is made only when we meet a quiz or a discussion:
+in a module without them the ID says all, and the request would be wasted.
+<<functions>>=
+def item_matcher(course, item_type, item_id):
+  """Return a function telling whether a module item is the given content.
+
+  Args:
+      course: Canvas course object
+      item_type: 'Assignment', 'Quiz', 'File' or 'Page'
+      item_id: For Page: page.url (string slug), otherwise the numeric ID
+
+  The returned function raises ModuleItemsError if Canvas cannot be asked
+  what it needs to know.
+  """
+  if item_type == 'Page':
+    canonical_url = resolve_page_url(course, item_id) or item_id
+    return lambda item: (item.type == 'Page' and
+                         page_item_matches(course, item, item_id,
+                                           canonical_url))
+  if item_type != 'Assignment':
+    return lambda item: (item.type, item.content_id) == (item_type, item_id)
+
+  @functools.cache
+  def keys():
+    <<look up the item keys of assignment [[item_id]]>>
+
+  def is_assignment(item):
+    if item.type in ('Quiz', 'Discussion'):
+      return (item.type, item.content_id) in keys()
+    return (item.type, item.content_id) == ('Assignment', item_id)
+  return is_assignment
+
+def find_module_item(module, matches):
+  """Return the first item of `module` that `matches`, or None."""
+  return next((item for item in list_module_items(module) if matches(item)),
+              None)
 @
+
+A failed lookup leaves us not knowing whether the quiz we met is ours.
+That is the same as not being able to read the item, so it is the same error
+(\cref{sec:module-items-error}).
+<<look up the item keys of assignment [[item_id]]>>=
+try:
+  return assignment_item_keys(course.get_assignment(item_id))
+except Exception as e:
+  raise ModuleItemsError(
+    f"Could not find out which module items are assignment {item_id}: "
+    f"{e}") from e
+@
+
+\subsubsection{Collecting the modules}
 
 Since we visit the matching module item anyway, we return its position along
 with the module name; the exporters need both
 (\cref{sec:export-module-specs}), and a second scan of every module just for
 the positions would double the API traffic of every export.
 
-Pages need one thing settled before the scan starts.
-The slug we are handed need not be the one Canvas now considers canonical,
-so we ask Canvas which page it is and remember the answer
-(\cref{sec:page-url-resolution}).
-That question is about the page, not about any module, so its answer is the
-same for every module we are about to visit---which is why it is asked here,
-once, and not inside the loop.
+A module whose items cannot be read ends the search with an error.
+We used to skip it, and what we returned was then a list that lacked a module.
+Nobody could tell, and the export wrote it to a file, where the list says that
+the item is in \emph{exactly} these modules: the next push of the file removed
+the item from the module that happened not to answer that day.
+An export that fails can be run again.
 <<functions>>=
 def get_item_module_positions(course, item_type, item_id):
   """Get the modules containing an item and the item's position in each.
@@ -2473,41 +2534,18 @@ def get_item_module_positions(course, item_type, item_id):
   Returns:
       List of (module name, position, completion requirement) triples;
       position and requirement may be None.
-  """
-  canonical_url = None
-  if item_type == 'Page':
-    canonical_url = resolve_page_url(course, item_id)
 
+  Raises:
+      ModuleItemsError: if the items of some module cannot be read.
+  """
+  matches = item_matcher(course, item_type, item_id)
   modules = []
   for module in course.get_modules():
-    try:
-      module = canvaslms.cli.utils.ensure_module_attrs(module)
-      for item in list_module_items(module):
-        if item.type != item_type:
-          continue
-        <<check if item matches and add module to list>>
-    except Exception:
-      # Skip modules we can't access
-      pass
+    item = find_module_item(module, matches)
+    if item is not None:
+      modules.append((module.name, item.position,
+                      item.completion_requirement))
   return modules
-@
-
-The matching logic differs by item type.
-For assignments and quizzes, Canvas stores the numeric ID in [[content_id]],
-and equality settles the question.
-For pages, Canvas stores the URL slug in [[page_url]], and equality does
-not settle it: two different slugs can name the same page.
-So the page branch asks [[page_item_matches]] instead of comparing
-(\cref{sec:page-url-resolution}).
-<<check if item matches and add module to list>>=
-if item_type in CONTENT_ID_ITEM_TYPES:
-  if item.content_id == item_id:
-    modules.append((module.name, item.position, item.completion_requirement))
-    break
-elif item_type == 'Page':
-  if page_item_matches(course, item, item_id, canonical_url):
-    modules.append((module.name, item.position, item.completion_requirement))
-    break
 @
 
 \subsubsection{Resolving pages through Canvas's redirects}
@@ -2526,37 +2564,35 @@ beside itself.
 
 Asking Canvas for the page turns either spelling into the same canonical
 [[url]], which is what makes the comparison honest.
-Both scans need that, and until now both carried their own copy of it under
-different variable names.
-Two copies of a rule that is only exercised when Canvas renames something
-behind our back is two chances to fix a bug in one of them, so the rule
-lives in one place from here on.
 <<functions>>=
 def resolve_page_url(course, page_url):
   """Return the canonical URL of the page `page_url` in `course`.
 
-  Falls back to `page_url` itself if Canvas cannot give us the page.
+  Returns None if the course has no such page, and raises
+  ModuleItemsError if Canvas does not tell.
   """
   try:
     return course.get_page(page_url).url
-  except Exception:
-    return page_url
+  except canvasapi.exceptions.ResourceDoesNotExist:
+    return None
+  except Exception as e:
+    raise ModuleItemsError(
+      f"Could not find out which page '{page_url}' is: {e}") from e
 @
 
-Canvas can fail such a lookup for reasons that have nothing to do with
-renaming: a deleted page, a revoked permission, a network error.
-Neither scan may abandon its work over that, so both degrade---but in
-opposite directions, and the difference is deliberate:
+There are two ways to get no page, and they mean different things.
 \begin{description}
-\item[The page we are looking for] falls back to the slug the caller gave
-  us, so the scan carries on as a plain slug comparison and finds every
-  item that was never renamed.
-\item[A module item's own slug] is left unmatched, because the fallback
-  available here would be to trust the item's stale slug, and an item we
-  cannot ask about is exactly the item we know nothing about.
+\item[Canvas has no page under the slug.] That is an answer.
+  A module item with such a slug is not our page.
+  Should it be the slug we are looking for that is unknown, we carry on with
+  the slug as the caller gave it, as a plain comparison.
+\item[Canvas does not answer, or refuses.] Then we know nothing.
+  We used to treat this as the first case, at the cost of \enquote{a missed
+  rename}.
+  But a missed rename is what makes an update add the page a second time and
+  an export leave out a module, so now it is an error
+  (\cref{sec:module-items-error}).
 \end{description}
-The cost of degrading this way is a missed rename, not a wrong answer about
-the items that do resolve.
 
 We try the plain comparison first, and not only for speed: the slug the
 caller passed is the one most items carry, so the common case costs no
@@ -2567,17 +2603,13 @@ def page_item_matches(course, item, item_id, canonical_url):
   """Tell whether the module `item` points at the page `item_id`.
 
   `canonical_url` is the canonical URL of `item_id`, as returned by
-  `resolve_page_url`. An item whose own slug Canvas cannot resolve does
-  not match.
+  `resolve_page_url`. An item whose own slug names no page does not match.
   """
   if not item.page_url:
     return False
   if item.page_url == item_id:
     return True
-  try:
-    return course.get_page(item.page_url).url == canonical_url
-  except Exception:
-    return False
+  return resolve_page_url(course, item.page_url) == canonical_url
 @
 
 The redirect branch is the one worth a test, because it runs only when
@@ -2587,8 +2619,10 @@ We simulate it with a course whose [[get_page]] maps each slug to the
 canonical one it redirects to, so that a module item still holding the old
 slug resolves to the same page as the item we are looking for.
 
-The second test drives both fallbacks above from the outside: with nothing
-resolvable, a literal slug still matches (the target fell back to it) and a
+The second test takes the case that Canvas does not answer, which must not
+pass for an answer.
+The third drives the other case from the outside: with no page known to
+Canvas, a literal slug still matches (the target fell back to it) and a
 renamed one no longer does (the item was left unmatched).
 <<test functions>>=
 def make_page_item(page_url, position=None):
@@ -2599,13 +2633,12 @@ def make_page_item(page_url, position=None):
 def redirecting_course(items, canonical, name="Week 1"):
   """Create a course resolving each slug in `canonical` to a page.
 
-  Slugs outside `canonical` raise, standing in for any reason Canvas
-  cannot hand us the page; the code under test catches them all alike.
+  Canvas knows no page under a slug outside `canonical`.
   """
   course, module = one_module_course(items, name=name)
   def get_page(slug):
     if slug not in canonical:
-      raise LookupError(slug)
+      raise canvasapi.exceptions.ResourceDoesNotExist(slug)
     return Page(MagicMock(), {"url": canonical[slug], "title": slug,
                               "published": True})
   course.get_page.side_effect = get_page
@@ -2620,6 +2653,13 @@ def test_page_item_matches_through_a_redirect():
   course, module = redirecting_course([item], RENAMED_PAGE)
   assert get_item_module_positions(
       course, 'Page', "page-on-zoom+campus") == [("Week 1", 2, None)]
+
+def test_page_matching_fails_when_canvas_does_not_answer():
+  item = make_page_item("page-on-campus+zoom", position=2)
+  course, module = redirecting_course([item], RENAMED_PAGE)
+  course.get_page.side_effect = canvasapi.exceptions.CanvasException("down")
+  with pytest.raises(modules.ModuleItemsError, match="which page"):
+    get_item_module_positions(course, 'Page', "page-on-zoom+campus")
 
 def test_page_matching_falls_back_when_urls_do_not_resolve():
   literal = make_page_item("intro", position=2)
@@ -2713,6 +2753,16 @@ def test_export_module_specs_round_trips_through_normalize():
       (r"^Week\ 1\ \(a\+b\)$", 3, {'type': 'must_submit'})]
   assert re.search(specs[0]['module'], "Week 1 (a+b)")
   assert not re.search(specs[0]['module'], "Week 1 (a+b) extra")
+
+def test_export_module_specs_needs_the_items_of_every_module():
+  item = make_assignment_item(42, position=1)
+  course, module = one_module_course([item])
+  silent = make_module("Week 2", 12)
+  silent.get_module_items.side_effect = \
+    canvasapi.exceptions.CanvasException("down")
+  course.get_modules.return_value = [module, silent]
+  with pytest.raises(modules.ModuleItemsError, match="'Week 2'"):
+    export_module_specs(course, 'Assignment', 42)
 
 def test_export_module_specs_omits_unknown_position():
   item = make_assignment_item(42, position=None)
@@ -3104,10 +3154,11 @@ where, with which requirement?) and the desired state (does the module match
 a spec, and with which position and requirement?).
 Then we add, remove, move or re-require as needed.
 
-A page brings the same question as in \cref{sec:page-url-resolution}---which
-page is this slug, really?---and we settle it here, once, before the loop.
-It used to be settled inside the loop, which asked Canvas the same question
-once per module in the course.
+A page brings the question of \cref{sec:page-url-resolution}---which
+page is this slug, really?---and [[item_matcher]] settles it when it is
+called, so we call it once, before the loop.
+The question used to be settled inside the loop, which asked Canvas the same
+thing once per module in the course.
 Caching does not rescue that: the page cache is keyed on the canonical URL
 the page came back with, so a lookup by the slug Canvas has since replaced
 misses it every time, and the renamed page is precisely the case this code
@@ -3120,10 +3171,7 @@ removed = []
 moved = []
 required = []
 
-canonical_url = None
-if item_type == 'Page':
-  canonical_url = resolve_page_url(course, item_id)
-
+matches = item_matcher(course, item_type, item_id)
 for module in all_modules:
   <<find current module item if present>>
   should_be_in = module.id in matching_module_ids
@@ -3133,26 +3181,11 @@ for module in all_modules:
 @
 
 We search the module's items to find if our item is currently present.
-The search is the one from \cref{sec:page-url-resolution}, down to the
-function that decides whether a page item is ours: what counts as \enquote{the
-same page} cannot mean one thing when we list an item's modules and another
-when we change them, or a push would undo what an export just described.
+What counts as \enquote{the same item} cannot mean one thing when we list an
+item's modules and another when we change them, so the test is the one of
+\cref{sec:item-matcher}.
 <<find current module item if present>>=
-current_item = None
-try:
-  for item in list_module_items(module):
-    if item.type != item_type:
-      continue
-    if item_type in CONTENT_ID_ITEM_TYPES:
-      if item.content_id == item_id:
-        current_item = item
-        break
-    elif item_type == 'Page':
-      if page_item_matches(course, item, item_id, canonical_url):
-        current_item = item
-        break
-except Exception:
-  pass
+current_item = find_module_item(module, matches)
 @
 
 Let's verify the duplicate this recognition exists to prevent.
@@ -3301,10 +3334,10 @@ Every mutation invalidates the module's cached items afterwards.
 if should_be_in and current_item is None:
   # Add to module
   try:
-    if item_type in CONTENT_ID_ITEM_TYPES:
-      new_item = {'type': item_type, 'content_id': item_id}
-    else:  # Page
+    if item_type == 'Page':
       new_item = {'type': 'Page', 'page_url': item_id}
+    else:
+      new_item = {'type': item_type, 'content_id': item_id}
     if desired_position is not None:
       new_item['position'] = desired_position
     if desired_requirement is not None and desired_requirement['type'] != 'none':
@@ -3524,6 +3557,45 @@ def test_requirement_none_clears_with_empty_payload():
   update_item_modules(course, 'Assignment', 42, [
       {"module": "^Week 1$", "completion_requirement": "none"}])
   item.edit.assert_not_called()
+@
+
+An assignment is found where Canvas lists its quiz or its discussion
+(\cref{sec:item-matcher}), by the export, the update and [[modules add-item]]
+alike.
+In the module below the item before ours is a quiz with the ID of our
+assignment, which it is not.
+When the assignment cannot be looked up, we do not know which item is ours, and
+must not conclude that none is.
+<<test functions>>=
+@pytest.mark.parametrize("item_type, content_id", [
+  ("Quiz", 22), ("Discussion", 33), ("Assignment", 2)])
+def test_an_assignment_is_found_behind_its_quiz_or_discussion(
+    item_type, content_id):
+  other = make_module_item(1, title="Other", item_type="Quiz", content_id=2)
+  item = make_module_item(2, title="Test", item_type=item_type,
+                          content_id=content_id)
+  course, module = one_module_course([other, item])
+  assignment = Assignment(MagicMock(), {
+    "id": 2, "name": "Test", "quiz_id": 22, "discussion_topic": {"id": 33}})
+  stub_canvas_method(course, "get_assignment", assignment)
+
+  assert get_item_module_positions(course, 'Assignment', 2) == [
+    ("Week 1", 2, None)]
+  assert update_item_modules(course, 'Assignment', 2, ["^Week 1$"]) == (
+    [], [], [], [])
+  with patch("canvaslms.cli.assignments.filter_assignments",
+             return_value=[assignment]):
+    run_modules_add_item([], course=course, type="assignment",
+                         content="^Test$")
+  module.create_module_item.assert_not_called()
+
+def test_an_assignment_that_cannot_be_looked_up_is_not_absent():
+  course, module = one_module_course([
+    make_module_item(1, title="Test", item_type="Quiz", content_id=22)])
+  stub_canvas_method(course, "get_assignment").side_effect = \
+    canvasapi.exceptions.CanvasException("down")
+  with pytest.raises(modules.ModuleItemsError, match="assignment 2"):
+    get_item_module_positions(course, 'Assignment', 2)
 @
 
 A Classic Quiz is matched and created as a [[Quiz]] item, and is not confused
