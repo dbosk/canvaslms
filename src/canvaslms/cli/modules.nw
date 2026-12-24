@@ -47,6 +47,7 @@ items in modules.
 
 We outline the module structure:
 <<[[modules.py]]>>=
+import canvasapi.exceptions
 import canvaslms.cli
 import canvaslms.cli.utils
 import canvaslms.cli.courses as courses
@@ -54,7 +55,9 @@ from canvaslms.hacks.canvasapi import (
     refresh_after_miss,
     retry_after_miss,
 )
+import collections
 import csv
+import functools
 import re
 import sys
 
@@ -171,6 +174,8 @@ from canvasapi.module import Module, ModuleItem
 from canvasapi.page import Page
 from canvasapi.quiz import Quiz
 
+import canvaslms.cli
+import canvaslms.cli.login
 import canvaslms.hacks.canvasapi
 import canvaslms.cli.modules as modules
 from canvaslms.cli.modules import *
@@ -328,9 +333,8 @@ Unlike [[modules list]] which shows module-level metadata, [[modules view]]
 enumerates every item within matching modules, including their type (Assignment,
 Page, File, etc.), title, and completion requirements.
 
-We must handle several edge cases:
-modules with no items, API errors when fetching items, and optional inclusion
-of Canvas IDs based on the [[--show-id]] flag.
+We must handle modules with no items, modules whose items Canvas will not give
+us, and optional inclusion of Canvas IDs based on the [[--show-id]] flag.
 <<functions>>=
 def modules_view_command(config, canvas, args):
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
@@ -339,52 +343,42 @@ def modules_view_command(config, canvas, args):
   for course in course_list:
     modules = filter_modules(course, args.regex)
     for module in modules:
-      <<process module items with error handling>>
+      <<write the items of [[module]]>>
 @
 
-Canvas modules can be in various states:
-some may contain no items (empty modules used as headers), while others may
-have permissions or API issues preventing item access.
-We handle these cases gracefully to ensure users see all matching modules, even
-if we cannot retrieve their contents.
+An empty module gets a row saying \enquote{No items}, since a module without a
+row would look as if it did not exist.
 
-For empty modules, we output a row indicating \enquote{No items}.
-For modules where item retrieval fails (due to API errors, permissions, or
-network issues), we output an \enquote{Error loading items} message.
-This approach ensures the user knows which modules exist and that we attempted
-to process them, even when complete information is unavailable.
-
-The bare [[except]] clause catches all exceptions because the Canvas API can
-raise various exception types (network errors, permission errors, malformed
-responses), and we want robust output rather than a failed command.
-
-<<process module items with error handling>>=
-try:
-  items = list_module_items(module)
-  if not items:
-    message = "No items"
-    <<write placeholder row for module>>
-  else:
-    for item in items:
-      <<write module item information to output>>
-except:
-  message = "Error loading items"
-  <<write placeholder row for module>>
+A module whose items cannot be read is another matter.
+It used to get a row as well, saying \enquote{Error loading items} where the
+other rows have the type of an item, and the command exited with status 0.
+A person reading the table understood that, but a script that counts items, or
+looks for one, took the row for an item and the table for complete.
+So the error goes to standard error, like all others, through [[fail]]
+(\cref{sec:fail-and-go-on}): the other modules are still printed, and the exit
+status says that something is missing.
+<<write the items of [[module]]>>=
+items = module_items_or_fail(module)
+if items is None:
+  continue
+if not items:
+  <<write placeholder row for the empty module>>
+for item in items:
+  <<write module item information to output>>
 @
 
-Both placeholder rows must have exactly as many columns as an item row, or
+The placeholder row must have exactly as many columns as an item row, or
 the output stops being a table: a consumer doing [[cut -f]] would read the
 message as a title in one row and as a type in the next.
 The item row has two optional columns, so the placeholder has to pad for
 each flag that is on.
-Producing both placeholders from one chunk keeps the padding in one place;
-the message sits in the item-type column, where a reader scanning the
+The message sits in the item-type column, where a reader scanning the
 table expects to learn what kind of row this is.
-<<write placeholder row for module>>=
+<<write placeholder row for the empty module>>=
 row = [course.course_code, module.name]
 if args.show_position:
   row.append("")
-row += [message, ""]
+row += ["No items", ""]
 if args.show_id:
   row.append("")
 row.append("")
@@ -403,13 +397,15 @@ module:
 \item Item count (number of items in the module)
 \end{enumerate}
 
+We count the items ourselves, from the cached listing that [[modules view]]
+prints.
+When they cannot be read, the count is unknown, and we write [[?]], as the
+listing before a deletion does (\cref{sec:modules-delete}).
+A zero, which is what we once wrote, is an answer, and a wrong one: a module
+with thirty items looked as if it were empty.
 <<write module information to output>>=
-# Get module items count
-try:
-  items = list_module_items(module)
-  item_count = len(items)
-except:
-  item_count = 0
+items = module_items_or_fail(module)
+item_count = "?" if items is None else len(items)
 
 <<format progress mode descriptively>>
 
@@ -558,18 +554,80 @@ def test_view_without_position_flag_keeps_old_layout(capsys):
 
 @pytest.mark.parametrize("show_id", [False, True])
 @pytest.mark.parametrize("show_position", [False, True])
-def test_view_placeholder_rows_match_item_width(capsys, show_id, show_position):
+def test_view_placeholder_row_matches_item_width(capsys, show_id,
+                                                 show_position):
   item_rows = run_modules_view([make_module_item(1)], capsys,
                                show_id=show_id, show_position=show_position)
   empty_rows = run_modules_view([], capsys,
                                 show_id=show_id, show_position=show_position)
-  error_rows = run_modules_view(RuntimeError("boom"), capsys,
-                                show_id=show_id, show_position=show_position)
   width = len(item_rows[0])
   assert [len(r) for r in empty_rows] == [width]
-  assert [len(r) for r in error_rows] == [width]
   assert "No items" in empty_rows[0]
-  assert "Error loading items" in error_rows[0]
+@
+
+The exit status is the business of the main program, so we verify the
+unreadable module by running that, on a course that [[responses]] serves.
+Of its two modules the first cannot be read; the second must be printed all the
+same, nothing on standard output may pass for an item of the first, and the
+command must exit with status 1.
+<<test functions>>=
+@pytest.fixture
+def run_cli(monkeypatch, tmp_path, capsys):
+  """Return a function running canvaslms as a new process would.
+
+  The function returns the exit status and the rows on standard output.
+  """
+  monkeypatch.setattr(canvaslms.cli.login, "load_credentials",
+                      lambda config: (SERVER, "token"))
+
+  def run(*arguments):
+    monkeypatch.setattr("sys.argv", [
+      "canvaslms", "--no-cache", "--config-file", str(tmp_path / "config"),
+      *arguments])
+    status = 0
+    try:
+      canvaslms.cli.main()
+    except SystemExit as e:
+      status = e.code
+    printed = capsys.readouterr()
+    return status, [row.split("\t") for row in printed.out.splitlines()]
+
+  return run
+
+def serve_modules(**items_of):
+  """Serve course 1, whose modules hold the item lists `items_of`.
+
+  A module's items are a list of JSON items, or an HTTP status to refuse
+  the listing with. The first module has ID 11, the next 12, and so on.
+  """
+  responses.get(f"{API}/courses", json=[
+    {"id": 1, "name": "Course", "course_code": "CODE"}])
+  listed = []
+  for number, (name, items) in enumerate(items_of.items()):
+    module = {**module_json(11 + number, name), "position": 1 + number}
+    listed.append(module)
+    answer = ({"json": items} if isinstance(items, list) else
+              {"json": {"errors": "refused"}, "status": items})
+    responses.get(f"{API}/courses/1/modules/{module['id']}/items", **answer)
+  responses.get(f"{API}/courses/1/modules", json=listed)
+
+def item_json(item_id, title, item_type, position=1, **fields):
+  """Return a module item as Canvas sends it."""
+  return {"id": item_id, "title": title, "type": item_type, "indent": 0,
+          "position": position, "published": True, **fields}
+
+@responses.activate
+@pytest.mark.parametrize("command, printed", [
+  ("view", [["CODE", "Week2", "SubHeader", "Labs", ""]]),
+  ("list", [["CODE", "Week1", "", "any-order", "?"],
+            ["CODE", "Week2", "", "any-order", "1"]]),
+])
+def test_unreadable_items_are_an_error_not_an_answer(
+    run_cli, caplog, command, printed):
+  serve_modules(Week1=403, Week2=[item_json(5, "Labs", "SubHeader")])
+
+  assert run_cli("modules", command, "-c", "CODE") == (1, printed)
+  assert "Could not read the items of module 'Week1'" in caplog.text
 @
 
 
@@ -599,17 +657,16 @@ arbitrary.
 A module with no matching item is reported and skipped rather than being an
 error, so that a pattern can be applied across several modules of which only
 some contain the item.
+But one of them must: [[items_to_change]] finds the items for this command and
+the others that change one, and has the reasons (\cref{sec:modules-to-change}).
 <<functions>>=
 def modules_move_command(config, canvas, args):
   """Move an item to a 1-based position within each matching module."""
   if args.position < 1:
     canvaslms.cli.err(1, "Position must be 1 or greater")
-  item_regex = re.compile(args.item)
-  course_list = courses_to_search(canvas, args)
   moved = []
-  for course in course_list:
-    for module in filter_modules(course, args.regex):
-      <<move the matching item in [[module]]>>
+  for module, item in items_to_change(canvas, args):
+    <<move [[item]] in [[module]]>>
   print_module_changes([], [], moved)
 @
 
@@ -617,21 +674,16 @@ An item already at the requested position is left alone, so that repeating
 a command is harmless; the move itself is [[move_module_item]]
 (\cref{sec:module-membership}), the same function the front-matter path
 uses, so both invalidate the module's cached items the same way.
-The item is located by [[find_unique_item]], shared with [[modules require]]
-(\cref{sec:modules-require}).
-<<move the matching item in [[module]]>>=
-item = find_unique_item(module, item_regex, args.item)
-if item is None or item.position == args.position:
+<<move [[item]] in [[module]]>>=
+if item.position == args.position:
   continue
-try:
+with canvaslms.cli.or_fail(f"move '{item.title}' in {module.name}"):
   move_module_item(module, item, args.position)
   moved.append(module.name)
-except Exception as e:
-  canvaslms.cli.warn(f"Could not move '{item.title}' in {module.name}: {e}")
 @
 
-Let's verify the three outcomes per module---moved, already there, not
-found---and that an ambiguous pattern stops the command.
+Let's verify the outcomes for a module that has the item---moved and already
+there---and that an ambiguous pattern stops the command.
 <<test functions>>=
 def run_modules_move(items, item_regex, position):
   """Run modules move on one module and return (module, captured stderr)."""
@@ -657,11 +709,6 @@ def test_move_leaves_item_already_in_place(capsys):
   run_modules_move([lab], "^Lab", 2)
   lab.edit.assert_not_called()
   assert "Moved" not in capsys.readouterr().err
-
-def test_move_skips_module_without_match():
-  intro = make_module_item(1, title="Intro")
-  run_modules_move([intro], "^Lab", 2)
-  intro.edit.assert_not_called()
 
 def test_move_refuses_ambiguous_match():
   items = [make_module_item(1, title="Lab 1"),
@@ -713,10 +760,15 @@ A page, assignment, quiz or file item points at its content, so it is the same
 item when it points at the same content, whatever it is titled; a text
 header or a URL has no content behind it, and its title is the only
 identity Canvas gives it.
-When the item is already there and a position was asked for, the item is
-moved to it, exactly as a pushed file with a position moves the item
+When the item is already there, it is made as the options describe it, exactly
+as a pushed file with a position moves the item
 (\cref{sec:updating-membership}), so that a recipe converges on the shape
-it declares instead of leaving early items where they were.
+it declares instead of leaving early items as they were.
+This goes for the position, the indentation, the address of a URL, the title of
+a file item and [[--publish]]; an option that is not given changes nothing.
+At first it went for the position only, and the rest was ignored without a
+word: a recipe whose Zoom link got a new address went on reporting success,
+while the students followed the old one.
 
 New items are unpublished unless [[--publish]] says otherwise, for the
 same reason new modules are: the author reads it before the students do.
@@ -727,20 +779,39 @@ CONTENT_KINDS = ('page', 'assignment', 'quiz', 'file')
 def modules_add_item_command(config, canvas, args):
   """Add an item to each matching module, unless the module has it."""
   <<check that the options fit the kind of item>>
-  course_list = courses_to_search(canvas, args)
+  targets = modules_to_change(canvas, args)
+  <<describe the item for each course>>
   added = []
   moved = []
-  for course in course_list:
-    spec, title = resolve_item_spec(course, args)
-    for module in filter_modules(course, args.regex):
-      <<add or move the item in [[module]]>>
-  print_module_changes(added, [], moved)
+  updated = []
+  for course, module in targets:
+    spec, title = specs[course.id]
+    <<add the item to [[module]] or change the one it has>>
+  print_module_changes(added, [], moved, updated=updated)
+@
+
+We describe the item for all the courses before we add it in any.
+A course that lacks the content ends the command, and then no other course has
+got the item already.
+<<describe the item for each course>>=
+specs = {}
+for course, _ in targets:
+  if course.id not in specs:
+    specs[course.id] = resolve_item_spec(course, args)
 @
 
 Which options a kind needs is checked before any course is touched, so
 that a recipe fails on its first line rather than half-way through the
 modules.
+The same goes for an option that another kind needs.
+[[-t subheader --title Links --url]] with an address was once accepted and made
+a header without any link: whoever wrote it meant [[-t url]].
 <<check that the options fit the kind of item>>=
+for option, value, kinds in (("--url", args.url, ('url',)),
+                             ("--content", args.content, CONTENT_KINDS)):
+  if value is not None and args.type not in kinds:
+    canvaslms.cli.err(1, f"{option} has no meaning for -t {args.type}, only "
+                         f"for {', '.join(kinds)}")
 if args.position is not None and args.position < 1:
   canvaslms.cli.err(1, "Position must be 1 or greater")
 if args.type in ('subheader', 'url') and not args.title:
@@ -895,28 +966,34 @@ def test_content_canvas_has_got_since_is_found(kind):
 @
 
 Recognising an item the module already has is the search
-[[update_item_modules]] does for content items
-(\cref{sec:updating-membership}), including the page slug resolution that
-keeps a renamed page from being added twice, plus the title comparison
-for the kinds that have nothing else.
+[[update_item_modules]] does for content items (\cref{sec:item-matcher}),
+which finds a renamed page and the quiz behind an assignment, plus the title
+comparison for the kinds that have nothing else.
+
+A title need not be unique.
+For headers any of them will do, but of two links called Zoom we would change
+the address of one, so we must know which.
+If one of them has the address already, that is the one.
+Otherwise the user has to say, and we do nothing.
 <<functions>>=
 def find_existing_item(course, module, spec, title):
-  """Return the item of `module` that already is `spec`, or None."""
-  canonical_url = None
-  if spec['type'] == 'Page':
-    canonical_url = resolve_page_url(course, spec['page_url'])
-  for item in list_module_items(module):
-    if item.type != spec['type']:
-      continue
-    if 'content_id' in spec:
-      if item.content_id == spec['content_id']:
-        return item
-    elif spec['type'] == 'Page':
-      if page_item_matches(course, item, spec['page_url'], canonical_url):
-        return item
-    elif (item.title or '') == title:
-      return item
-  return None
+  """Return the item of `module` that already is `spec`, or None.
+
+  Raises ModuleItemsError if that cannot be told.
+  """
+  item_id = spec.get('content_id', spec.get('page_url'))
+  if item_id is not None:
+    return find_module_item(module,
+                            item_matcher(course, spec['type'], item_id))
+  namesakes = [item for item in list_module_items(module)
+               if (item.type, item.title) == (spec['type'], title)]
+  address = spec.get('external_url')
+  same = [item for item in namesakes if item.external_url == address]
+  if len(namesakes) > 1 and not same:
+    raise ModuleItemsError(
+      f"{len(namesakes)} items have the title '{title}' and none has the "
+      f"address {address}; remove one, or use --allow-duplicate")
+  return next(iter(same + namesakes), None)
 @
 
 With the item described and the duplicate question settled, adding is one
@@ -926,32 +1003,81 @@ second request for [[--publish]].
 Every mutation invalidates the module's cached items
 (\cref{sec:module-membership}); a failure is reported per module and the
 command goes on, so that one module's problem does not stop the recipe
-for the others.
-<<add or move the item in [[module]]>>=
+for the others (\cref{sec:fail-and-go-on}).
+A module whose items cannot be read is such a failure: we cannot tell whether
+it has the item, and add nothing.
+
+The two requests can fail separately.
+If only the second does, the item is there but the students do not see it, and
+the message must say that and not that the item could not be added, or the user
+adds it by hand once more.
+<<add the item to [[module]] or change the one it has>>=
 existing = None
 if not args.allow_duplicate:
-  existing = find_existing_item(course, module, spec, title)
+  try:
+    existing = find_existing_item(course, module, spec, title)
+  except ModuleItemsError as e:
+    canvaslms.cli.fail(f"Did not add '{title}' to {module.name}: {e}")
+    continue
 if existing is not None:
-  if args.position is not None and existing.position != args.position:
-    try:
-      move_module_item(module, existing, args.position)
-      moved.append(module.name)
-    except Exception as e:
-      canvaslms.cli.warn(f"Could not move '{title}' in {module.name}: {e}")
+  <<make [[existing]] as asked>>
   continue
 new_item = dict(spec)
 if args.position is not None:
   new_item['position'] = args.position
 if args.indent is not None:
   new_item['indent'] = args.indent
-try:
+with canvaslms.cli.or_fail(f"add '{title}' to {module.name}"):
   item = module.create_module_item(new_item)
-  if args.publish:
-    item.edit(module_item={'published': True})
   invalidate_module_items(module)
   added.append(module.name)
-except Exception as e:
-  canvaslms.cli.warn(f"Could not add '{title}' to {module.name}: {e}")
+  if args.publish:
+    with canvaslms.cli.or_fail(f"publish '{title}' in {module.name}, where "
+                               "it is added"):
+      item.edit(module_item={'published': True})
+@
+
+An item that is there gets the attributes that were asked for and differ, all
+in one request, and none if nothing differs.
+We report which, since a new address or a publication is something the user
+should see that the command did.
+
+The title of a page, assignment or quiz item is the exception.
+Canvas does not keep it on the item only: a new title for the item renames the
+content too, and with it the other items that point at it
+([[ContentTag#update_asset_name!]] in Canvas's source code, read 2026-12-24).
+A command about a module should not rename an assignment as a side effect, so
+we leave the title and say so.
+
+A file is content as well, but Canvas leaves it out of that rule
+([[sync_title_to_asset_title?]] in the same class).
+We tried it: with a new title on the item, the file kept both its
+[[display_name]] and its [[filename]] (December 2026).
+So the title of a file item is an attribute like the others.
+<<constants>>=
+RENAMED_WITH_ITEM = ('page', 'assignment', 'quiz')
+<<make [[existing]] as asked>>=
+new_title = args.title
+if (args.type in RENAMED_WITH_ITEM and new_title
+    and existing.title != new_title):
+  canvaslms.cli.warn(f"'{existing.title}' is in {module.name} already and "
+                     f"keeps its title; rename the {args.type} instead")
+  new_title = None
+asked = {'title': new_title or None,
+         'position': args.position, 'indent': args.indent,
+         'external_url': spec.get('external_url'),
+         'published': args.publish or None}
+changes = {key: value for key, value in asked.items()
+           if value is not None and getattr(existing, key) != value}
+if changes:
+  with canvaslms.cli.or_fail(f"change the {', '.join(changes)} of '{title}' "
+                             f"in {module.name}"):
+    edit_module_item(module, existing, changes)
+    if 'position' in changes:
+      moved.append(module.name)
+    others = [key for key in changes if key != 'position']
+    if others:
+      updated.append(f"{module.name} ({', '.join(others)})")
 @
 
 <<add add-item arguments>>=
@@ -965,9 +1091,11 @@ add_item_parser.add_argument("-t", "--type", required=True,
        "page, assignment, quiz or file of the course")
 add_item_parser.add_argument("--title",
   help="Title of the item; required for subheader and url, and overrides "
-       "the content's own title for the other kinds")
+       "the content's own title for the other kinds when the item is added; "
+       "of those already in the module, only a file item gets a new title")
 add_item_parser.add_argument("--url",
-  help="Address of a url item")
+  help="Address of a url item; one with the same title that is already in "
+       "the module gets this address")
 add_item_parser.add_argument("--content", metavar="REGEX",
   help="Regex matching exactly one page, assignment, quiz or file of the "
        "course: by title, URL slug or Canvas ID, and for a file by its "
@@ -976,22 +1104,29 @@ add_item_parser.add_argument("-p", "--position", type=int,
   help="1-based position within the module (default: last); an item "
        "already in the module is moved there")
 add_item_parser.add_argument("--indent", type=int, choices=range(6),
-  metavar="N", help="Indentation level of the item, 0 to 5")
+  metavar="N", help="Indentation level of the item, 0 to 5, also of one "
+                    "already in the module")
 add_item_parser.add_argument("--publish", action="store_true",
-  help="Publish the item right away (default: unpublished)")
+  help="Publish the item right away, also one already in the module "
+       "(default: a new item is unpublished, others are left as they are)")
 add_item_parser.add_argument("--allow-duplicate", action="store_true",
   help="Add the item even if the module already has it")
 @
 
 Let's verify each kind of item: a text header is created from the
 options at the asked position and published on request, an existing
-header is not added again but is moved when a position says so, and
-[[--allow-duplicate]] adds it anyway.
+header is not added again but is moved when a position says so,
+a link gets the address, indentation and publication asked for, and
+[[--allow-duplicate]] adds the item anyway.
 <<test functions>>=
-def run_modules_add_item(items, **options):
-  """Run modules add-item on one module; return (module, stderr)."""
-  module = make_cached_module("Week 1", 11, items)
-  course = make_course([module])
+def run_modules_add_item(items, course=None, **options):
+  """Run modules add-item on the module Week 1; return the module.
+
+  The module holds `items`, unless `course` is given, which must have it.
+  """
+  if course is None:
+    course = make_course([make_cached_module("Week 1", 11, items)])
+  module = course.get_modules()[0]
   args = argparse.Namespace(regex="^Week 1$", type="subheader", title=None,
                             url=None, content=None, position=None,
                             indent=None, publish=False,
@@ -1032,6 +1167,71 @@ def test_add_item_moves_an_existing_item_to_the_position(capsys):
   header.edit.assert_called_once_with(module_item={'position': 3})
   assert "Moved within modules: Week 1" in capsys.readouterr().err
 
+def make_url_item(url, **fields):
+  """Create an external URL item titled Zoom, as Canvas lists it."""
+  return make_module_item(1, title="Zoom", item_type="ExternalUrl",
+                          external_url=url, **fields)
+
+def test_add_item_makes_an_existing_item_as_asked(capsys):
+  link = make_url_item("https://example.org/old", published=False)
+  options = dict(type="url", title="Zoom", url="https://example.org/new",
+                 indent=1, publish=True)
+  module = run_modules_add_item([link], **options)
+  module.create_module_item.assert_not_called()
+  link.edit.assert_called_once_with(module_item={
+    'indent': 1, 'external_url': "https://example.org/new",
+    'published': True})
+  assert ("Updated in modules: Week 1 (indent, external_url, published)"
+          in capsys.readouterr().err)
+
+  link = make_url_item("https://example.org/new", indent=1)
+  run_modules_add_item([link], **options)
+  link.edit.assert_not_called()
+  assert capsys.readouterr().err == ""
+
+def test_add_item_changes_only_what_is_asked_for():
+  link = make_url_item("https://example.org/new", indent=2, published=False)
+  run_modules_add_item([link], type="url", title="Zoom",
+                       url="https://example.org/new")
+  link.edit.assert_not_called()
+
+def test_add_item_takes_the_link_with_the_address_among_namesakes(failures):
+  lecture = make_url_item("https://example.org/lecture")
+  lab = make_url_item("https://example.org/lab")
+  options = dict(type="url", title="Zoom")
+  module = run_modules_add_item([lecture, lab], **options,
+                                url="https://example.org/lab")
+  assert failures == []
+  module = run_modules_add_item([lecture, lab], **options,
+                                url="https://example.org/seminar")
+  assert "2 items have the title 'Zoom'" in failures[0]
+  module.create_module_item.assert_not_called()
+  lecture.edit.assert_not_called()
+  lab.edit.assert_not_called()
+
+def test_add_item_does_not_rename_content_but_says_so(caplog):
+  page = make_page("week-1-notes", "Week 1 notes")
+  present = make_page_item("week-1-notes", position=1)
+  with patch("canvaslms.cli.pages.filter_pages", return_value=[page]):
+    run_modules_add_item([present], type="page", content="^Week 1",
+                         title="Read this first")
+  present.edit.assert_not_called()
+  assert "keeps its title" in caplog.text
+
+def test_add_item_gives_a_file_item_the_title(caplog, capsys):
+  slides = File(MagicMock(), {"id": 20, "display_name": "slides.pdf"})
+  slides.path = "slides.pdf"
+  present = make_module_item(1, title="slides.pdf", item_type="File",
+                             content_id=20)
+  options = dict(type="file", content="^slides")
+  with patch("canvaslms.cli.files.filter_files", return_value=[slides]):
+    run_modules_add_item([present], **options)
+    present.edit.assert_not_called()
+    run_modules_add_item([present], title="Week 1 slides", **options)
+  present.edit.assert_called_once_with(module_item={'title': "Week 1 slides"})
+  assert "Updated in modules: Week 1 (title)" in capsys.readouterr().err
+  assert caplog.text == ""
+
 def test_add_item_allow_duplicate_adds_again():
   header = make_module_item(3, title="Notes soon", item_type="SubHeader")
   module = run_modules_add_item([header], title="Notes soon",
@@ -1054,6 +1254,18 @@ def test_add_item_checks_the_options_for_the_kind():
     run_modules_add_item([], type="page")
   with pytest.raises(SystemExit):
     run_modules_add_item([], title="Notes soon", position=0)
+
+@pytest.mark.parametrize("options, message", [
+  (dict(type="page", content="^Week 1", url="https://example.org"), "--url"),
+  (dict(type="subheader", title="Links", url="https://example.org"), "--url"),
+  (dict(type="subheader", title="Notes", content="^Notes"), "--content"),
+  (dict(type="url", title="Zoom", url="https://example.org",
+        content="^Zoom"), "--content"),
+])
+def test_add_item_refuses_an_option_of_another_kind(caplog, options, message):
+  with pytest.raises(SystemExit):
+    run_modules_add_item([], **options)
+  assert f"{message} has no meaning for -t {options['type']}" in caplog.text
 @
 
 Content items are found through the other commands' filters, so the
@@ -1148,9 +1360,9 @@ canvaslms modules remove-item -c prgi26 "^Vecka 3$" \
 \end{minted}
 
 The item is found as [[modules move]] and [[modules require]] find
-theirs (\cref{sec:modules-move}): by title or Canvas ID, uniquely within
+theirs (\cref{sec:modules-to-change}): by title or Canvas ID, uniquely within
 each module, with an ambiguous pattern an error and a module without a
-match a warning.
+match a warning, here also when no module has the item.
 Removing a module item is a delete of the \emph{item}: Canvas keeps the
 page, assignment or quiz it pointed at, and this is the whole point of
 the command, so its description says so and no confirmation is asked,
@@ -1165,21 +1377,12 @@ matters to a script that compares positions before and after.
 <<functions>>=
 def modules_remove_item_command(config, canvas, args):
   """Remove one item from each matching module; its content stays."""
-  item_regex = re.compile(args.item)
-  course_list = courses_to_search(canvas, args)
   removed = []
-  for course in course_list:
-    for module in filter_modules(course, args.regex):
-      item = find_unique_item(module, item_regex, args.item)
-      if item is None:
-        continue
-      try:
-        item.delete()
-        invalidate_module_items(module)
-        removed.append(module.name)
-      except Exception as e:
-        canvaslms.cli.warn(f"Could not remove '{item.title}' from "
-                           f"{module.name}: {e}")
+  for module, item in items_to_change(canvas, args, may_lack=True):
+    with canvaslms.cli.or_fail(f"remove '{item.title}' from {module.name}"):
+      item.delete()
+      invalidate_module_items(module)
+      removed.append(module.name)
   print_module_changes([], removed)
 @
 
@@ -1269,16 +1472,22 @@ def invalidate_course_modules(course):
 def modules_create_command(config, canvas, args):
   """Create a module in each selected course and print it as a list row."""
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
-  course_list = courses.process_course_option(canvas, args)
-  for course in course_list:
+  to_create = []
+  for course in courses.process_course_option(canvas, args):
     <<refuse to duplicate an existing module name>>
     <<build the module attributes from the options>>
-    module = canvaslms.cli.utils.ensure_module_attrs(
-        course.create_module(module_attrs))
-    invalidate_course_modules(course)
-    <<publish the new module if requested>>
-    <<write module information to output>>
+    to_create.append((course, module_attrs))
+  for course, module_attrs in to_create:
+    with canvaslms.cli.or_fail(f"create the module in {course.course_code}"):
+      module = canvaslms.cli.utils.ensure_module_attrs(
+          course.create_module(module_attrs))
+      invalidate_course_modules(course)
+      <<publish the new module if requested>>
+      <<write module information to output>>
 @
+
+All courses are checked before the module is created in the first, since the
+checks can end the command: the name may be taken, or a prerequisite missing.
 
 <<refuse to duplicate an existing module name>>=
 def modules_of_that_name():
@@ -1314,9 +1523,12 @@ if args.prerequisite:
 
 Canvas creates modules unpublished and accepts [[published]] only on
 update, hence the second request.
+If that one is refused, the module exists all the same, and is printed.
 <<publish the new module if requested>>=
 if args.publish:
-  module.edit(module={'published': True})
+  with canvaslms.cli.or_fail(f"publish '{module.name}' in "
+                             f"{course.course_code}, where it is created"):
+    module.edit(module={'published': True})
 @
 
 <<add create arguments>>=
@@ -1461,28 +1673,27 @@ listing and the question come before any deletion.
 <<functions>>=
 def modules_delete_command(config, canvas, args):
   """Delete the modules matching a regex, after confirmation."""
-  course_list = courses_to_search(canvas, args)
-  targets = [(course, module)
-             for course in course_list
-             for module in filter_modules(course, args.regex)]
-  if not targets:
-    raise canvaslms.cli.EmptyListError(f"No modules match '{args.regex}'")
+  targets = modules_to_change(canvas, args)
   <<list the modules about to be deleted>>
   <<ask for confirmation unless forced>>
   for course, module in targets:
-    module.delete()
-    invalidate_course_modules(course)
-    print(f"Deleted module '{module.name}' in {course.course_code}",
-          file=sys.stderr)
+    with canvaslms.cli.or_fail(f"delete module '{module.name}' in "
+                               f"{course.course_code}"):
+      module.delete()
+      invalidate_course_modules(course)
+      print(f"Deleted module '{module.name}' in {course.course_code}",
+            file=sys.stderr)
 @
 
 The item count is the most useful thing to show: an empty module is
 harmless to delete, one with thirty items deserves a second look.
+A count we cannot get is no failure of the deletion, so here a [[?]] says
+enough.
 <<list the modules about to be deleted>>=
 for course, module in targets:
   try:
     item_count = len(list_module_items(module))
-  except Exception:
+  except ModuleItemsError:
     item_count = "?"
   print(f"{course.course_code}\t{module.name}\t{item_count} item(s)",
         file=sys.stderr)
@@ -1617,25 +1828,33 @@ def modules_edit_command(config, canvas, args):
   """Edit the modules matching a regex and print them as list rows."""
   <<require at least one edit option>>
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
-  course_list = courses_to_search(canvas, args)
-  for course in course_list:
-    matches = [canvaslms.cli.utils.ensure_module_attrs(m)
-               for m in filter_modules(course, args.regex)]
-    if not matches:
-      canvaslms.cli.warn(f"No module matches '{args.regex}' in "
-                         f"{course.course_code}")
-      continue
-    if args.name is not None and len(matches) > 1:
-      canvaslms.cli.err(1, f"--name needs exactly one matching module, but "
-                           f"'{args.regex}' matches {len(matches)} in "
-                           f"{course.course_code}")
-    for module in matches:
-      <<build the module changes from the options>>
+  to_edit = []
+  targets = modules_to_change(canvas, args)
+  <<refuse to give several modules of a course one name>>
+  for course, module in targets:
+    <<build the module changes from the options>>
+    to_edit.append((course, module, changes))
+  for course, module, changes in to_edit:
+    with canvaslms.cli.or_fail(f"edit module '{module.name}' in "
+                               f"{course.course_code}"):
       module = canvaslms.cli.utils.ensure_module_attrs(
           module.edit(module=changes))
       invalidate_course_modules(course)
       <<write module information to output>>
 @
+
+<<refuse to give several modules of a course one name>>=
+matches = collections.Counter(course.id for course, _ in targets)
+for course, _ in targets:
+  if args.name is not None and matches[course.id] > 1:
+    canvaslms.cli.err(1, f"--name needs exactly one matching module, but "
+                         f"'{args.regex}' matches {matches[course.id]} in "
+                         f"{course.course_code}")
+@
+
+The changes to all the modules are worked out before the first is edited, for
+the reason of \cref{sec:modules-to-change}: a prerequisite that is refused must
+not leave half of the modules edited.
 
 A call with no option would be a no-op that still lists modules, which is
 what [[modules list]] is for; we say so instead.
@@ -1818,46 +2037,20 @@ canvaslms modules require -c datintro26 "^Terminal pre-test$" -i "pre-test" --mu
 canvaslms modules require -c datintro26 "^Week 1$" -i "^Lab 1" --min-score 5
 canvaslms modules require -c datintro26 "^Week 1$" -i "^Reading" --none
 \end{minted}
-The item is found exactly as for [[modules move]] (unique match on title or
-ID per module, ambiguity is an error, no match is a warning), so the two
-commands share that search.
+The item is found exactly as for [[modules move]]
+(\cref{sec:modules-to-change}).
 <<functions>>=
-def find_unique_item(module, item_regex, pattern):
-  """Return the one item of `module` matching `item_regex`, or None.
-
-  `pattern` is the regex as the user wrote it, for messages. No match
-  warns and returns None; several matches exit with an error.
-  """
-  matches = [item for item in list_module_items(module)
-             if item_regex.search(item.title or "")
-             or item_regex.search(str(item.id))]
-  if not matches:
-    canvaslms.cli.warn(f"No item matching '{pattern}' in module {module.name}")
-    return None
-  if len(matches) > 1:
-    titles = ", ".join(repr(item.title) for item in matches)
-    canvaslms.cli.err(1, f"Several items match '{pattern}' in module "
-                         f"{module.name}: {titles}")
-  return matches[0]
-
 def modules_require_command(config, canvas, args):
   """Set (or remove) the completion requirement of an item in each module."""
   requirement = <<the requirement chosen by the flags>>
-  item_regex = re.compile(args.item)
-  course_list = courses_to_search(canvas, args)
   required = []
-  for course in course_list:
-    for module in filter_modules(course, args.regex):
-      item = find_unique_item(module, item_regex, args.item)
-      if item is None or requirement_matches(item.completion_requirement,
-                                             requirement):
-        continue
-      try:
-        set_item_requirement(module, item, requirement)
-        required.append(module.name)
-      except Exception as e:
-        canvaslms.cli.warn(f"Could not set requirement on '{item.title}' "
-                           f"in {module.name}: {e}")
+  for module, item in items_to_change(canvas, args):
+    if requirement_matches(item.completion_requirement, requirement):
+      continue
+    with canvaslms.cli.or_fail(f"set requirement on '{item.title}' in "
+                               f"{module.name}"):
+      set_item_requirement(module, item, requirement)
+      required.append(module.name)
   print_module_changes([], [], [], required)
 @
 
@@ -1923,6 +2116,232 @@ def test_require_is_a_no_op_when_already_set_and_none_clears():
 @
 
 
+\section{Selecting what a command changes}
+\label{sec:modules-to-change}
+
+The commands above that change something, [[move]], [[add-item]],
+[[remove-item]], [[edit]], [[require]] and [[delete]], start by finding out
+what to change.
+They all do it here, for two reasons.
+
+The first is what they say when there is nothing to change.
+Most of them looped over the matching modules, and with no match a loop does
+nothing: a misspelled [[^Wek 3$]] changed nothing, printed nothing and exited
+with status 0.
+Now no match in any course is an [[EmptyListError]], as in the rest of
+canvaslms, and a course without a match, when another has one, is a warning.
+
+The second is when they find out that something is wrong.
+An item pattern that matches two items is refused, but when the search is part
+of the loop that makes the changes, the modules before the ambiguous one are
+changed already.
+So we find everything first.
+<<functions>>=
+def modules_to_change(canvas, args):
+  """Return the (course, module) pairs that `args.regex` selects.
+
+  Raises EmptyListError if there are none, and warns about a selected
+  course without any.
+  """
+  targets = []
+  lacking = []
+  for course in courses_to_search(canvas, args):
+    matches = [(course, module)
+               for module in filter_modules(course, args.regex)]
+    targets.extend(matches)
+    if not matches:
+      lacking.append(course.course_code)
+  if not targets:
+    raise canvaslms.cli.EmptyListError(f"No modules match '{args.regex}'")
+  if lacking:
+    canvaslms.cli.warn(f"No modules match '{args.regex}' in "
+                       + ", ".join(lacking))
+  return targets
+@
+
+Three commands change one item in each module.
+A module without the item is a warning, so that one pattern can be used for
+several modules of which only some have the item.
+But if none has it, nothing was moved or required, and that is not what the
+user asked for, so it is an [[EmptyListError]] too.
+For [[remove-item]] it is what the user asked for: the item is not there.
+A script that removes an old header can then be run twice, just like one that
+adds a new header (\cref{sec:modules-add-item}), so there it stays a warning.
+
+If the items of a module cannot be read we do not know whether it has the item.
+That is reported as a failure, and the other modules are still changed.
+<<functions>>=
+def items_to_change(canvas, args, may_lack=False):
+  """Return a (module, item) pair for each selected module with the item.
+
+  The modules are those matching `args.regex` and the item is the one
+  matching `args.item`. Several matches in a module exit with an error,
+  a module without one is warned about. If no module has it,
+  EmptyListError is raised unless `may_lack`.
+  """
+  item_regex = re.compile(args.item)
+  found = []
+  lacking = []
+  unread = False
+  for _, module in modules_to_change(canvas, args):
+    items = module_items_or_fail(module)
+    if items is None:
+      unread = True
+      continue
+    item = unique_item(module, items, item_regex)
+    if item is None:
+      lacking.append(module.name)
+    else:
+      found.append((module, item))
+  if lacking:
+    message = (f"No item matching '{args.item}' in module "
+               + ", ".join(lacking))
+    if not (found or unread or may_lack):
+      raise canvaslms.cli.EmptyListError(message)
+    canvaslms.cli.warn(message)
+  return found
+
+def unique_item(module, items, item_regex):
+  """Return the one of `items` matching `item_regex`, or None.
+
+  The title and the Canvas ID are searched. Several matches exit with an
+  error naming them.
+  """
+  matches = [item for item in items
+             if item_regex.search(item.title or "")
+             or item_regex.search(str(item.id))]
+  if len(matches) > 1:
+    titles = ", ".join(repr(item.title) for item in matches)
+    canvaslms.cli.err(1, f"Several items match '{item_regex.pattern}' in "
+                         f"module {module.name}: {titles}")
+  return matches[0] if matches else None
+@
+
+Let's verify this for each of the commands by running the program.
+Two modules have an item with the title Lab, and Canvas refuses each change
+in the first.
+<<test functions>>=
+CHANGES = {
+  "move": ["-i", "^Lab$", "-p", "2"],
+  "remove-item": ["-i", "^Lab$"],
+  "require": ["-i", "^Lab$", "--must-view"],
+  "add-item": ["-t", "subheader", "--title", "New"],
+  "edit": ["--publish"],
+  "delete": ["--force"],
+}
+
+def serve_changes(**items_of):
+  """Serve modules as `serve_modules` does; the first refuses changes."""
+  serve_modules(**items_of)
+  for module_id, status in ((11, 403), (12, 200)):
+    url = f"{API}/courses/1/modules/{module_id}"
+    item = item_json(10 * module_id, "Lab", "SubHeader", module_id=module_id)
+    responses.post(f"{url}/items", json=item, status=status)
+    for method in (responses.put, responses.delete):
+      method(f"{url}/items/{item['id']}", json=item, status=status)
+      method(url, json=module_json(module_id, "Week2"), status=status)
+
+def lab(module_id):
+  """Return the item Lab of module `module_id`."""
+  return item_json(10 * module_id, "Lab", "SubHeader", module_id=module_id)
+
+@responses.activate
+@pytest.mark.parametrize("command", CHANGES)
+def test_a_change_of_no_module_is_an_error(run_cli, caplog, command):
+  serve_changes(Week1=[lab(11)], Week2=[lab(12)])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Exam$",
+                 *CHANGES[command]) == (1, [])
+  assert "No modules match '^Exam$'" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+@pytest.mark.parametrize("command", CHANGES)
+def test_a_refused_change_is_reported_and_the_rest_done(
+    run_cli, caplog, command):
+  serve_changes(Week1=[lab(11)], Week2=[lab(12)])
+
+  status, _ = run_cli("modules", command, "-c", "CODE", "^Week",
+                      *CHANGES[command])
+
+  assert status == 1
+  assert [module for _, module in changes_sent()] == ["11", "12"]
+  assert caplog.text.count("Could not") == 1 and "Week1" in caplog.text
+
+@responses.activate
+@pytest.mark.parametrize("command, status", [
+  ("move", 1), ("require", 1), ("remove-item", 0)])
+def test_an_item_that_no_module_has(run_cli, caplog, command, status):
+  serve_changes(Week1=[], Week2=[])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Week",
+                 *CHANGES[command]) == (status, [])
+  assert "No item matching '^Lab$' in module Week1, Week2" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+@pytest.mark.parametrize("command", ["move", "require", "remove-item"])
+def test_an_item_that_one_module_lacks_is_a_warning(run_cli, caplog, command):
+  serve_changes(Week1=[], Week2=[lab(12)])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Week",
+                 *CHANGES[command]) == (0, [])
+  assert "No item matching '^Lab$' in module Week1" in caplog.text
+  assert [module for _, module in changes_sent()] == ["12"]
+
+@responses.activate
+@pytest.mark.parametrize("command", ["move", "require", "remove-item"])
+def test_an_ambiguous_item_stops_the_command_before_any_change(
+    run_cli, caplog, command):
+  serve_changes(Week1=[lab(11)], Week2=[lab(12), {**lab(12), "id": 121}])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Week",
+                 *CHANGES[command]) == (1, [])
+  assert "Several items match '^Lab$' in module Week2" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+def test_an_item_added_but_not_published_is_not_called_not_added(
+    run_cli, caplog):
+  serve_changes(Week1=[], Week2=[])
+  item = lab(12)
+  responses.replace(responses.PUT, status=403, json={},
+                    url=f"{API}/courses/1/modules/12/items/{item['id']}")
+
+  status, _ = run_cli("modules", "add-item", "-c", "CODE", "^Week2$",
+                      *CHANGES["add-item"], "--publish")
+
+  assert status == 1
+  assert "publish 'New' in Week2, where it is added" in caplog.text
+  assert "Could not add" not in caplog.text
+
+@responses.activate
+def test_no_course_gets_the_module_if_one_has_it(run_cli, caplog):
+  serve_changes(Week1=[], Week2=[])
+  responses.replace(responses.GET, f"{API}/courses", json=[
+    {"id": 2, "name": "Other", "course_code": "CODE2"},
+    {"id": 1, "name": "Course", "course_code": "CODE"}])
+  responses.get(f"{API}/courses/2/modules", json=[])
+  responses.post(f"{API}/courses/2/modules", json=module_json(21, "Week1"))
+
+  assert run_cli("modules", "create", "-c", "CODE", "Week1") == (1, [])
+  assert "already exists in CODE;" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+def test_a_course_without_the_module_is_named(run_cli, caplog):
+  serve_changes(Week1=[], Week2=[lab(12)])
+  other = {"id": 2, "name": "Other", "course_code": "CODE2"}
+  responses.replace(responses.GET, f"{API}/courses", json=[
+    {"id": 1, "name": "Course", "course_code": "CODE"}, other])
+  responses.get(f"{API}/courses/2/modules", json=[])
+
+  assert run_cli("modules", "delete", "-c", "CODE", "^Week2$",
+                 "--force") == (0, [])
+  assert "No modules match '^Week2$' in CODE2" in caplog.text
+@
+
+
 \section{Module filtering for other commands}
 
 Many Canvas operations can be filtered by module membership.
@@ -1948,13 +2367,56 @@ commands already iterate over the selected courses.
 All of these read module items through [[list_module_items]], the single
 ingress that normalizes the attributes the CLI relies on
 (\cref{sec:caching-module-items} for where the items come from).
+
+\subsection{Items that cannot be read}
+\label{sec:module-items-error}
+
+Canvas can refuse a module's item listing, or fail to answer.
+What must not happen is that this passes for an answer.
+Most readers of the items ask whether something is in the module, and to them a
+failed listing looks exactly like a listing without it.
+The conclusions they draw are then wrong and sometimes destructive: an
+assignment that is \enquote{not there} is added a second time, or left out of
+the exported [[modules]] list, whose next push then removes it.
+
+So a listing that fails is an exception of its own, which says in words what
+could not be read.
+It is a [[CanvasException]], since the commands that already handle those, such
+as [[quizzes export]] (\cref{sec:export-or-exit}), handle this one in the same
+way.
+Any other error of the request, a lost connection for instance, is turned into
+it as well.
+A command that does not catch it ends there, before it has printed or changed
+anything on a wrong assumption, and the main program prints the message
+(\cref{sec:run-subcommand}).
 <<functions>>=
+class ModuleItemsError(canvasapi.exceptions.CanvasException):
+  """What a module contains, or which item is meant, could not be told."""
+
 def list_module_items(module):
-  """Return module items with the CLI's expected attributes ensured."""
-  return [
-      canvaslms.cli.utils.ensure_module_item_attrs(item)
-      for item in module.get_module_items()
-  ]
+  """Return module items with the CLI's expected attributes ensured.
+
+  Raises ModuleItemsError if Canvas does not give us the items.
+  """
+  try:
+    items = list(module.get_module_items())
+  except Exception as e:
+    raise ModuleItemsError(
+      f"Could not read the items of module '{module.name}': {e}") from e
+  return [canvaslms.cli.utils.ensure_module_item_attrs(item)
+          for item in items]
+@
+
+A command that works through several modules and can do something useful with
+the others goes on instead (\cref{sec:fail-and-go-on}).
+<<functions>>=
+def module_items_or_fail(module):
+  """Return the items of `module`, or None after reporting a failure."""
+  try:
+    return list_module_items(module)
+  except ModuleItemsError as e:
+    canvaslms.cli.fail(str(e))
+    return None
 @
 
 
@@ -2132,60 +2594,181 @@ independently in the course's assignment list.
 When users want to work with assignments from a specific module, we need to
 cross-reference module items with the assignment list.
 
-The [[filter_assignments_by_module]] function takes a module and a list of
-assignments, yielding only those assignments that appear as items in the module.
-We build a set of assignment IDs from the module's items, then filter the
-assignment list to include only matching assignments.
+\subsection{The items that stand for an assignment}
+\label{sec:assignment-items}
 
-This is a generator function (using [[yield]]) to avoid building intermediate
-lists when processing large numbers of assignments.
+A module item says what it points at with a type and a [[content_id]], and one
+would expect an assignment to be an item of type [[Assignment]].
+It is, unless something else stands behind it.
+A Classic Quiz that is graded has an assignment, and so has a graded
+discussion, but Canvas lists both in a module under their own type and their
+own ID.
+This happens also when we ask for the assignment: Canvas replaces the
+assignment by what it calls its submittable object before it makes the item
+([[ContextModule#add_item]] in Canvas's source code, read 2026-12-24).
+So here are three assignments with the items that stand for them:
+\begin{itemize}
+\item assignment 1, a lab, is the item [[Assignment]] 1;
+\item assignment 2, for quiz 22, is the item [[Quiz]] 22;
+\item assignment 3, for discussion 33, is the item [[Discussion]] 33.
+\end{itemize}
+A New Quiz is an assignment and nothing else to the module, like the lab.
+
+We used to look for items of type [[Assignment]] only.
+[[results -M]] then summarized a module without its quiz, so that a student who
+had failed the quiz passed the module, without a word about it.
+The assignment knows both IDs, [[quiz_id]] and the [[id]] of its
+[[discussion_topic]], so this function answers the question for everyone who
+compares assignments with module items.
 <<functions>>=
-def filter_assignments_by_module(module, assignments):
-  """Returns elements in assignments that are part of module"""
-  # Get all module items that are assignments
-  assignment_ids = set()
-  try:
-    for item in list_module_items(module):
-      if item.type == "Assignment" and item.content_id is not None:
-        assignment_ids.add(item.content_id)
-  except AttributeError:
-    # Handle cases where module items don't have expected attributes
-    pass
-
-  for assignment in assignments:
-    if assignment.id in assignment_ids:
-      yield assignment
+def assignment_item_keys(assignment):
+  """Return the (type, content_id) pairs of module items for `assignment`."""
+  canvaslms.cli.utils.ensure_assignment_attrs(assignment)
+  keys = {("Assignment", assignment.id)}
+  if assignment.quiz_id is not None:
+    keys.add(("Quiz", assignment.quiz_id))
+  if assignment.discussion_topic:
+    keys.add(("Discussion", assignment.discussion_topic["id"]))
+  return keys
 @
 
-We also need a variant that filters by a \emph{list} of modules rather than a
-single module.
-This supports AND filtering in the assignments command: when [[-M]] matches
-multiple modules (via regex), we want assignments in \emph{any} of those
-modules, as long as they also match the other filters (assignment name and
-assignment group, if specified).
+\subsection{Filtering by one module and by several}
 
+The [[results]] command summarizes one module at a time, whereas [[-M]] in the
+other commands may match several modules, and then we want the assignments in
+\emph{any} of them, as long as they also match the other filters (assignment
+name and assignment group, if specified).
 For example, if [[-M "Module [12]"]] matches both Module 1 and Module 2, we
 return assignments from either module.
 But if we also specify [[-a "Quiz"]], we only return Quiz assignments from
 those modules.
 
-The implementation collects assignment IDs from all matching modules into a
-single set, then yields assignments whose IDs appear in that set.
+One module is a list of one, so the first function is the second with such a
+list.
+They cannot disagree about what is in a module that way.
+A module whose items cannot be read raises [[ModuleItemsError]]
+(\cref{sec:module-items-error}): a grade computed without it would be wrong.
 <<functions>>=
+def filter_assignments_by_module(module, assignments):
+  """Returns elements in assignments that are part of module"""
+  return filter_assignments_by_module_list([module], assignments)
+
 def filter_assignments_by_module_list(modules, assignments):
   """Returns elements in assignments that belong to any of the modules"""
-  all_assignment_ids = set()
-  for module in modules:
-    try:
-      for item in list_module_items(module):
-        if item.type == "Assignment" and item.content_id is not None:
-          all_assignment_ids.add(item.content_id)
-    except AttributeError:
-      pass
-
+  in_modules = {(item.type, item.content_id)
+                for module in modules
+                for item in list_module_items(module)}
   for assignment in assignments:
-    if assignment.id in all_assignment_ids:
+    if assignment_item_keys(assignment) & in_modules:
       yield assignment
+@
+
+Let's verify this where it did harm.
+A student has passed the lab of a module and failed its quiz, which must give
+an F, and the graded discussion must be listed among the assignments of the
+module.
+The numbers are chosen so that a comparison that ignores the types goes wrong:
+the ungraded survey in the other module has the quiz ID of the lab's assignment
+ID.
+<<test functions>>=
+GRADED = [
+  {"id": 1, "name": "Lab", "submission_types": ["online_upload"]},
+  {"id": 2, "name": "Test", "submission_types": ["online_quiz"],
+   "quiz_id": 22},
+  {"id": 3, "name": "Debate", "submission_types": ["discussion_topic"],
+   "discussion_topic": {"id": 33, "title": "Debate"}},
+]
+
+def serve_graded_module():
+  """Serve modules with the three kinds of assignment and a survey."""
+  serve_modules(
+    Week1=[item_json(101, "Lab", "Assignment", 1, content_id=1),
+           item_json(102, "Test", "Quiz", 2, content_id=22),
+           item_json(103, "Debate", "Discussion", 3, content_id=33)],
+    Week2=[item_json(104, "Survey", "Quiz", 1, content_id=1)])
+  responses.get(f"{API}/courses/1/assignments", json=[
+    {**assignment, "course_id": 1, "grading_type": "pass_fail",
+     "assignment_group_id": 1, "published": True} for assignment in GRADED])
+
+@responses.activate
+@pytest.mark.parametrize("module, names", [
+  ("Week1", ["Lab", "Test", "Debate"]), ("Week2", [])])
+def test_module_filter_keeps_quizzes_and_discussions(run_cli, module, names):
+  serve_graded_module()
+
+  status, rows = run_cli("assignments", "list", "-c", "CODE", "-M", module)
+
+  assert [row[2] for row in rows] == names
+
+def serve_module_grades(quiz_grade):
+  """Serve `serve_graded_module` with a student's grades in Week1."""
+  serve_graded_module()
+  course = f"{API}/courses/1"
+  responses.get(f"{course}/quizzes/22", json={
+    "id": 22, "title": "Test", "quiz_type": "assignment"})
+  student = {"id": 7, "name": "Test Student", "login_id": "student",
+             "enrollments": [{"type": "StudentEnrollment"}]}
+  responses.get(f"{course}/search_users", json=[student])
+  responses.get(f"{course}/users", json=[student])
+  graded = [
+    {"id": 70 + assignment_id, "user_id": 7, "assignment_id": assignment_id,
+     "grade": grade, "submitted_at": "2026-10-01T10:00:00Z",
+     "graded_at": "2026-10-02T10:00:00Z", "grader_id": 9,
+     "workflow_state": "graded", "submission_history": []}
+    for assignment_id, grade in ((1, "complete"), (2, quiz_grade),
+                                 (3, "complete"))]
+  responses.get(f"{course}/students/submissions", json=graded)
+  for submission in graded:
+    responses.get(f"{course}/assignments/{submission['assignment_id']}"
+                  "/submissions", json=[submission])
+    responses.get(f"{course}/assignments/{submission['assignment_id']}"
+                  "/submissions/7", json=submission)
+
+@responses.activate
+def test_a_failed_quiz_fails_the_module(run_cli):
+  serve_module_grades(quiz_grade="incomplete")
+
+  status, rows = run_cli("results", "-c", "CODE", "-M", "Week1", "-F")
+
+  assert [(row[1], row[3]) for row in rows] == [("Week1", "F")]
+@
+
+A quiz can also have a grade that says neither.
+Many quizzes give points, and [[8.0]] is not a grade that the default summary
+module, [[conjunctavg]], can place on its scales.
+It refuses, so [[results -M]] now stops with an error for a module that it used
+to summarize without the quiz.
+That is as it should be: an assignment group with the same quiz has always been
+refused (\cref{sec:refused-grades}), and the grades we printed before were
+computed without telling anyone that the quiz did not count.
+The teacher chooses what it means, with another summary module ([[-S]]) or by
+taking the quiz out of the module.
+<<test functions>>=
+@responses.activate
+def test_a_quiz_with_points_stops_the_summary_of_its_module(run_cli, caplog):
+  serve_module_grades(quiz_grade="8.0")
+
+  assert run_cli("results", "-c", "CODE", "-M", "Week1") == (1, [])
+  assert "Unknown grade 8.0 for assignment Test" in caplog.text
+  assert "with -S" in caplog.text
+  assert "remove the assignment from the module" in caplog.text
+  assert "group" not in caplog.text
+@
+
+A module that cannot be read ends the command, here as everywhere else, with
+the message and not with a traceback.
+Nothing may be printed, since the list would lack the assignments of that
+module.
+<<test functions>>=
+@responses.activate
+def test_an_unreadable_module_ends_the_command_with_a_message(run_cli, caplog):
+  serve_modules(Week1=403, Week2=[])
+  responses.get(f"{API}/courses/1/assignments", json=[
+    {**GRADED[0], "course_id": 1, "published": True}])
+
+  assert run_cli("assignments", "list", "-c", "CODE", "-M", "Week") == (1, [])
+  assert len(caplog.messages) == 1
+  assert "Could not read the items of module 'Week1'" in caplog.text
 @
 
 \subsection{Filtering pages by module membership}
@@ -2193,20 +2776,42 @@ def filter_assignments_by_module_list(modules, assignments):
 Similarly, we provide a function to filter pages by module membership. The
 difference from assignments is that pages are identified by their URL slug
 ([[page_url]]) rather than a numeric ID.
-<<functions>>=
-def filter_pages_by_module_list(modules, pages):
-  """Returns elements in pages that belong to any of the modules"""
-  all_page_urls = set()
-  for module in modules:
-    try:
-      for item in list_module_items(module):
-        if item.type == "Page" and item.page_url:
-          all_page_urls.add(item.page_url)
-    except AttributeError:
-      pass
 
+The slug of the item may be an old one, since Canvas gives a page a new slug
+when it is renamed but leaves the item as it is
+(\cref{sec:page-url-resolution}).
+We used to compare the slugs as they are, so that [[pages list -M]] silently
+left out a page that the exported [[modules]] list has in that module.
+Only Canvas can tell which page an old slug leads to, so we ask with the
+function that the export uses, [[resolve_page_url]].
+
+The export has one page and looks for its item, with [[item_matcher]].
+Here we have many pages, and a matcher for each would ask Canvas about each of
+them.
+We go the other way, from the items to the pages: a slug that one of the pages
+has is up to date, and we ask only about the others.
+Without [[-p]] the pages are all that the course has, so what is left is an old
+slug or a page that is gone.
+With [[-p]] it may also be a page that did not match.
+We could rule those out with the course's listing, but reading that once more
+makes the cache complete every page in it with a request of its own.
+<<functions>>=
+def filter_pages_by_module_list(course, modules, pages):
+  """Returns elements in pages that belong to any of the modules.
+
+  All are from `course`. Raises ModuleItemsError if Canvas does not tell
+  what is in a module, or which page an item is.
+  """
+  slugs = {item.page_url
+           for module in modules
+           for item in list_module_items(module)
+           if item.type == "Page" and item.page_url}
+  pages = list(pages)
+  current = {page.url for page in pages}
+  in_modules = {slug if slug in current else resolve_page_url(course, slug)
+                for slug in slugs}
   for page in pages:
-    if page.url in all_page_urls:
+    if page.url in in_modules:
       yield page
 @
 
@@ -2235,7 +2840,7 @@ reserved for data (exported content, TSV listings), and a line is printed
 only when there is something to say, so an unchanged item produces no
 noise.
 <<functions>>=
-def print_module_changes(added, removed, moved=(), required=()):
+def print_module_changes(added, removed, moved=(), required=(), updated=()):
   """Report module membership changes on standard error.
 
   Each argument is a list of module names; empty lists print nothing.
@@ -2249,6 +2854,8 @@ def print_module_changes(added, removed, moved=(), required=()):
   if required:
     print(f"  Requirement set in modules: {', '.join(required)}",
           file=sys.stderr)
+  if updated:
+    print(f"  Updated in modules: {', '.join(updated)}", file=sys.stderr)
 @
 
 \subsection{Getting current module membership}
@@ -2258,33 +2865,101 @@ in the course and check each module's items.
 This is necessary because Canvas does not provide a direct API to query
 \enquote{which modules contain this assignment?}---we must search.
 
-The function handles three item types, in two ways:
+\subsubsection{Recognising the item}
+\label{sec:item-matcher}
+
+What it takes to recognise the item differs by what it points at:
 \begin{description}
-\item[Assignment] Identified by [[content_id]] matching the assignment's numeric ID
-\item[Quiz] Identified by [[content_id]] matching the quiz's numeric ID; this
-  is how Canvas lists a Classic Quiz in a module (a New Quiz is an
-  assignment and appears as one)
-\item[Page] Identified by [[page_url]] matching the page's URL slug---but
+\item[Quiz and File] The item has that type, and its [[content_id]] is the
+  numeric ID of the quiz or file.
+  This is how Canvas lists a Classic Quiz in a module (a New Quiz is an
+  assignment and appears as one).
+\item[Assignment] The item stands for the assignment, which for a graded
+  Classic Quiz or discussion means that it points at the quiz or the
+  discussion (\cref{sec:assignment-items}).
+\item[Page] The item's [[page_url]] is the page's URL slug---but
   only up to the slug rewrites Canvas leaves behind when a page is renamed,
-  which is a matching rule of its own (\cref{sec:page-url-resolution})
+  which is a matching rule of its own (\cref{sec:page-url-resolution}).
 \end{description}
-The numeric types share their matching logic, so we name the set once.
-<<constants>>=
-CONTENT_ID_ITEM_TYPES = ('Assignment', 'Quiz')
+Three functions need the answer: the export of an item's modules, the update
+of them, and [[modules add-item]], which must not add what is there already.
+If they disagreed, a push would undo what an export just described, so they all
+get their test from here.
+
+An assignment is only known by its ID here, so its quiz or discussion must be
+looked up.
+Before we did that, the file of a quiz's assignment exported no modules, and
+each push of it with [[modules]] added the quiz to the module once more.
+
+Both lookups, the assignment and the canonical slug of the page, are about the
+content and not about any module, so they are made once and not in the loop
+over the modules.
+The one for the assignment is made only when we meet a quiz or a discussion:
+in a module without them the ID says all, and the request would be wasted.
+<<functions>>=
+def item_matcher(course, item_type, item_id):
+  """Return a function telling whether a module item is the given content.
+
+  Args:
+      course: Canvas course object
+      item_type: 'Assignment', 'Quiz', 'File' or 'Page'
+      item_id: For Page: page.url (string slug), otherwise the numeric ID
+
+  The returned function raises ModuleItemsError if Canvas cannot be asked
+  what it needs to know.
+  """
+  if item_type == 'Page':
+    canonical_url = resolve_page_url(course, item_id) or item_id
+    return lambda item: (item.type == 'Page' and
+                         page_item_matches(course, item, item_id,
+                                           canonical_url))
+  if item_type != 'Assignment':
+    return lambda item: (item.type, item.content_id) == (item_type, item_id)
+
+  @functools.cache
+  def keys():
+    <<look up the item keys of assignment [[item_id]]>>
+
+  def is_assignment(item):
+    if item.type in ('Quiz', 'Discussion'):
+      return (item.type, item.content_id) in keys()
+    return (item.type, item.content_id) == ('Assignment', item_id)
+  return is_assignment
+
+def find_module_items(module, matches):
+  """Return the items of `module` that `matches`, in order."""
+  return [item for item in list_module_items(module) if matches(item)]
+
+def find_module_item(module, matches):
+  """Return the first item of `module` that `matches`, or None."""
+  return next(iter(find_module_items(module, matches)), None)
 @
+
+A failed lookup leaves us not knowing whether the quiz we met is ours.
+That is the same as not being able to read the item, so it is the same error
+(\cref{sec:module-items-error}).
+<<look up the item keys of assignment [[item_id]]>>=
+try:
+  return assignment_item_keys(course.get_assignment(item_id))
+except Exception as e:
+  raise ModuleItemsError(
+    f"Could not find out which module items are assignment {item_id}: "
+    f"{e}") from e
+@
+
+\subsubsection{Collecting the modules}
 
 Since we visit the matching module item anyway, we return its position along
 with the module name; the exporters need both
 (\cref{sec:export-module-specs}), and a second scan of every module just for
 the positions would double the API traffic of every export.
 
-Pages need one thing settled before the scan starts.
-The slug we are handed need not be the one Canvas now considers canonical,
-so we ask Canvas which page it is and remember the answer
-(\cref{sec:page-url-resolution}).
-That question is about the page, not about any module, so its answer is the
-same for every module we are about to visit---which is why it is asked here,
-once, and not inside the loop.
+A module whose items cannot be read ends the search with an error.
+We used to skip it, and what we returned was then a list that lacked a module.
+Nobody could tell, and the export wrote it to a file, where the list says that
+the item is in \emph{exactly} these modules: the next push of the file removed
+the item from the module that happened not to answer that day.
+An export that fails can be run again.
 <<functions>>=
 def get_item_module_positions(course, item_type, item_id):
   """Get the modules containing an item and the item's position in each.
@@ -2298,41 +2973,18 @@ def get_item_module_positions(course, item_type, item_id):
   Returns:
       List of (module name, position, completion requirement) triples;
       position and requirement may be None.
-  """
-  canonical_url = None
-  if item_type == 'Page':
-    canonical_url = resolve_page_url(course, item_id)
 
+  Raises:
+      ModuleItemsError: if the items of some module cannot be read.
+  """
+  matches = item_matcher(course, item_type, item_id)
   modules = []
   for module in course.get_modules():
-    try:
-      module = canvaslms.cli.utils.ensure_module_attrs(module)
-      for item in list_module_items(module):
-        if item.type != item_type:
-          continue
-        <<check if item matches and add module to list>>
-    except Exception:
-      # Skip modules we can't access
-      pass
+    item = find_module_item(module, matches)
+    if item is not None:
+      modules.append((module.name, item.position,
+                      item.completion_requirement))
   return modules
-@
-
-The matching logic differs by item type.
-For assignments and quizzes, Canvas stores the numeric ID in [[content_id]],
-and equality settles the question.
-For pages, Canvas stores the URL slug in [[page_url]], and equality does
-not settle it: two different slugs can name the same page.
-So the page branch asks [[page_item_matches]] instead of comparing
-(\cref{sec:page-url-resolution}).
-<<check if item matches and add module to list>>=
-if item_type in CONTENT_ID_ITEM_TYPES:
-  if item.content_id == item_id:
-    modules.append((module.name, item.position, item.completion_requirement))
-    break
-elif item_type == 'Page':
-  if page_item_matches(course, item, item_id, canonical_url):
-    modules.append((module.name, item.position, item.completion_requirement))
-    break
 @
 
 \subsubsection{Resolving pages through Canvas's redirects}
@@ -2351,37 +3003,35 @@ beside itself.
 
 Asking Canvas for the page turns either spelling into the same canonical
 [[url]], which is what makes the comparison honest.
-Both scans need that, and until now both carried their own copy of it under
-different variable names.
-Two copies of a rule that is only exercised when Canvas renames something
-behind our back is two chances to fix a bug in one of them, so the rule
-lives in one place from here on.
 <<functions>>=
 def resolve_page_url(course, page_url):
   """Return the canonical URL of the page `page_url` in `course`.
 
-  Falls back to `page_url` itself if Canvas cannot give us the page.
+  Returns None if the course has no such page, and raises
+  ModuleItemsError if Canvas does not tell.
   """
   try:
     return course.get_page(page_url).url
-  except Exception:
-    return page_url
+  except canvasapi.exceptions.ResourceDoesNotExist:
+    return None
+  except Exception as e:
+    raise ModuleItemsError(
+      f"Could not find out which page '{page_url}' is: {e}") from e
 @
 
-Canvas can fail such a lookup for reasons that have nothing to do with
-renaming: a deleted page, a revoked permission, a network error.
-Neither scan may abandon its work over that, so both degrade---but in
-opposite directions, and the difference is deliberate:
+There are two ways to get no page, and they mean different things.
 \begin{description}
-\item[The page we are looking for] falls back to the slug the caller gave
-  us, so the scan carries on as a plain slug comparison and finds every
-  item that was never renamed.
-\item[A module item's own slug] is left unmatched, because the fallback
-  available here would be to trust the item's stale slug, and an item we
-  cannot ask about is exactly the item we know nothing about.
+\item[Canvas has no page under the slug.] That is an answer.
+  A module item with such a slug is not our page.
+  Should it be the slug we are looking for that is unknown, we carry on with
+  the slug as the caller gave it, as a plain comparison.
+\item[Canvas does not answer, or refuses.] Then we know nothing.
+  We used to treat this as the first case, at the cost of \enquote{a missed
+  rename}.
+  But a missed rename is what makes an update add the page a second time and
+  an export leave out a module, so now it is an error
+  (\cref{sec:module-items-error}).
 \end{description}
-The cost of degrading this way is a missed rename, not a wrong answer about
-the items that do resolve.
 
 We try the plain comparison first, and not only for speed: the slug the
 caller passed is the one most items carry, so the common case costs no
@@ -2392,17 +3042,13 @@ def page_item_matches(course, item, item_id, canonical_url):
   """Tell whether the module `item` points at the page `item_id`.
 
   `canonical_url` is the canonical URL of `item_id`, as returned by
-  `resolve_page_url`. An item whose own slug Canvas cannot resolve does
-  not match.
+  `resolve_page_url`. An item whose own slug names no page does not match.
   """
   if not item.page_url:
     return False
   if item.page_url == item_id:
     return True
-  try:
-    return course.get_page(item.page_url).url == canonical_url
-  except Exception:
-    return False
+  return resolve_page_url(course, item.page_url) == canonical_url
 @
 
 The redirect branch is the one worth a test, because it runs only when
@@ -2412,8 +3058,10 @@ We simulate it with a course whose [[get_page]] maps each slug to the
 canonical one it redirects to, so that a module item still holding the old
 slug resolves to the same page as the item we are looking for.
 
-The second test drives both fallbacks above from the outside: with nothing
-resolvable, a literal slug still matches (the target fell back to it) and a
+The second test takes the case that Canvas does not answer, which must not
+pass for an answer.
+The third drives the other case from the outside: with no page known to
+Canvas, a literal slug still matches (the target fell back to it) and a
 renamed one no longer does (the item was left unmatched).
 <<test functions>>=
 def make_page_item(page_url, position=None):
@@ -2424,13 +3072,12 @@ def make_page_item(page_url, position=None):
 def redirecting_course(items, canonical, name="Week 1"):
   """Create a course resolving each slug in `canonical` to a page.
 
-  Slugs outside `canonical` raise, standing in for any reason Canvas
-  cannot hand us the page; the code under test catches them all alike.
+  Canvas knows no page under a slug outside `canonical`.
   """
   course, module = one_module_course(items, name=name)
   def get_page(slug):
     if slug not in canonical:
-      raise LookupError(slug)
+      raise canvasapi.exceptions.ResourceDoesNotExist(slug)
     return Page(MagicMock(), {"url": canonical[slug], "title": slug,
                               "published": True})
   course.get_page.side_effect = get_page
@@ -2445,6 +3092,13 @@ def test_page_item_matches_through_a_redirect():
   course, module = redirecting_course([item], RENAMED_PAGE)
   assert get_item_module_positions(
       course, 'Page', "page-on-zoom+campus") == [("Week 1", 2, None)]
+
+def test_page_matching_fails_when_canvas_does_not_answer():
+  item = make_page_item("page-on-campus+zoom", position=2)
+  course, module = redirecting_course([item], RENAMED_PAGE)
+  course.get_page.side_effect = canvasapi.exceptions.CanvasException("down")
+  with pytest.raises(modules.ModuleItemsError, match="which page"):
+    get_item_module_positions(course, 'Page', "page-on-zoom+campus")
 
 def test_page_matching_falls_back_when_urls_do_not_resolve():
   literal = make_page_item("intro", position=2)
@@ -2538,6 +3192,16 @@ def test_export_module_specs_round_trips_through_normalize():
       (r"^Week\ 1\ \(a\+b\)$", 3, {'type': 'must_submit'})]
   assert re.search(specs[0]['module'], "Week 1 (a+b)")
   assert not re.search(specs[0]['module'], "Week 1 (a+b) extra")
+
+def test_export_module_specs_needs_the_items_of_every_module():
+  item = make_assignment_item(42, position=1)
+  course, module = one_module_course([item])
+  silent = make_module("Week 2", 12)
+  silent.get_module_items.side_effect = \
+    canvasapi.exceptions.CanvasException("down")
+  course.get_modules.return_value = [module, silent]
+  with pytest.raises(modules.ModuleItemsError, match="'Week 2'"):
+    export_module_specs(course, 'Assignment', 42)
 
 def test_export_module_specs_omits_unknown_position():
   item = make_assignment_item(42, position=None)
@@ -2813,7 +3477,8 @@ The semantics are:
 \begin{description}
 \item[Empty list] Remove the item from all modules
 \item[Non-empty list] The item should be in exactly those modules matching
-  at least one pattern---add to matching modules, remove from non-matching
+  at least one pattern---add to matching modules, remove from non-matching;
+  if it cannot be put in all it should be in, it is not removed from any
 \item[Spec with a position] Additionally, the item should sit at that
   position in each module the spec matches---created there if new, moved
   there if present elsewhere
@@ -2838,12 +3503,14 @@ def update_item_modules(course, item_type, item_id, module_specs):
       module_specs: List of regex patterns or {module, position,
                     completion_requirement} mappings, see
                     normalize_module_specs. Empty list, or None, means
-                    remove from all modules.
+                    remove from all modules; an assignment that is there
+                    as a quiz or a discussion is kept, with a failure.
 
   Returns:
       Tuple of (added, removed, moved, required) as lists of module names;
       `required` lists the modules where the item's completion requirement
-      was set or removed.
+      was set or removed. What could not be done is reported through
+      canvaslms.cli.fail.
 
   Raises:
       ValueError: if module_specs is malformed.
@@ -2887,24 +3554,38 @@ an earlier one, which gives the \enquote{last one wins} rule, and a spec
 without a position (or requirement) leaves no entry, which is how
 \enquote{absent means don't touch} falls out.
 
-A pattern that matches no module is not an error here: the item is simply not
-put anywhere for it.
-That makes a stale listing easy to overlook, since a module made in the web
-interface a moment ago is silently left out.
+A pattern that matches no module may only mean that our listing is stale.
 So if any pattern matches nothing we first look at the course's module
 listing in Canvas once more (\cref{sec:refresh-on-miss}).
 That is one question for all the patterns, so that several patterns without
 a module cost one listing, also when the refresh fails.
+
+If the module still is not there, we say so.
+We used to call that no error and keep quiet, reasoning that the item is
+simply not put anywhere for the pattern.
+But nobody writes a pattern to have nothing happen: either it is misspelled, or
+the module is not made yet, or it has been renamed, and in each case the author
+believes that students find the item in a module where it is not.
+It is a warning and not a failure, since a course is set up from its files in
+any order, and a file may well be pushed before its module exists
+(\cref{sec:links-syntax} has the same case for links).
 <<find modules matching regex patterns>>=
-def every_pattern_has_a_module():
+def patterns_without_module():
   names = [(module.name, str(module.id))
            for module in map(canvaslms.cli.utils.ensure_module_attrs,
                              course.get_modules())]
-  return [True] if all(
-    any(re.search(pattern, name) or re.search(pattern, module_id)
-        for name, module_id in names)
-    for pattern, _, _ in module_specs) else []
-list(retry_after_miss(every_pattern_has_a_module, [(course, "module")]))
+  return [pattern for pattern in dict.fromkeys(p for p, _, _ in module_specs)
+          if not any(re.search(pattern, name) or re.search(pattern, module_id)
+                     for name, module_id in names)]
+list(retry_after_miss(lambda: [] if patterns_without_module() else [True],
+                      [(course, "module")]))
+unmatched = patterns_without_module()
+if unmatched:
+  canvaslms.cli.warn(
+    f"No module in {course.course_code} matches "
+    + ", ".join(repr(pattern) for pattern in unmatched)
+    + f", so the {item_type.lower()} is in no module for that")
+
 all_modules = [
     canvaslms.cli.utils.ensure_module_attrs(module)
     for module in course.get_modules()
@@ -2929,10 +3610,30 @@ where, with which requirement?) and the desired state (does the module match
 a spec, and with which position and requirement?).
 Then we add, remove, move or re-require as needed.
 
-A page brings the same question as in \cref{sec:page-url-resolution}---which
-page is this slug, really?---and we settle it here, once, before the loop.
-It used to be settled inside the loop, which asked Canvas the same question
-once per module in the course.
+The order is a matter of what is left when something goes wrong halfway.
+\begin{enumerate}
+\item We read all the modules before we change any.
+  If one of them cannot be read we do not know the current state
+  (\cref{sec:module-items-error}), and change nothing.
+\item We place the item where it should be, before we remove it from anywhere.
+\item We remove it from the other modules, but only if the item is now in every
+  module the user asked for.
+\end{enumerate}
+Suppose that a page is to go from Week~1 to Week~2.
+We used to take the modules in the order of the course, so the page left Week~1
+first; when Canvas then refused to add it to Week~2 it was in no module at all,
+and students could not find it.
+The same happens without any refusal when the file says [[^Wek 2$]]: the
+pattern has no module, so there is only the removal to do.
+Now the page stays in Week~1 in both cases, and the user is told.
+A page in one module too many is seen and easily put right, and the next push
+does it.
+
+A page brings the question of \cref{sec:page-url-resolution}---which
+page is this slug, really?---and [[item_matcher]] settles it when it is
+called, so we call it once, before the loop.
+The question used to be settled inside the loop, which asked Canvas the same
+thing once per module in the course.
 Caching does not rescue that: the page cache is keyed on the canonical URL
 the page came back with, so a lookup by the slug Canvas has since replaced
 misses it every time, and the renamed page is precisely the case this code
@@ -2945,39 +3646,43 @@ removed = []
 moved = []
 required = []
 
-canonical_url = None
-if item_type == 'Page':
-  canonical_url = resolve_page_url(course, item_id)
-
-for module in all_modules:
-  <<find current module item if present>>
-  should_be_in = module.id in matching_module_ids
-  desired_position = desired_positions.get(module.id)
-  desired_requirement = desired_requirements.get(module.id)
-  <<add or remove item from module as needed>>
+kind = item_type.lower()
+<<find the current item of each module>>
+<<add the item to the modules that lack it>>
+<<move or re-require the item in the modules that have it>>
+<<remove the item from the other modules>>
 @
 
 We search the module's items to find if our item is currently present.
-The search is the one from \cref{sec:page-url-resolution}, down to the
-function that decides whether a page item is ours: what counts as \enquote{the
-same page} cannot mean one thing when we list an item's modules and another
-when we change them, or a push would undo what an export just described.
-<<find current module item if present>>=
-current_item = None
+What counts as \enquote{the same item} cannot mean one thing when we list an
+item's modules and another when we change them, so the test is the one of
+\cref{sec:item-matcher}.
+
+A module may have the same content twice.
+A teacher can do that in Canvas and with [[--allow-duplicate]] of
+[[modules add-item]], but we have also done it ourselves, before we
+recognised a renamed page and the quiz behind an assignment
+(\cref{sec:page-url-resolution,sec:assignment-items}).
+The list of modules in a file cannot express it: the item is in the module or
+it is not.
+So the first copy is the item that the file describes, and we keep the others
+in [[extra_copies]].
+
+The error is reported here rather than raised.
+Our callers have written the page or the assignment by now, some of them are in
+the middle of a loop over several, and to all of them the modules are the last
+step: they have nothing better to do than to go on with the next.
+<<find the current item of each module>>=
 try:
-  for item in list_module_items(module):
-    if item.type != item_type:
-      continue
-    if item_type in CONTENT_ID_ITEM_TYPES:
-      if item.content_id == item_id:
-        current_item = item
-        break
-    elif item_type == 'Page':
-      if page_item_matches(course, item, item_id, canonical_url):
-        current_item = item
-        break
-except Exception:
-  pass
+  matches = item_matcher(course, item_type, item_id)
+  copies = {module.id: find_module_items(module, matches)
+            for module in all_modules}
+except ModuleItemsError as e:
+  canvaslms.cli.fail(f"{e}. The modules of the {kind} are left as they were")
+  return added, removed, moved, required
+current_items = {module_id: next(iter(items), None)
+                 for module_id, items in copies.items()}
+extra_copies = {module_id: items[1:] for module_id, items in copies.items()}
 @
 
 Let's verify the duplicate this recognition exists to prevent.
@@ -3067,19 +3772,25 @@ def invalidate_module_items(module):
     module.module_item_all_fetched = None
 @
 
-Moving an item is a [[PUT]] on the module item with the new position; Canvas
-shifts the siblings to make room.
+Changing an item is a [[PUT]] on the module item with the attributes that
+change.
 The [[canvasapi]] method [[ModuleItem.edit]] returns a fresh object and
 leaves the one we called it on untouched, so after the call our
 [[item.position]] is stale---one more reason to invalidate the module's
 cached items rather than patch the object by hand.
-We keep the move in a function of its own because the [[modules move]]
-subcommand (\cref{sec:modules-move}) needs exactly the same two steps.
+We keep the two steps in a function of their own, so that no caller forgets the
+second.
+Moving an item is such a change, of the position; Canvas shifts the siblings to
+make room.
 <<functions>>=
+def edit_module_item(module, item, changes):
+  """Change the attributes `changes` of `item`, which is in `module`."""
+  item.edit(module_item=changes)
+  invalidate_module_items(module)
+
 def move_module_item(module, item, position):
   """Move `item` to 1-based `position` within `module`."""
-  item.edit(module_item={'position': position})
-  invalidate_module_items(module)
+  edit_module_item(module, item, {'position': position})
 @
 
 Setting a requirement is another [[PUT]] on the module item.
@@ -3107,69 +3818,244 @@ def requirement_matches(current, desired):
 def set_item_requirement(module, item, requirement):
   """Set (or with type 'none' remove) `item`'s completion requirement."""
   payload = '' if requirement['type'] == 'none' else requirement
-  item.edit(module_item={'completion_requirement': payload})
-  invalidate_module_items(module)
+  edit_module_item(module, item, {'completion_requirement': payload})
 @
 
-Finally, we add, remove, move or re-require based on comparing current vs
+Finally, we add, move, re-require or remove based on comparing current vs
 desired state.
 When adding, we use [[create_module_item]] with the appropriate type and ID,
 and with the position and the completion requirement when the user gave
 them: Canvas accepts both on creation, which saves extra requests and avoids
 the item briefly appearing at the end or without its requirement.
-When removing, we call [[delete()]] on the module item object.
-When the item is already present we move it only if it is not at the asked
-position, and set the requirement only if it differs, so that pushing an
-unchanged file is a no-op in Canvas as well as in our output.
 Every mutation invalidates the module's cached items afterwards.
-<<add or remove item from module as needed>>=
-if should_be_in and current_item is None:
-  # Add to module
-  try:
-    if item_type in CONTENT_ID_ITEM_TYPES:
-      new_item = {'type': item_type, 'content_id': item_id}
-    else:  # Page
-      new_item = {'type': 'Page', 'page_url': item_id}
-    if desired_position is not None:
-      new_item['position'] = desired_position
-    if desired_requirement is not None and desired_requirement['type'] != 'none':
-      new_item['completion_requirement'] = desired_requirement
+
+Each of these requests can be refused, by a locked course or a teaching
+assistant's missing permission for instance.
+All four refusals used to be skipped in silence, and the command said that the
+page was updated.
+Now each is reported, with Canvas's reason, and the rest is still done
+(\cref{sec:fail-and-go-on}).
+<<add the item to the modules that lack it>>=
+lacking = [module for module in all_modules
+           if module.id in matching_module_ids
+           and current_items[module.id] is None]
+for module in lacking:
+  if item_type == 'Page':
+    new_item = {'type': 'Page', 'page_url': item_id}
+  else:
+    new_item = {'type': item_type, 'content_id': item_id}
+  if module.id in desired_positions:
+    new_item['position'] = desired_positions[module.id]
+  requirement = desired_requirements.get(module.id, {'type': 'none'})
+  if requirement['type'] != 'none':
+    new_item['completion_requirement'] = requirement
+  with canvaslms.cli.or_fail(f"add the {kind} to module '{module.name}'"):
     module.create_module_item(new_item)
     invalidate_module_items(module)
     added.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't add
-elif not should_be_in and current_item is not None:
-  # Remove from module
-  try:
-    current_item.delete()
-    invalidate_module_items(module)
+@
+
+When the item is already present we move it only if it is not at the asked
+position, and set the requirement only if it differs, so that pushing an
+unchanged file is a no-op in Canvas as well as in our output.
+<<move or re-require the item in the modules that have it>>=
+for module in all_modules:
+  item = current_items[module.id]
+  if module.id not in matching_module_ids or item is None:
+    continue
+  <<warn about the extra copies in [[module]]>>
+  position = desired_positions.get(module.id, item.position)
+  if item.position != position:
+    with canvaslms.cli.or_fail(
+        f"move the {kind} in module '{module.name}'"):
+      move_module_item(module, item, position)
+      moved.append(module.name)
+  requirement = desired_requirements.get(module.id)
+  if (requirement is not None and not
+      requirement_matches(item.completion_requirement, requirement)):
+    with canvaslms.cli.or_fail("set the completion requirement of the "
+                               f"{kind} in module '{module.name}'"):
+      set_item_requirement(module, item, requirement)
+      required.append(module.name)
+@
+
+Where the item should be we leave the extra copies, since the teacher may want
+them, and say that they are there.
+[[modules remove-item]] can take one of them by its ID.
+<<warn about the extra copies in [[module]]>>=
+if extra_copies[module.id]:
+  extra = ", ".join(f"item {copy.id}" for copy in extra_copies[module.id])
+  canvaslms.cli.warn(
+    f"The {kind} is {1 + len(extra_copies[module.id])} times in module "
+    f"'{module.name}'. Only the first is changed; remove the rest ({extra}) "
+    "with 'canvaslms modules remove-item' if they are there by mistake")
+@
+
+When removing, we call [[delete()]] on the module item object.
+A file that says that the item is not in the module is only right when every
+copy is gone, so we delete them all, and count the module as done if none was
+refused.
+An item we keep because it is not where it should be is a removal the user
+asked for and did not get, so it is a failure, also when all that went wrong is
+a pattern without a module.
+<<remove the item from the other modules>>=
+<<keep the items that old exports left out>>
+all_placed = not unmatched and len(added) == len(lacking)
+for module in all_modules:
+  item = current_items[module.id]
+  if module.id in matching_module_ids or item is None:
+    continue
+  if not all_placed:
+    canvaslms.cli.fail(f"Kept the {kind} in module '{module.name}', since it "
+                       "is not in all the modules it should be in instead")
+    continue
+  left = 1 + len(extra_copies[module.id])
+  for copy in [item, *extra_copies[module.id]]:
+    with canvaslms.cli.or_fail(
+        f"remove the {kind} from module '{module.name}'"):
+      copy.delete()
+      invalidate_module_items(module)
+      left -= 1
+  if not left:
     removed.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't remove
-elif should_be_in:
-  <<move item to desired position>>
-  <<set completion requirement if asked>>
 @
 
-<<move item to desired position>>=
-if desired_position is not None and current_item.position != desired_position:
-  try:
-    move_module_item(module, current_item, desired_position)
-    moved.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't move
+\paragraph{An empty list that nobody wrote}
+
+There is one removal that the user may not have asked for, although the file
+says so.
+Until we learned to recognise the quiz or the discussion behind an assignment
+(\cref{sec:assignment-items}), the export did not find it in any module and
+wrote [[modules: []]] in the file.
+Such files are still in people's repositories.
+Pushing one used to be harmless, since the update did not find the item
+either.
+Now it does, and would take the quiz out of its module because someone fixed a
+typo in its instructions.
+
+The file does not tell whether the empty list is the old export's or the
+user's, so we do not guess: we keep the item, and say how to get either result.
+It is a failure and not a warning, since a user who did write the empty list
+has asked for something that we did not do.
+
+Only an \emph{empty} list for an \emph{assignment} whose item is a quiz or a
+discussion is ambiguous.
+The old export was right about a lab, and about the quiz itself in the files of
+[[quizzes export]]; and a list that names some module was not written by the
+old export.
+We say it once for all the modules, and then treat the item as not there, so
+that the removal passes it by.
+<<keep the items that old exports left out>>=
+if item_type == 'Assignment' and not module_specs:
+  left_out = [module for module in all_modules
+              if current_items[module.id] is not None
+              and current_items[module.id].type != 'Assignment']
+  if left_out:
+    names = ", ".join(repr(module.name) for module in left_out)
+    canvaslms.cli.fail(
+      f"Kept the assignment in {names}, although its list of modules is "
+      "empty: older versions exported an empty list for every graded quiz "
+      "and discussion. To get the right list, export the file again; to "
+      "remove the item, use 'canvaslms modules remove-item'")
+  for module in left_out:
+    current_items[module.id] = None
 @
 
-<<set completion requirement if asked>>=
-if (desired_requirement is not None
-    and not requirement_matches(current_item.completion_requirement,
-                                desired_requirement)):
-  try:
-    set_item_requirement(module, current_item, desired_requirement)
-    required.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't set the requirement
+Let's verify what is left in Canvas when a page is to go from one module to
+another and something goes wrong.
+The course is a real one, and [[responses]] plays a Canvas that refuses what
+the test says.
+We look at the requests that change something, in the order they are sent.
+<<test functions>>=
+def course_with_page_in_week_1(**refused):
+  """Serve modules Week 1, with the page intro, and Week 2; return the course.
+
+  `refused` maps `post`, `delete`, `put` or `get`, a request about the items,
+  to the status it is refused with; what is read is the items of Week 2.
+  """
+  url = f"{API}/courses/1/modules"
+  responses.get(url, json=[module_json(11, "Week 1"),
+                           module_json(12, "Week 2")])
+  page = item_json(5, "Intro", "Page", page_url="intro", module_id=11)
+  responses.get(f"{url}/11/items", json=[page])
+  responses.get(f"{url}/12/items", json=[], status=refused.get("get", 200))
+  responses.post(f"{url}/12/items", json=page,
+                 status=refused.get("post", 200))
+  for method in ("put", "delete"):
+    getattr(responses, method)(f"{url}/11/items/5", json=page,
+                               status=refused.get(method, 200))
+  responses.get(f"{API}/courses/1/pages/intro",
+                json={"url": "intro", "title": "Intro"})
+  return Course(Canvas(SERVER, "token")._Canvas__requester,
+                {"id": 1, "name": "Course", "course_code": "CODE"})
+
+def changes_sent():
+  """Return the method and module of each request that changes an item."""
+  return [(call.request.method, call.request.url.split("/")[8])
+          for call in responses.calls if call.request.method != "GET"]
+
+@pytest.fixture
+def failures(monkeypatch):
+  """What was reported with canvaslms.cli.fail during the test."""
+  monkeypatch.setattr(canvaslms.cli, "failures", [])
+  return canvaslms.cli.failures
+
+@responses.activate
+def test_an_item_is_added_before_it_is_removed(failures):
+  course = course_with_page_in_week_1()
+  assert update_item_modules(course, 'Page', "intro", ["^Week 2$"]) == (
+    ["Week 2"], ["Week 1"], [], [])
+  assert changes_sent() == [("POST", "12"), ("DELETE", "11")]
+  assert failures == []
+
+@responses.activate
+def test_an_item_that_cannot_be_added_stays_where_it_was(failures):
+  course = course_with_page_in_week_1(post=403)
+  assert update_item_modules(course, 'Page', "intro", ["^Week 2$"]) == (
+    [], [], [], [])
+  assert changes_sent() == [("POST", "12")]
+  assert "add the page to module 'Week 2'" in failures[0]
+  assert "Kept the page in module 'Week 1'" in failures[1]
+
+@responses.activate
+def test_a_pattern_without_module_removes_nothing(failures, caplog):
+  course = course_with_page_in_week_1()
+  assert update_item_modules(course, 'Page', "intro", ["^Wek 2$"]) == (
+    [], [], [], [])
+  assert changes_sent() == []
+  assert "No module in CODE matches '^Wek 2$'" in caplog.text
+  assert len(failures) == 1 and "Kept the page" in failures[0]
+
+@responses.activate
+def test_a_pattern_without_module_is_a_warning_when_nothing_is_kept(
+    failures, caplog):
+  course = course_with_page_in_week_1()
+  update_item_modules(course, 'Page', "intro", ["^Week 1$", "^Week 3$"])
+  assert caplog.text.count("No module in CODE matches '^Week 3$'") == 1
+  assert "^Week 1$" not in caplog.text
+  assert failures == [] and changes_sent() == []
+
+@responses.activate
+def test_nothing_changes_when_a_module_cannot_be_read(failures):
+  course = course_with_page_in_week_1(get=403)
+  assert update_item_modules(course, 'Page', "intro", ["^Week 2$"]) == (
+    [], [], [], [])
+  assert changes_sent() == []
+  assert len(failures) == 1 and "items of module 'Week 2'" in failures[0]
+
+@responses.activate
+@pytest.mark.parametrize("refused, specs, message", [
+  ("delete", [], "remove the page from module 'Week 1'"),
+  ("put", [{"module": "^Week 1$", "position": 2}],
+   "move the page in module 'Week 1'"),
+  ("put", [{"module": "^Week 1$", "completion_requirement": "must_view"}],
+   "set the completion requirement of the page in module 'Week 1'"),
+])
+def test_each_refused_change_is_a_failure(failures, refused, specs, message):
+  course = course_with_page_in_week_1(**{refused: 403})
+  assert update_item_modules(course, 'Page', "intro", specs) == (
+    [], [], [], [])
+  assert len(failures) == 1 and message in failures[0]
 @
 
 Let's verify the position handling: a new item is created at the requested
@@ -3349,6 +4235,133 @@ def test_requirement_none_clears_with_empty_payload():
   update_item_modules(course, 'Assignment', 42, [
       {"module": "^Week 1$", "completion_requirement": "none"}])
   item.edit.assert_not_called()
+@
+
+An assignment is found where Canvas lists its quiz or its discussion
+(\cref{sec:item-matcher}), by the export, the update and [[modules add-item]]
+alike.
+In the module below the item before ours is a quiz with the ID of our
+assignment, which it is not.
+When the assignment cannot be looked up, we do not know which item is ours, and
+must not conclude that none is.
+<<test functions>>=
+@pytest.mark.parametrize("item_type, content_id", [
+  ("Quiz", 22), ("Discussion", 33), ("Assignment", 2)])
+def test_an_assignment_is_found_behind_its_quiz_or_discussion(
+    item_type, content_id):
+  other = make_module_item(1, title="Other", item_type="Quiz", content_id=2)
+  item = make_module_item(2, title="Test", item_type=item_type,
+                          content_id=content_id)
+  course, module = one_module_course([other, item])
+  assignment = Assignment(MagicMock(), {
+    "id": 2, "name": "Test", "quiz_id": 22, "discussion_topic": {"id": 33}})
+  stub_canvas_method(course, "get_assignment", assignment)
+
+  assert get_item_module_positions(course, 'Assignment', 2) == [
+    ("Week 1", 2, None)]
+  assert update_item_modules(course, 'Assignment', 2, ["^Week 1$"]) == (
+    [], [], [], [])
+  with patch("canvaslms.cli.assignments.filter_assignments",
+             return_value=[assignment]):
+    run_modules_add_item([], course=course, type="assignment",
+                         content="^Test$")
+  module.create_module_item.assert_not_called()
+
+def test_an_assignment_that_cannot_be_looked_up_is_not_absent():
+  course, module = one_module_course([
+    make_module_item(1, title="Test", item_type="Quiz", content_id=22)])
+  stub_canvas_method(course, "get_assignment").side_effect = \
+    canvasapi.exceptions.CanvasException("down")
+  with pytest.raises(modules.ModuleItemsError, match="assignment 2"):
+    get_item_module_positions(course, 'Assignment', 2)
+@
+
+An empty list takes a lab out of its module, but not a quiz or a discussion
+that we reach through its assignment, since an old export may have written it.
+The file of the quiz itself was always exported with its modules, so there the
+empty list still means what it says.
+<<test functions>>=
+@pytest.mark.parametrize("asked_as, item, kept", [
+  (("Assignment", 2), ("Quiz", 22), True),
+  (("Assignment", 2), ("Discussion", 33), True),
+  (("Assignment", 2), ("Assignment", 2), False),
+  (("Quiz", 22), ("Quiz", 22), False)])
+@pytest.mark.parametrize("specs", [[], None])
+def test_an_empty_list_does_not_remove_what_old_exports_left_out(
+    failures, asked_as, item, kept, specs):
+  item = make_module_item(1, title="Test", item_type=item[0],
+                          content_id=item[1])
+  course, module = one_module_course([item])
+  stub_canvas_method(course, "get_assignment", Assignment(MagicMock(), {
+    "id": 2, "name": "Test", "quiz_id": 22, "discussion_topic": {"id": 33}}))
+
+  removed = update_item_modules(course, *asked_as, specs)[1]
+
+  assert removed == ([] if kept else ["Week 1"])
+  assert item.delete.call_count == (0 if kept else 1)
+  assert len(failures) == (1 if kept else 0)
+  if kept:
+    assert "Kept the assignment in 'Week 1'" in failures[0]
+    assert "export the file again" in failures[0]
+    assert "modules remove-item" in failures[0]
+
+def test_a_list_with_a_module_moves_the_quiz_of_an_assignment(failures):
+  item = make_module_item(1, title="Test", item_type="Quiz", content_id=22)
+  course = make_course([make_cached_module("Week 1", 11, [item]),
+                        make_cached_module("Week 2", 12, [])])
+  stub_canvas_method(course, "get_assignment", Assignment(MagicMock(), {
+    "id": 2, "name": "Test", "quiz_id": 22, "discussion_topic": None}))
+
+  assert update_item_modules(course, 'Assignment', 2, ["^Week 2$"]) == (
+    ["Week 2"], ["Week 1"], [], [])
+  assert failures == []
+@
+
+When the quiz is in Week~1 twice, both copies go.
+If one cannot be removed, the quiz is still in the module and we must not say
+otherwise.
+When the quiz stays, so do both copies, and the second is named.
+<<test functions>>=
+def two_copies(refuse_first=False):
+  """Return a course with two copies of quiz 22 in Week 1, and the copies."""
+  copies = [make_module_item(position, title="Test", item_type="Quiz",
+                             content_id=22, id=50 + position)
+            for position in (1, 2)]
+  if refuse_first:
+    copies[0].delete.side_effect = canvasapi.exceptions.Forbidden("no")
+  course = make_course([make_cached_module("Week 1", 11, copies),
+                        make_cached_module("Week 2", 12, [])])
+  return course, copies
+
+@pytest.mark.parametrize("specs, added", [([], []),
+                                          (["^Week 2$"], ["Week 2"])])
+def test_every_copy_of_an_item_is_removed(failures, caplog, specs, added):
+  course, copies = two_copies()
+
+  assert update_item_modules(course, 'Quiz', 22, specs) == (
+    added, ["Week 1"], [], [])
+  assert [copy.delete.call_count for copy in copies] == [1, 1]
+  assert failures == [] and caplog.text == ""
+
+def test_a_copy_that_cannot_be_removed_leaves_the_item_in_the_module(failures):
+  course, copies = two_copies(refuse_first=True)
+
+  assert update_item_modules(course, 'Quiz', 22, []) == ([], [], [], [])
+  assert [copy.delete.call_count for copy in copies] == [1, 1]
+  assert len(failures) == 1
+  assert "remove the quiz from module 'Week 1'" in failures[0]
+
+def test_extra_copies_of_a_kept_item_are_named(failures, caplog):
+  course, copies = two_copies()
+
+  assert update_item_modules(course, 'Quiz', 22, [
+    {"module": "^Week 1$", "position": 5}]) == ([], [], ["Week 1"], [])
+  copies[0].edit.assert_called_once_with(module_item={'position': 5})
+  copies[1].edit.assert_not_called()
+  assert [copy.delete.call_count for copy in copies] == [0, 0]
+  assert caplog.text.count("The quiz is 2 times in module 'Week 1'") == 1
+  assert "item 52" in caplog.text
+  assert failures == []
 @
 
 A Classic Quiz is matched and created as a [[Quiz]] item, and is not confused

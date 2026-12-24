@@ -637,24 +637,24 @@ Looking that folder up is one more request after the upload has
 succeeded; should it fail, the file is in the course all the same, so we
 fall back on the folder we asked for and go on with the batch.
 A failure is reported per file and the batch goes on, as module item
-changes do.
+changes do, and the command exits with status 1 at the end
+(\cref{sec:fail-and-go-on}).
 What the upload means for the cached listings is the subject of
 \cref{sec:files-upload-cache}.
 <<functions>>=
 def upload_file(course, path, folder, args):
   """Upload `path` into `folder` of `course`; return the new File or None."""
   import canvasapi.file
-  try:
+  file = None
+  with canvaslms.cli.or_fail(f"upload {path} to {course.course_code}"):
     ok, response = course.upload(
       path, parent_folder_path=folder,
       on_duplicate="rename" if args.rename else "overwrite")
     if not ok:
       raise RuntimeError(response.get("message", "upload not confirmed"))
-  except Exception as e:
-    canvaslms.cli.warn(f"Could not upload {path} to {course.course_code}: "
-                       f"{e}")
+    file = canvasapi.file.File(course._requester, response)
+  if file is None:
     return None
-  file = canvasapi.file.File(course._requester, response)
   <<lock or hide the uploaded file when asked>>
   file = canvaslms.cli.utils.ensure_file_attrs(file)
   remember_file(course, file)
@@ -672,8 +672,9 @@ def upload_file(course, path, folder, args):
 Setting the flags is a second request that can fail on its own, and
 then the file is in the course but not locked or hidden as asked.
 Saying \enquote{could not upload} would be false, and dropping the file
-from the output would hide a visible file from the user, so the warning
+from the output would hide a visible file from the user, so the message
 names what failed and the row shows the flags the file really has.
+It is a failure all the same: a solution that was to be locked is open.
 <<lock or hide the uploaded file when asked>>=
 changes = {}
 if args.lock:
@@ -684,14 +685,22 @@ if changes:
   try:
     file = file.update(**changes)
   except Exception as e:
-    canvaslms.cli.warn(f"Uploaded {path} to {course.course_code} but could "
+    canvaslms.cli.fail(f"Uploaded {path} to {course.course_code} but could "
                        f"not lock or hide it: {e}")
 @
 
 Let's verify an upload end to end through canvasapi's two-step upload:
 the request to Canvas names the folder and asks to replace, the file goes
 to the address Canvas returns, and the row printed is the new file's.
+The tests call the commands directly, so where the program would exit with
+status 1 they look at the [[failures]] that make it do so.
 <<test helpers>>=
+@pytest.fixture
+def failures(monkeypatch):
+  """What was reported with canvaslms.cli.fail during the test."""
+  monkeypatch.setattr(canvaslms.cli, "failures", [])
+  return canvaslms.cli.failures
+
 def serve_upload(rsps, uploaded):
   """Answer the two upload requests with `uploaded` as the new file."""
   rsps.post(f"{API}/courses/1/files",
@@ -753,12 +762,13 @@ def test_upload_lock_alone_sends_only_locked(tmp_path):
 
 @responses.activate
 def test_upload_reports_a_failed_lock_and_prints_the_real_flags(
-    tmp_path, capsys, caplog):
+    tmp_path, capsys, caplog, failures):
   serve_upload(responses, file_json(24, "lab1.pdf", 2))
   responses.put(f"{API}/files/24", status=500)
   run(files_upload_command, canvasapi_course(Canvas(SERVER, "token")),
       **upload_args(tmp_path, lock=True))
   assert "could not lock or hide" in caplog.text
+  assert len(failures) == 1
   assert capsys.readouterr().out.split("\t")[1:4] == [
     "handouts/lab1.pdf", "24", "unlocked"]
 
@@ -824,7 +834,7 @@ def test_upload_refuses_two_files_with_one_name(tmp_path):
 
 @responses.activate
 def test_upload_failure_is_reported_and_the_batch_goes_on(
-    tmp_path, capsys, caplog):
+    tmp_path, capsys, caplog, failures):
   responses.post(f"{API}/courses/1/files", status=500)
   second = tmp_path / "lab2.pdf"
   second.write_bytes(b"%PDF-1.4\n")
@@ -833,6 +843,7 @@ def test_upload_failure_is_reported_and_the_batch_goes_on(
       **{**options, "paths": options["paths"] + [str(second)]})
   assert capsys.readouterr().out == ""
   assert caplog.text.count("Could not upload") == 2
+  assert len(failures) == 2
 @
 
 \subsection{What an upload does to the cache}
@@ -1041,6 +1052,8 @@ The updated file takes the old one's place in the cache
 ([[remember_file]], \cref{sec:files-upload-cache}), so the next listing shows
 the new flags without asking Canvas; nothing else about the listing has
 changed, so it stays as it is.
+A file that Canvas refuses to change is reported and left out of the output,
+and the others are changed (\cref{sec:fail-and-go-on}).
 <<functions>>=
 def files_edit_command(config, canvas, args):
   """Change the locked and hidden flags of the selected files."""
@@ -1053,16 +1066,12 @@ def files_edit_command(config, canvas, args):
                          "--hidden or --visible")
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
   for file in process_file_option(canvas, args):
-    try:
-      updated = file.update(**changes)
-    except Exception as e:
-      canvaslms.cli.warn(f"Could not edit {file.path} in "
-                         f"{file.course.course_code}: {e}")
-      continue
-    updated = canvaslms.cli.utils.ensure_file_attrs(updated)
-    updated.course, updated.path = file.course, file.path
-    remember_file(file.course, updated)
-    output.writerow(file_row(updated))
+    with canvaslms.cli.or_fail(f"edit {file.path} in "
+                               f"{file.course.course_code}"):
+      updated = canvaslms.cli.utils.ensure_file_attrs(file.update(**changes))
+      updated.course, updated.path = file.course, file.path
+      remember_file(file.course, updated)
+      output.writerow(file_row(updated))
 @
 
 Let's verify that only the given flags are sent, to every selected file,
@@ -1083,13 +1092,15 @@ def test_edit_sends_only_the_given_flags(capsys):
     ["handouts/lab2.pdf", "11", "unlocked", "hidden"]]
 
 @responses.activate
-def test_edit_failure_is_reported_and_the_rest_edited(capsys, caplog):
+def test_edit_failure_is_reported_and_the_rest_edited(
+    capsys, caplog, failures):
   serve_listing(responses)
   responses.put(f"{API}/files/10", status=500)
   responses.put(f"{API}/files/11", json=file_json(11, "lab2.pdf", 2))
   run(files_edit_command, canvasapi_course(Canvas(SERVER, "token")),
       file="^handouts/", folder=None, locked=False, hidden=None)
   assert "Could not edit handouts/lab1.pdf" in caplog.text
+  assert len(failures) == 1
   rows = [line.split("\t") for line in capsys.readouterr().out.splitlines()]
   assert [row[1] for row in rows] == ["handouts/lab2.pdf"]
 
