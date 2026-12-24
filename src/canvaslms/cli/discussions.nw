@@ -101,6 +101,8 @@ The [[-f]] option takes precedence over [[-i]] and [[-m]] options.
 
 We outline the module:
 <<[[discussions.py]]>>=
+import arrow
+import canvasapi.exceptions
 import re
 import sys
 import csv
@@ -115,6 +117,7 @@ import canvaslms.cli.links
 
 logger = logging.getLogger(__name__)
 
+<<constants>>
 <<functions>>
 
 def add_command(subp):
@@ -308,7 +311,8 @@ assignments edit commands, it supports two workflows:
   further, or discard.
 \item[File-based editing] ([[-f]]): Reads content from a Markdown file with
   YAML front matter and updates directly. If the YAML contains an [[id]] field,
-  the announcement is identified by that ID. Otherwise, title matching is used.
+  the announcement is identified by that ID. Otherwise it is the one that [[-t]]
+  matches or, without [[-t]], the one with exactly the title of the file.
   This enables a Git-based workflow: view announcements, edit locally, push
   back with [[edit -f]].
 \end{description}
@@ -335,7 +339,8 @@ in this CLI.
 edit_parser.add_argument("-c", "--course", required=True,
   help="Regex matching courses on title, course code or Canvas ID")
 edit_parser.add_argument("-t", "--title",
-  help="Regex matching announcement title or ID (default: match all)")
+  help="Regex matching announcement title or ID (default: match all, or with "
+       "-f the one with the id or exactly the title in the file)")
 edit_parser.add_argument("-i", "--ignore-case",
   action="store_true",
   help="Make the title regex case-insensitive")
@@ -552,6 +557,11 @@ If the YAML front matter contains an [[id]] field, we use it to identify the
 specific announcement to update. This enables a Git-based workflow where the
 announcement can be reliably identified even if the title changes. If no [[id]]
 is in the YAML, we fall back to title-based matching.
+
+A file is for one announcement.
+If it names none, or several, or if Canvas refuses the update, the command has
+not done what it was asked to do, so it exits with an error that a script can
+see.
 <<edit announcements from file>>=
 <<read and validate announcement content from file>>
 <<update announcement with new content>>
@@ -586,8 +596,7 @@ When the YAML contains an [[id]] field, we look up the announcement directly.
 announcement_id = attributes['id']
 course_list = list(canvaslms.cli.courses.filter_courses(canvas, args.course))
 if not course_list:
-  print(f"Error: No courses found matching pattern: {args.course}", file=sys.stderr)
-  return
+  canvaslms.cli.err(1, f"No courses found matching pattern: {args.course}")
 
 # Try to find the announcement in any of the matching courses
 announcement = None
@@ -597,14 +606,14 @@ for course in course_list:
     announcement = course.get_discussion_topic(announcement_id)
     announcement_course = course
     break
-  except Exception:
-    continue
+  except canvasapi.exceptions.CanvasException as e:
+    reason = e
 
 if announcement is None:
-  print(f"Error: Announcement with ID '{announcement_id}' not found.", file=sys.stderr)
-  return
+  canvaslms.cli.err(1, f"Announcement with ID '{announcement_id}' not found: "
+                       f"{reason}")
 
-<<update existing announcement>>
+<<update the announcement of the file>>
 @
 
 When updating an existing announcement, we build the update dictionary and call
@@ -617,8 +626,17 @@ That choice has a consequence.  Because the exception never escapes, control
 reaches the line after this chunk whether or not Canvas accepted the change,
 so a caller cannot tell success from failure by ordinary means.  We therefore
 leave the outcome behind in [[update_succeeded]].  The two non-interactive
-callers update a single announcement and ignore the flag; the interactive
-editor, which updates many in a row, uses it to keep its tally honest.
+callers update a single announcement and turn a failure into the exit status;
+the interactive editor, which updates many in a row, uses it to keep its tally
+honest.
+<<update the announcement of the file>>=
+for note in posting_notes(announcement, attributes):
+  canvaslms.cli.warn(note)
+<<update existing announcement>>
+if not update_succeeded:
+  sys.exit(1)
+@
+
 <<update existing announcement>>=
 update_kwargs = {
   'title': attributes.get('title', announcement.title),
@@ -639,15 +657,27 @@ except Exception as e:
 @
 
 We add optional attributes if they are present in the YAML front matter.
+
+A date has three states, as for assignments
+(\cref{sec:assignment-attributes-to-params}): a key that is absent leaves the
+date alone, a value sets it, and an empty value, [[null]] or [['']], removes
+it.
+We used to skip an empty value like an absent key, so a date could not be
+removed at all.
+Canvas removes the date when it gets the empty string (sandbox, December 2026).
+We send that only if the announcement has the date: with nothing to remove
+there is nothing to say.
 <<add optional announcement attributes to update>>=
 if 'published' in attributes:
   update_kwargs['published'] = attributes['published']
 
 # Process date attributes
-for attr in ['delayed_post_at', 'lock_at']:
+for attr in ANNOUNCEMENT_DATES:
   parsed = parse_date_attribute(attributes, attr)
   if parsed:
     update_kwargs[attr] = parsed
+  elif removes_date(announcement, attributes, attr):
+    update_kwargs[attr] = ''
 
 # Process boolean attributes
 for attr in ['require_initial_post', 'allow_rating',
@@ -656,30 +686,187 @@ for attr in ['require_initial_post', 'allow_rating',
     update_kwargs[attr] = attributes[attr]
 @
 
+Removing [[delayed_post_at]] does more than it says.
+An announcement that was waiting for that date is posted when the date goes
+(sandbox, December 2026).
+A user who meant to postpone it without a new date must know that before it
+happens, so we say so: in the preview when editing interactively, and as a
+warning when the update comes from a file.
+<<constants>>=
+ANNOUNCEMENT_DATES = ('delayed_post_at', 'lock_at')
+<<functions>>=
+def removes_date(announcement, attributes, attr):
+  """Tell whether `attributes` remove the date `attr` of `announcement`."""
+  return (attr in attributes and attributes[attr] in (None, '')
+          and bool(getattr(announcement, attr, True)))
+
+def posting_notes(announcement, attributes):
+  """Return what the user should know before `announcement` is updated."""
+  if not removes_date(announcement, attributes, 'delayed_post_at'):
+    return []
+  post_at = getattr(announcement, 'delayed_post_at', None)
+  if post_at and arrow.get(post_at) < arrow.utcnow():
+    return []
+  return [f"'{announcement.title}' has been waiting for its delayed_post_at, "
+          f"{canvaslms.cli.utils.format_local_time(post_at)}; without that "
+          f"date it is posted at once"]
+@
+
 \subsubsection{Title-based announcement matching}
 
-When no [[id]] is in the YAML, we use the [[-t/--title]] option to filter
-announcements by title.
+When no [[id]] is in the YAML, the [[-t/--title]] option says which
+announcement the file is for, and the title in the file can then be a new one.
+Without that option too, it is the announcement that has the title in the
+file, exactly.
+We used to take that title for a regex and, if several matched, to write to
+the newest.
+The file for \enquote{Exam} then replaced the text of \enquote{Exam results}.
+Now several matches are an error, also when they are in different courses.
+The message lists them with their IDs, since the [[id]] key is the way out when
+two announcements have the same title.
 <<update announcements by title matching>>=
 course_list = list(canvaslms.cli.courses.filter_courses(canvas, args.course))
 if not course_list:
-  print(f"Error: No courses found matching pattern: {args.course}", file=sys.stderr)
-  return
+  canvaslms.cli.err(1, f"No courses found matching pattern: {args.course}")
 
-# Find announcements matching the title regex
-title_pattern = attributes.get('title', '')
 matched_announcements = get_matching_announcements(
-    course_list, title_pattern, ignore_case=args.ignore_case)
+    course_list, args.title, ignore_case=args.ignore_case)
+if not args.title:
+  matched_announcements = [
+      (announcement, course) for announcement, course in matched_announcements
+      if same_title(announcement.title, attributes['title'],
+                    args.ignore_case)]
 
 if not matched_announcements:
-  print(f"Error: No announcements found matching title: {title_pattern}", file=sys.stderr)
-  return
+  canvaslms.cli.err(1, f"No announcement matches "
+                       f"'{args.title or attributes['title']}'")
 
 if len(matched_announcements) > 1:
-  print(f"Warning: Multiple announcements match. Using first match.", file=sys.stderr)
+  found = ", ".join(
+      sorted(f"{course.course_code}: '{announcement.title}' "
+             f"({announcement.id})"
+             for announcement, course in matched_announcements))
+  canvaslms.cli.err(1, f"A file is for one announcement, but these match: "
+                       f"{found}. Put the id of one in the front matter, or "
+                       f"use a narrower -c or -t")
 
 announcement, announcement_course = matched_announcements[0]
-<<update existing announcement>>
+<<update the announcement of the file>>
+<<functions>>=
+def same_title(title, other, ignore_case=False):
+  """Tell whether two titles are the same."""
+  if ignore_case:
+    return (title or '').casefold() == other.casefold()
+  return title == other
+@
+
+Let's verify which announcement a file is written to, and that the command
+fails when there is none, when there are several and when Canvas refuses.
+<<test functions>>=
+def announcements(number, *topics):
+  """Let course `number` have the announcements `topics`."""
+  responses.get(f"{API}/courses/{number}/discussion_topics",
+                json=list(topics))
+  for item in topics:
+    responses.get(f"{API}/courses/{number}/discussion_topics/{item['id']}",
+                  json=item)
+
+def update_of(number, topic_id, **answer):
+  """Return the mock of an update of an announcement in course `number`."""
+  return responses.put(
+      f"{API}/courses/{number}/discussion_topics/{topic_id}",
+      **(answer or {"json": topic(topic_id)}))
+
+@responses.activate
+@pytest.mark.parametrize("front_matter, arguments, updated", [
+    ("title: Exam", [], 6),
+    ("title: exam", ["-i"], 6),
+    ("title: Exam in May", ["-t", "results"], 5),
+    ("id: 5\ntitle: Exam", [], 5)])
+def test_a_file_is_written_to_the_announcement_it_names(
+    tmp_path, front_matter, arguments, updated):
+  announcements(1, topic(5, "Exam results"), topic(6, "Exam"))
+  updates = {number: update_of(1, number) for number in (5, 6)}
+  run(courses_named("SBX1"), "edit", *arguments,
+      "-f", text_file(tmp_path, front_matter))
+  assert {number: update.call_count for number, update in updates.items()} \
+      == {5: 0, 6: 0, updated: 1}
+
+@responses.activate
+@pytest.mark.parametrize("front_matter, message", [
+    ("title: Exam", "SBX1: 'Exam' (5), SBX2: 'Exam' (6)"),
+    ("title: Lab", "No announcement"),
+    ("title: Exam\nid: 99", "99")])
+def test_a_file_that_names_no_single_announcement_is_refused(
+    tmp_path, caplog, front_matter, message):
+  announcements(1, topic(5, "Exam"))
+  announcements(2, topic(6, "Exam"))
+  for number in (1, 2):
+    responses.get(f"{API}/courses/{number}/discussion_topics/99",
+                  status=404, json={})
+  with pytest.raises(SystemExit) as exit_info:
+    run(courses_named("SBX1", "SBX2"), "edit",
+        "-f", text_file(tmp_path, front_matter))
+  assert exit_info.value.code == 1
+  assert message in caplog.text
+
+@responses.activate
+def test_an_update_that_canvas_refuses_is_a_failure(tmp_path, capsys):
+  announcements(1, topic(5, "Exam"))
+  update_of(1, 5, status=400, json={"errors": "no"})
+  with pytest.raises(SystemExit) as exit_info:
+    run(courses_named("SBX1"), "edit",
+        "-f", text_file(tmp_path, "title: Exam"))
+  assert exit_info.value.code == 1
+  assert "Error updating" in capsys.readouterr().err
+
+@responses.activate
+def test_a_refused_interactive_update_fails_after_the_others(monkeypatch):
+  announcements(1, topic(5, "Exam", created_at="2026-12-02T08:00:00Z"),
+                topic(6, "Lab"))
+  update_of(1, 5, status=400, json={"errors": "no"})
+  second = update_of(1, 6)
+  same = lambda text: text
+  with pytest.raises(SystemExit) as exit_info:
+    run(courses_named("SBX1"), "edit", monkeypatch=monkeypatch,
+        texts=[same, same], answers=["all", "a", "a"])
+  assert exit_info.value.code == 1
+  assert second.call_count == 1
+@
+
+An emptied date is sent as the empty string, whichever way the announcement
+is edited, and the user hears that the announcement is then posted.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("empty", ["null", "''"])
+@pytest.mark.parametrize("interactive", [False, True])
+def test_an_emptied_date_is_removed(tmp_path, monkeypatch, capsys, caplog,
+                                    interactive, empty):
+  announcements(1, topic(5, "Exam", delayed_post_at="2099-01-01T08:00:00Z",
+                         lock_at="2099-02-01T08:00:00Z"))
+  update = update_of(1, 5)
+  front_matter = f"title: Exam\ndelayed_post_at: {empty}\nlock_at: {empty}"
+  if interactive:
+    run(courses_named("SBX1"), "edit", monkeypatch=monkeypatch,
+        texts=[f"---\n{front_matter}\n---\nText\n"], answers=["1", "a"])
+  else:
+    run(courses_named("SBX1"), "edit",
+        "-f", text_file(tmp_path, front_matter))
+  form = form_of(update.calls[0])
+  assert (form["delayed_post_at"], form["lock_at"]) == ("", "")
+  assert "posted at once" in capsys.readouterr().err + caplog.text
+
+@responses.activate
+def test_dates_the_file_does_not_change_are_left_alone(tmp_path, capsys,
+                                                       caplog):
+  """An absent key says nothing, and a date that is not there stays away."""
+  announcements(1, topic(5, "Exam", delayed_post_at="2099-01-01T08:00:00Z"))
+  update = update_of(1, 5)
+  run(courses_named("SBX1"), "edit",
+      "-f", text_file(tmp_path, "title: Exam\nlock_at: null"))
+  form = form_of(update.calls[0])
+  assert "delayed_post_at" not in form and "lock_at" not in form
+  assert "posted at once" not in capsys.readouterr().err + caplog.text
 @
 
 \subsection{Helper function: get matching announcements}
@@ -833,6 +1020,7 @@ show a preview, and let the user accept, edit further, or discard changes.
 <<edit each selected announcement>>=
 updated_count = 0
 skipped_count = 0
+failed_count = 0
 
 for announcement, course in selected_announcements:
   print(f"\nEditing: {course.course_code}: {announcement.title}", file=sys.stderr)
@@ -871,7 +1059,8 @@ title = edited_attrs.get('title', announcement.title)
 result = canvaslms.cli.content.interactive_confirm_and_edit(
     title, body_content, edited_attrs,
     canvaslms.cli.content.ANNOUNCEMENT_SCHEMA, "Announcement",
-    content_attr='message', check=announcement_errors)
+    content_attr='message', check=announcement_errors,
+    notes=lambda attributes: posting_notes(announcement, attributes))
 
 if result is None:
   print("Discarded changes.", file=sys.stderr)
@@ -913,17 +1102,23 @@ Counting a failure as a skip also matches how this loop already treats an
 abandoned edit: an announcement the user discarded and one Canvas refused
 both leave the announcement unchanged in Canvas, which is precisely what
 \enquote{skipped} promises the reader.
+They differ in one way: the user chose to discard, but not that Canvas should
+refuse.
+So the failures are also counted by themselves, for the exit status.
 <<tally the update outcome>>=
 if update_succeeded:
   updated_count += 1
 else:
   skipped_count += 1
+  failed_count += 1
 @
 
 Finally, we report the results of the interactive editing session.
 <<report interactive edit results>>=
 print(f"\nEditing complete: {updated_count} updated, {skipped_count} skipped.",
       file=sys.stderr)
+if failed_count:
+  canvaslms.cli.err(1, f"{failed_count} announcement(s) could not be updated")
 @
 
 \section{The list command function}
