@@ -949,7 +949,10 @@ silently (`src/canvaslms/cli/quizzes.nw`):
 - An edit writes through `apply_quiz_changes`: questions first, then the
   settings, so that `published` comes last and is left out if a question failed.
 - Questions are replaced only by `replace_quiz_items`, which refuses before the
-  first deletion (`check_item_replacement`) and saves a backup.
+  first deletion (`check_item_replacement`), saves a backup and deletes exactly
+  the questions that are in it (never list them again before deleting).
+- Write a file or fill an editor from `refresh_quiz`, not from the cached
+  listing: a null for what the listing lacked would remove it from the quiz.
 - A null clears the settings in `clearable_settings` and `NEW_QUIZ_NULLS` (a
   limit only when its switch in `NEW_QUIZ_SWITCHES` is off); for the others it
   is named in a warning.

@@ -44,6 +44,7 @@ import io
 import json
 import logging
 import re
+import shlex
 import sys
 import urllib.parse
 from datetime import datetime, timedelta
@@ -505,6 +506,7 @@ import json
 import math
 import os
 import re
+import shlex
 import statistics
 import sys
 import time
@@ -520,6 +522,7 @@ from xml.etree import ElementTree
 
 import arrow
 import canvasapi.quiz
+import canvasapi.quiz_group
 from canvasapi.exceptions import CanvasException, ResourceDoesNotExist
 from canvasapi.util import combine_kwargs
 from canvaslms import dirs
@@ -11687,7 +11690,7 @@ if replace_items:
 <<refuse to edit questions that cannot be replaced>>=
 if replace_items:
   try:
-    check_replaceable(original_data)
+    check_replaceable(quiz, original_data)
   except ValueError as e:
     canvaslms.cli.warn(f"{quiz.title}: {e}; nothing was changed")
     return 'error'
@@ -12033,25 +12036,49 @@ The quiz itself can hold a stimulus or a bank reference.  Deleting it is easy,
 but nothing we have can bring it back, neither the file nor a backup.  We
 refuse, and leave it to the user to delete it in the web interface first.
 
+A Classic Quiz has a counterpart that is harder to see: a question group that
+draws from a question bank.  Canvas does not list its questions, and so not the
+group either.  We could then neither delete it nor save it, and it would stay
+in the quiz beside the new questions.  But Canvas counts the questions it
+draws (\cref{sec:folding-classic-groups}), so a quiz with more questions
+than are listed is refused as well.  The count of a published quiz is another
+matter, since it is too high after every deletion that was not followed by a
+save.  Refusing would stop replacements that are fine, so there we warn.
+
 To know, we must read the questions, and we need them for the backup anyway,
-so [[check_item_replacement]] returns them.  They must be read from Canvas and
-not from the cache.  A quiz that cannot be read is not replaced.
+so [[check_item_replacement]] returns them, with their IDs.  They must be read
+from Canvas and not from the cache, and so must the quiz with its count.  A
+quiz that cannot be read is not replaced.
 <<functions>>=
 def exported_questions(export):
   """Return the list of questions in an export of either kind of quiz"""
   return export.get('items') or export.get('questions') or []
 
-def check_replaceable(export):
+def check_replaceable(quiz, export):
   """Raise ValueError if a quiz has items that cannot be created again
 
-  `export` is an export of the quiz, of the questions or all of it.
+  `export` is an export of `quiz`, of the questions or all of it.
   """
-  lost = uncreatable_questions(exported_questions(export), 'items' in export)
+  questions = exported_questions(export)
+  lost = uncreatable_questions(questions, is_new_quiz(quiz))
   if lost:
     raise ValueError(
       "the quiz has items that Canvas's API cannot create again: "
       f"{'; '.join(lost)}. Delete them in the web interface first if "
       "they are to be replaced")
+  if is_new_quiz(quiz):
+    return
+
+  counted = unlisted_classic_questions(quiz, questions)
+  if counted and counted.get('published'):
+    warn_once(f"{quiz.title}: if it has a question group that draws from a "
+              "question bank, that group stays in the quiz")
+  elif counted:
+    raise ValueError(
+      f"Canvas counts {counted['question_count']} questions in the quiz but "
+      "does not list all of them, so it has a question group that draws from "
+      "a question bank. Delete that group in the web interface first; if "
+      "there is none, save the quiz there to correct the count")
 
 def check_item_replacement(quiz, questions, requester):
   """Return an export of the quiz's questions if they can be replaced
@@ -12065,10 +12092,11 @@ def check_item_replacement(quiz, questions, requester):
       invalidate_quiz_items_cache(quiz)
       old = export_new_quiz_items(quiz, requester)
     else:
-      old = clean_for_import(export_classic_questions(quiz), 'classic')
-  except CanvasException as e:
+      refresh_quiz(quiz, requester)
+      old = export_classic_questions(quiz)
+  except (CanvasException, requests.RequestException) as e:
     raise ValueError(f"could not read the questions it has: {e}") from e
-  check_replaceable(old)
+  check_replaceable(quiz, old)
   return old
 @
 
@@ -12139,9 +12167,12 @@ Like that one it is private and goes to the user's data directory, and we
 always print its path, since a replacement that succeeds can also have been a
 mistake.  It holds the questions but no settings, in the format of
 [[quizzes items export]], so restoring it changes nothing else in the quiz.
+Those of a Classic Quiz are cleaned of their IDs, as in an importable export.
 <<functions>>=
 def back_up_questions(quiz, export):
   """Save an export of a quiz's questions, return the path of the file"""
+  if not is_new_quiz(quiz):
+    export = clean_for_import(export, 'classic')
   stamp = f'{datetime.now():%Y%m%dT%H%M%S%f}'
   path = canvas_data_dir(quiz.course, 'quiz-backups') / \
       f'{quiz.course.id}-{quiz.id}-{stamp}.json'
@@ -12149,11 +12180,30 @@ def back_up_questions(quiz, export):
   return path
 @
 
-The [[replace_quiz_items]] function handles the complete process of replacing
-quiz items: it checks that it can be done, asks if there are submissions, saves
-the old questions, deletes them and creates the new ones.  If that fails
-halfway, the warning says how many questions are missing and how to get the old
-ones back.  The questions in the cache are wrong from the first deletion on.
+The command that restores a backup is there to be copied to a shell, so it
+must be quoted for one.  The path of the data directory can contain a space,
+as it does by default on macOS.
+<<functions>>=
+def restore_command(quiz, backup):
+  """Return the shell command that restores a quiz's questions"""
+  return shlex.join([
+    'canvaslms', 'quizzes', 'edit', '-c', f'^{quiz.course.id}$',
+    '-a', f'^{quiz.id}$', '-f', str(backup), '--replace-items'])
+@
+
+The [[replace_quiz_items]] function handles the complete process.  It begins
+with what might stop it: questions that cannot be created, and a user who does
+not want to invalidate submissions.  The question about those can stay
+unanswered for a long time, and somebody can add a question to the quiz
+meanwhile.  So only then do we read the old questions, check them and save
+them, and what we delete is exactly what that reading holds.  A question that
+is added later still stays in the quiz.  (The callers have run the same check
+before, to refuse what can be refused before anything is written.)
+
+From the first deletion on, whatever stops us leaves the quiz without some of
+its questions: Canvas refusing, a lost connection, or the user pressing
+Ctrl-C.  So we catch everything there, and say how to get the old questions
+back.  The questions in the cache are wrong from then on as well.
 
 Both [[add_new_quiz_items]] and [[add_classic_questions]] report their result
 as a [[(success, failed)]] tuple of counts rather than a boolean.  We must
@@ -12176,33 +12226,38 @@ def replace_quiz_items(quiz, items, requester):
   Raises:
     ValueError: if the questions cannot be replaced; nothing is changed
   """
-  old = check_item_replacement(quiz, items, requester)
+  check_creatable(items, is_new_quiz(quiz))
   if not confirm_item_replacement(quiz, requester):
     print("Item replacement cancelled.")
     return False
 
+  export = check_item_replacement(quiz, items, requester)
+  old = exported_questions(export)
   restore = ""
-  if exported_questions(old):
-    backup = back_up_questions(quiz, old)
+  if old:
+    backup = back_up_questions(quiz, export)
     print(f"Backup of the old questions: {backup}", file=sys.stderr)
-    restore = ("; restore the old ones with: canvaslms quizzes edit "
-               f"-c '^{quiz.course.id}$' -a '^{quiz.id}$' -f {backup} "
-               "--replace-items")
+    restore = ("; restore the old ones with: "
+               f"{restore_command(quiz, backup)}")
 
-  if is_new_quiz(quiz):
-    deleted = delete_all_new_quiz_items(quiz, requester)
-  else:
-    deleted = delete_all_classic_quiz_questions(quiz)
-  invalidate_quiz_items_cache(quiz)
-  if not deleted:
-    canvaslms.cli.warn(f"{quiz.title}: some of the old questions may be "
-                       f"gone, and no new ones were added{restore}")
+  try:
+    if is_new_quiz(quiz):
+      delete_new_quiz_items(quiz, old, requester)
+      added, failed = add_new_quiz_items(quiz.course, quiz.id, requester,
+                                         items)
+    else:
+      delete_classic_questions(quiz, old)
+      added, failed = add_classic_questions(quiz, items)
+  except BaseException as e:
+    canvaslms.cli.warn(
+      f"{quiz.title}: the replacement stopped ({e!r}); some of the old "
+      f"questions may be gone, and new ones missing{restore}")
+    if not isinstance(e, Exception):
+      raise
     return False
+  finally:
+    invalidate_quiz_items_cache(quiz)
 
-  if is_new_quiz(quiz):
-    added, failed = add_new_quiz_items(quiz.course, quiz.id, requester, items)
-  else:
-    added, failed = add_classic_questions(quiz, items)
   if failed:
     canvaslms.cli.warn(f"{quiz.title}: {failed} of {added + failed} questions "
                        f"could not be added{restore}")
@@ -12212,167 +12267,60 @@ def replace_quiz_items(quiz, items, requester):
 @
 
 \paragraph{Deleting New Quiz items.}
-We first list all existing items, then delete each one.
-The order matters, and so does the completeness of the list
+We delete the items that the caller has read, and do not list them again: a
+second list could hold an item that is not in the backup.
+Reading them all first is also what makes the deletion complete
 (\cref{sec:list-new-quiz-items}).
-Canvas returns a long list one page at a time, so a deletion that read only
-the first response would delete the items on that page and then report
-success.
-Nothing would signal the failure: the replacement items are added after the
-old ones, and the quiz ends up holding a mixture of both.
-With the default page of 50 items, replacing a 60-item quiz by two items
-leaves the last ten old items in the quiz alongside the two new ones.
-We therefore use [[get_new_quizzes_list]], which follows every page.
+Canvas returns a long list one page at a time, and deleting an item shifts the
+later ones towards the front, so a next-page link followed after a few
+deletions would skip items.
 
-We also read the \emph{whole} list before deleting the first item, and never
-page and delete in alternation.
-Deleting an item shifts the later ones towards the front, so a next-page
-link followed after a few deletions would skip items.
-
-If Canvas refuses a request, we stop and return [[False]] with a warning that
-names the cause, which [[replace_quiz_items]] turns into a failed
-replacement before it creates anything.
-The deletions are not transactional, though: a failure after the first
-deletion leaves the quiz partly emptied, which is one reason for the backup.
-Listing before deleting at least means that a failure to \emph{list} deletes
-nothing.
+The first refusal stops us, and the exception goes to the caller, who knows
+about the backup.
 
 <<functions>>=
-def delete_all_new_quiz_items(quiz, requester):
-  """Delete all items from a New Quiz
+def delete_new_quiz_items(quiz, items, requester):
+  """Delete `items`, as exported, from a New Quiz
 
-  Lists every page of items before deleting any of them.  A failure
-  partway through leaves the quiz partly deleted.
-
-  Args:
-    quiz: Quiz object
-    requester: Canvas API requester
-
-  Returns:
-    True on success, False on failure
+  Raises an exception at the first item that cannot be deleted.
   """
-  try:
-    endpoint = f"courses/{quiz.course.id}/quizzes/{quiz.id}/items"
-    items = get_new_quizzes_list(requester, endpoint)
-
-    for item in items:
-      item_id = item.get('id')
-      if item_id:
-        requester.request(
-          method='DELETE',
-          endpoint=f"{endpoint}/{item_id}",
-          _url="new_quizzes"
-        )
-
-    return True
-  except CanvasException as e:
-    canvaslms.cli.warn(f"Failed to delete New Quiz items: {e}")
-    return False
-@
-
-Let's verify that every item of a two-page quiz is deleted, and that when
-the listing fails, nothing is deleted.
-<<test functions>>=
-def test_delete_all_new_quiz_items_deletes_every_page():
-  next_url = "https://canvas.example/api/quiz/v1/items?page=2"
-  quiz = make_new_quiz(make_course(7), id="9")
-  requester = MagicMock()
-  requester.request.side_effect = [
-    new_quizzes_page([{'id': 1}, {'id': 2}], next_url),
-    new_quizzes_page([{'id': 3}]),
-    MagicMock(), MagicMock(), MagicMock(),
-  ]
-
-  assert quizzes.delete_all_new_quiz_items(quiz, requester)
-
-  deleted = [call.kwargs['endpoint']
-             for call in requester.request.call_args_list
-             if call.kwargs.get('method') == 'DELETE']
-  assert deleted == [f"courses/7/quizzes/9/items/{i}" for i in (1, 2, 3)]
-
-def test_delete_all_new_quiz_items_listing_error_deletes_nothing():
-  quiz = make_new_quiz(make_course(7), id="9")
-  requester = MagicMock()
-  requester.request.side_effect = quizzes.CanvasException("boom")
-
-  assert not quizzes.delete_all_new_quiz_items(quiz, requester)
-
-  methods = [call.kwargs.get('method')
-             for call in requester.request.call_args_list]
-  assert 'DELETE' not in methods
+  for item in items:
+    requester.request(
+      'DELETE', f"courses/{quiz.course.id}/quizzes/{quiz.id}/items/{item['id']}",
+      _url="new_quizzes")
 @
 
 \paragraph{Deleting Classic Quiz questions.}
-For Classic Quizzes, we use the canvasapi library.
-
 Deleting the questions is not enough when the quiz uses question groups
 (\cref{sec:classic-question-groups}): the now-empty groups survive, and
 since replacing items recreates the groups from the JSON, every
 [[--replace-items]] round-trip of a grouped quiz would leave another
 generation of orphaned groups behind.  The Canvas API cannot list a quiz's
-groups, so we collect the group ids from the questions \emph{before}
-deleting them, and delete the groups afterwards.
+groups, but the export has them, with their IDs, around their questions.  We
+delete each group after its questions.
 
-<<functions>>=
-def delete_all_classic_quiz_questions(quiz):
-  """Delete all questions and question groups from a Classic Quiz
-
-  Args:
-    quiz: Classic Quiz object
-
-  Returns:
-    True on success, False on failure
-  """
-  try:
-    questions = list(quiz.get_questions())
-    group_ids = {getattr(question, 'quiz_group_id', None)
-                 for question in questions}
-    group_ids.discard(None)
-
-    for question in questions:
-      question.delete()
-
-    <<delete the now-empty question groups>>
-
-    return True
-  except Exception as e:
-    canvaslms.cli.warn(f"Failed to delete Classic Quiz questions: {e}")
-    return False
-@
-
-A failure to delete one group should not abort the whole replacement---the
+A failure to delete a group should not abort the whole replacement---its
 questions are already gone and the new ones can still be created---so we
 warn and carry on.
+<<functions>>=
+def delete_classic_questions(quiz, entries):
+  """Delete `entries`, as exported, from a Classic Quiz
 
-<<delete the now-empty question groups>>=
-for group_id in group_ids:
-  try:
-    quiz.get_quiz_group(group_id).delete()
-  except Exception as e:
-    canvaslms.cli.warn(f"Failed to delete question group {group_id}: {e}")
-@
-
-Let's verify that the groups referenced by the questions are deleted along
-with them:
-
-<<test functions>>=
-def test_delete_all_classic_quiz_questions_deletes_groups():
-  q1 = make_question(1, quiz_group_id=None)
-  q2 = make_question(2, quiz_group_id=5)
-  q3 = make_question(3, quiz_group_id=5)
-  quiz = make_classic_quiz()
-  quiz.get_questions.return_value = [q1, q2, q3]
-  group = QuizGroup(MagicMock(), {"id": 5, "quiz_id": 5, "name": "pool",
-                                  "pick_count": 1, "question_points": 1})
-  stub_canvas_method(group, "delete", True)
-  quiz.get_quiz_group.return_value = group
-
-  assert quizzes.delete_all_classic_quiz_questions(quiz)
-
-  for question in (q1, q2, q3):
-    question.delete.assert_called_once()
-  quiz.get_quiz_group.assert_called_once_with(5)
-  group.delete.assert_called_once()
+  Raises an exception at the first question that cannot be deleted.
+  """
+  place = {'course_id': quiz.course.id, 'quiz_id': quiz.id}
+  for entry in entries:
+    group = entry.get('group')
+    for question in entry['questions'] if group else [entry]:
+      canvasapi.quiz.QuizQuestion(
+        quiz._requester, {'id': question['id'], **place}).delete()
+    if not group:
+      continue
+    try:
+      canvasapi.quiz_group.QuizGroup(
+        quiz._requester, {'id': group['id'], **place}).delete()
+    except (CanvasException, requests.RequestException) as e:
+      canvaslms.cli.warn(f"Failed to delete question group {group['id']}: {e}")
 @
 
 \subsubsection{Verifying the replacement}
@@ -12401,7 +12349,7 @@ BANK = {'id': '3', 'position': 3, 'entry_type': 'Bank',
 def questions_on_canvas(monkeypatch, tmp_path):
   """Let Canvas hold the given questions and answer that they are changed"""
   monkeypatch.setattr(quizzes, "dirs",
-                      argparse.Namespace(user_data_dir=str(tmp_path / 'data')))
+                      argparse.Namespace(user_data_dir=str(tmp_path / 'my data')))
   monkeypatch.setattr(quizzes, "get_quiz_submission_count",
                       lambda quiz, requester: 0)
   def register(kind, *questions):
@@ -12468,6 +12416,48 @@ def test_replacement_is_refused_before_anything_is_written(
   assert writes() == []
 @
 
+So must one whose questions name a page or file that the course doesn't have,
+and one of a quiz whose questions cannot be read, since there would be no
+backup.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_a_link_that_names_nothing_stops_a_replacement(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, kind):
+  quiz, _ = quiz_on_canvas(kind)
+  questions_on_canvas(kind, old_question(kind))
+  responses.get(re.compile(".*/courses/1/(pages|assignments).*"), json=[])
+  link = '$CANVAS_COURSE_REFERENCE$/assignments/No%20such%20assignment'
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(
+      monkeypatch, tmp_path, quiz, 'quiz.json',
+      json.dumps(questions_file(kind, f'<a href="{link}">A</a>')),
+      replace_items=True)
+
+  assert exit_info.value.code == 1
+  assert "could not be translated" in caplog.text
+  assert writes() == []
+
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+@pytest.mark.parametrize("answer", [
+  {'status': 500}, {'body': requests.ConnectionError("gone")}])
+def test_questions_that_cannot_be_read_are_not_replaced(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, kind, answer):
+  quiz, _ = quiz_on_canvas(kind)
+  responses.replace(responses.GET, questions_on_canvas(kind), **answer)
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(questions_file(kind, 'A')),
+                       replace_items=True)
+
+  assert exit_info.value.code == 1
+  assert "could not read the questions it has" in caplog.text
+  assert writes() == []
+@
+
 With several quizzes, the last one can be the one that cannot take the
 questions.  Then the first is not changed either.
 <<test functions>>=
@@ -12494,6 +12484,13 @@ how many are missing and where the old ones are, the quiz must not be
 published, and the file must bring the old questions back, without touching
 the settings.  The other settings are still applied.
 <<test functions>>=
+def restore_arguments(caplog):
+  """The words of the restore command that was printed, as a shell reads it"""
+  [command] = [record.getMessage().partition("restore the old ones with: ")[2]
+               for record in caplog.records
+               if "restore the old ones with: " in record.getMessage()]
+  return shlex.split(command)
+
 @responses.activate
 @pytest.mark.parametrize("kind", ["new", "classic"])
 def test_a_failed_replacement_can_be_undone(
@@ -12512,8 +12509,9 @@ def test_a_failed_replacement_can_be_undone(
   assert "1 of 2 questions could not be added" in caplog.text
   assert "not published" in caplog.text
   assert fields_sent(write) == {'title': 'Exam'}
-  [backup] = (tmp_path / 'data').rglob('*.json')
-  assert f"-f {backup} --replace-items" in caplog.text
+  [backup] = (tmp_path / 'my data').rglob('*.json')
+  assert restore_arguments(caplog)[-3:] == [
+    '-f', str(backup), '--replace-items']
   assert backup.stat().st_mode & 0o077 == 0
 
   responses.reset()
@@ -12528,19 +12526,217 @@ def test_a_failed_replacement_can_be_undone(
   assert write.call_count == 0
 
 @responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+@pytest.mark.parametrize("answer", [
+  {'status': 500}, {'body': requests.ConnectionError("gone")}])
 def test_a_failed_deletion_adds_nothing_and_names_the_backup(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, kind, answer):
+  quiz, _ = quiz_on_canvas(kind)
+  url = questions_on_canvas(kind, old_question(kind))
+  responses.replace(responses.DELETE, f"{url}/1", **answer)
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(questions_file(kind, 'A')),
+                       replace_items=True)
+
+  assert exit_info.value.code == 1
+  assert 'POST' not in [method for method, _ in writes()]
+  assert "quiz-backups" in restore_arguments(caplog)[-2]
+
+@responses.activate
+def test_an_interrupted_replacement_names_the_backup(
     monkeypatch, tmp_path, caplog, questions_on_canvas):
   quiz, _ = quiz_on_canvas("new")
   questions_on_canvas("new", old_question("new"))
-  responses.replace(responses.DELETE, f"{NEW_ITEMS}/1", status=500)
+  def interrupted(*args):
+    raise KeyboardInterrupt
+  monkeypatch.setattr(quizzes, "add_new_quiz_items", interrupted)
 
-  with pytest.raises(SystemExit):
+  with pytest.raises(KeyboardInterrupt):
     run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
                        json.dumps(questions_file("new", 'A')),
                        replace_items=True)
 
-  assert 'POST' not in [method for method, _ in writes()]
-  assert "quiz-backups" in caplog.text
+  assert "quiz-backups" in restore_arguments(caplog)[-2]
+@
+
+A replacement that succeeds names the backup too.  And if it fails on a quiz
+that is published already, [[published]] is left out all the same, but nothing
+claims that the quiz isn't published.
+<<test functions>>=
+@responses.activate
+def test_a_successful_replacement_names_the_backup(
+    monkeypatch, tmp_path, capsys, questions_on_canvas):
+  quiz, _ = quiz_on_canvas("new")
+  responses.post(questions_on_canvas("new", old_question("new")), json={})
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps(questions_file("new", 'A')),
+                     replace_items=True)
+
+  [backup] = (tmp_path / 'my data').rglob('*.json')
+  assert str(backup) in capsys.readouterr().err
+
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_a_failed_replacement_does_not_publish_again(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, kind):
+  quiz, write = quiz_on_canvas(kind)
+  quiz.published = write.quiz['published'] = True
+  responses.post(questions_on_canvas(kind, old_question(kind)), status=400)
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(
+      monkeypatch, tmp_path, quiz, 'quiz.json',
+      json.dumps(questions_file(kind, 'A', published=True)),
+      replace_items=True)
+
+  assert fields_sent(write) == {'title': 'Exam'}
+  assert "not published" not in caplog.text
+@
+
+The backup must hold every question that is deleted.  The stand-in below gets
+one more question each time somebody lists them, as if a colleague were at
+work, and the cache holds yet another.  Listing them again before the
+deletion, or using the cache, would delete a question that nobody has saved.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_only_questions_in_the_backup_are_deleted(
+    monkeypatch, tmp_path, questions_on_canvas, kind):
+  quiz, _ = quiz_on_canvas(kind)
+  if kind == "new":
+    quizzes.cache_quiz_items(quiz, {'items': [question_item('Cached')]})
+  url = questions_on_canvas(kind)
+  listed = []
+  def list_questions(request):
+    number = len(listed) + 1
+    name = {'entry': {**question_item('Q')['entry'], 'title': f'Q{number}'}} \
+        if kind == "new" else {'question_name': f'Q{number}'}
+    listed.append({**old_question(kind), 'id': number, **name})
+    return 200, {}, json.dumps(listed)
+  responses.remove('GET', url)
+  responses.add_callback('GET', url, list_questions)
+  responses.delete(re.compile(f"{url}/.*"), json={})
+  responses.post(url, json={'id': 99, 'quiz_id': 5})
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps(questions_file(kind, 'A')),
+                     replace_items=True)
+
+  [backup] = (tmp_path / 'my data').rglob('*.json')
+  saved = quizzes.exported_questions(json.loads(backup.read_text()))
+  deleted = [name for method, name in writes() if method == 'DELETE']
+  assert len(deleted) >= 2
+  assert [f'Q{number}' for number in deleted] == [
+    question['entry']['title'] if kind == "new" else question['question_name']
+    for question in saved]
+
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_a_question_added_while_the_user_thinks_is_saved(
+    monkeypatch, tmp_path, questions_on_canvas, kind):
+  quiz, _ = quiz_on_canvas(kind)
+  url = questions_on_canvas(kind, old_question(kind))
+  responses.post(url, json={'id': 99, 'quiz_id': 5})
+  def answer(prompt=""):
+    more = [old_question(kind), {**old_question(kind), 'id': 2}]
+    responses.replace(responses.GET, url, json=more)
+    responses.delete(f"{url}/2", json={})
+    return "y"
+  monkeypatch.setattr(quizzes, "get_quiz_submission_count",
+                      lambda quiz, requester: 3)
+  monkeypatch.setattr("builtins.input", answer)
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps(questions_file(kind, 'A')),
+                     replace_items=True)
+
+  [backup] = (tmp_path / 'my data').rglob('*.json')
+  assert len(quizzes.exported_questions(json.loads(backup.read_text()))) == 2
+  assert [name for method, name in writes() if method == 'DELETE'] == ['1',
+                                                                       '2']
+@
+
+A Classic group must go together with its questions, but one that cannot be
+deleted is no reason to stop.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("status", [200, 500])
+def test_a_replacement_deletes_the_groups_too(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, status):
+  quiz, _ = quiz_on_canvas("classic")
+  url = questions_on_canvas("classic", old_question("classic"), *(
+    {**old_question("classic"), 'id': number, 'quiz_group_id': 6}
+    for number in (2, 3)))
+  group = url.replace('questions', 'groups/6')
+  responses.get(group, json={'id': 6, 'quiz_id': 5, 'name': 'pool',
+                             'pick_count': 1, 'question_points': 1})
+  responses.delete(group, json={}, status=status)
+  responses.post(url, json={'id': 99, 'quiz_id': 5})
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps(questions_file("classic", 'A')),
+                     replace_items=True)
+
+  assert sorted(name for method, name in writes() if method == 'DELETE') == [
+    '1', '2', '3', '6']
+  assert ('delete question group 6' in caplog.text) is (status == 500)
+@
+
+If Canvas counts more questions than it lists, an unpublished quiz is
+refused.  A published one is replaced, with warnings: one about what may be
+left, and one that students keep the old version until the quiz is saved.
+Each is said once, although the questions are read twice.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("published", [False, True])
+def test_questions_that_canvas_does_not_list(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, published):
+  quiz, write = quiz_on_canvas("classic")
+  write.quiz.update(question_count=3, published=published)
+  responses.post(questions_on_canvas("classic", old_question("classic")),
+                 json={'id': 99, 'quiz_id': 5})
+
+  with contextlib.nullcontext() if published else pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(questions_file("classic", 'A')),
+                       replace_items=True)
+
+  if published:
+    assert caplog.text.count("that group stays in the quiz") == 1
+    assert caplog.text.count("Canvas counts 3 questions") == 1
+    assert caplog.text.count("click Save It Now") == 1
+  else:
+    assert "Delete that group in the web interface first" in caplog.text
+    assert writes() == []
+@
+
+A backup holds the feedback of a New Quiz's question, for the question as well
+as for each answer, and restoring it gives each choice its own text again.  The
+helpers are those of \cref{sec:cleaning-export}.
+<<test functions>>=
+@responses.activate
+def test_a_restored_question_has_its_feedback(monkeypatch, tmp_path,
+                                              questions_on_canvas):
+  entry = canvas_choice_entry(feedback={'neutral': '<p>Hint</p>'},
+                              answer_feedback=ANSWER_FEEDBACK)
+  quiz, _ = quiz_on_canvas("new")
+  url = questions_on_canvas("new", {**old_question("new"), 'entry': entry})
+  posted = responses.post(url, json={})
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps(questions_file("new", 'A')),
+                     replace_items=True)
+  [backup] = (tmp_path / 'my data').rglob('*.json')
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'restore.json',
+                     backup.read_text(), replace_items=True)
+
+  restored = json.loads(posted.calls[-1].request.body)['item']['entry']
+  assert restored['feedback'] == entry['feedback']
+  assert (by_choice_text(restored, restored['answer_feedback'])
+          == by_choice_text(entry, ANSWER_FEEDBACK))
 @
 
 The questions come first and the settings, with [[published]] among them,
@@ -12691,7 +12887,7 @@ def test_a_declined_replacement_fails(monkeypatch, tmp_path,
 
   assert exit_info.value.code == 1
   assert write.call_count == 1
-  assert not list((tmp_path / 'data').rglob('*.json'))
+  assert not list((tmp_path / 'my data').rglob('*.json'))
 
 @responses.activate
 def test_a_refused_edit_fails(monkeypatch, tmp_path):
@@ -17341,7 +17537,7 @@ Copying the questions of one quiz into another is not new in this chapter.
 that round trip with the staging quiz as its source: we export the staged
 questions with [[export_classic_questions]], clean them for import with
 [[clean_classic_quiz_for_import]], delete the destination's questions with
-[[delete_all_classic_quiz_questions]] and create the new ones with
+[[delete_classic_questions]] and create the new ones with
 [[add_classic_questions]].  Reusing these functions means that a question
 is copied field for field as the round trip copies it, and that a fix to
 one is a fix to both.
@@ -17415,8 +17611,8 @@ The whole replacement has five steps, each explained below.  From the
 moment the backup is written until the verification has passed, every
 failure must come with the command that restores the backup.  The steps
 detect most failures themselves and say so, but any of the many requests in
-between can also fail with a [[CanvasException]], which by itself knows
-nothing about the backup.  Rather than guard each request, we catch it once
+between can also fail with a [[CanvasException]] or lose the connection, and
+neither exception knows about the backup.  Rather than guard each request, we catch it once
 around those two steps and raise it again with the restore command.
 <<functions>>=
 def qti_replace(course, receipt, path, metadata, timeout):
@@ -17430,7 +17626,7 @@ def qti_replace(course, receipt, path, metadata, timeout):
   try:
     <<replace destination questions>>
     <<verify replacement>>
-  except CanvasException as exc:
+  except (CanvasException, requests.RequestException) as exc:
     raise QtiImportError(f"Canvas failed while replacing the questions of "
                          f"quiz {quiz.id}: {exc}; restore it with: "
                          f"{restore}") from exc
@@ -17586,24 +17782,31 @@ A backup is only worth taking if it is complete.  When Canvas cannot be
 read, [[export_full_classic_quiz]] raises rather than return a quiz without
 questions (\cref{sec:export-new-quiz-items}), and since the backup is the
 first thing written here, the exception leaves before the receipt says
-[[replacing]] and before anything is deleted.
+[[replacing]] and before anything is deleted.  The same goes for a quiz with
+questions that we could not bring back (\cref{sec:replacing-questions}).  The
+questions that we delete afterwards are those of this one reading, so that none
+is deleted without being in the backup.
 <<back up destination quiz>>=
 quiz, before = qti_check_target(course, receipt['target_id'])
 old_ids = {q['id'] for q in qti_snapshot(course, receipt['target_id'])[1]}
+old = export_full_classic_quiz(quiz)
+try:
+  check_replaceable(quiz, old)
+except ValueError as error:
+  raise QtiImportError(f"Quiz {quiz.id}: {error}") from error
 backup = path.with_suffix('.backup.json')
-qti_write_record(backup, export_full_classic_quiz(quiz, importable=True))
+qti_write_record(backup, {**old, **clean_for_import(old, 'classic')})
 print(f"Backup: {backup}; staging quiz: {staged.id}", file=sys.stderr)
-restore = (f"canvaslms quizzes edit -c '^{course.id}$' "
-           f"-a '^{quiz.id}$' -f {backup} --replace-items")
+restore = restore_command(quiz, backup)
 receipt['phase'] = 'replacing'
 qti_write_record(path, receipt)
 @
 
 \paragraph{Replacing the questions.}
-The two helpers report failure differently: the deletion returns false, the
-creation counts the questions it could not create.  Either way the
-destination is now in an unknown state, and the error message says how to
-restore it.  [[add_classic_questions]] prints a line per created question on
+The two helpers report failure differently: the deletion raises an exception,
+which is caught as described above, and the creation counts the questions it
+could not create.  Either way the destination is now in an unknown state, and
+the error message says how to restore it.  [[add_classic_questions]] prints a line per created question on
 standard output, which is right for [[items add]] but would corrupt the
 output of [[--id-only]]; we send those lines to standard error instead.
 
@@ -17611,9 +17814,7 @@ The final save of the quiz is required by Canvas to refresh the stored
 question count and points of a Classic quiz after its questions have
 changed; it is also where the settings patch, if any, is applied.
 <<replace destination questions>>=
-if not delete_all_classic_quiz_questions(quiz):
-  raise QtiImportError(f"Could not delete the questions of quiz {quiz.id}; "
-                       f"restore it with: {restore}")
+delete_classic_questions(quiz, exported_questions(old))
 with contextlib.redirect_stdout(sys.stderr):
   created, failures = add_classic_questions(quiz, questions)
 if failures:
@@ -17837,9 +18038,8 @@ def mock_qti_replacement(monkeypatch, create_failures=0, after_changes={},
       'export_classic_questions':
           lambda quiz: {'questions': [dict(question, id=quiz.id)]},
       'get_quiz_submission_count': lambda quiz, requester: 0,
-      'export_full_classic_quiz':
-          lambda quiz, importable: {'questions': [question]},
-      'delete_all_classic_quiz_questions': lambda quiz: True,
+      'export_full_classic_quiz': lambda quiz: {'questions': [question]},
+      'delete_classic_questions': lambda quiz, entries: None,
       'add_classic_questions': add_classic_questions,
       'delete_classic_quiz': lambda quiz: True}.items():
     monkeypatch.setattr(quizzes, name, replacement)
@@ -17864,6 +18064,31 @@ def test_qti_replace_reports_failed_creation(monkeypatch, tmp_path):
                      match="restore it with: canvaslms quizzes edit"):
     quizzes.qti_replace(course, receipt, tmp_path / "1-42.json", {}, 60)
   assert receipt['phase'] == 'replacing'
+
+def test_qti_replace_reports_a_lost_connection_with_restore(monkeypatch,
+                                                            tmp_path):
+  course, receipt, after = mock_qti_replacement(monkeypatch)
+  def delete(quiz, entries):
+    raise requests.ConnectionError("gone")
+  monkeypatch.setattr(quizzes, "delete_classic_questions", delete)
+  with pytest.raises(quizzes.QtiImportError,
+                     match="gone; restore it with: canvaslms quizzes edit"):
+    quizzes.qti_replace(course, receipt, tmp_path / "1-42.json", {}, 60)
+
+def test_qti_replace_refuses_a_quiz_with_unlisted_questions(monkeypatch,
+                                                           tmp_path):
+  course, receipt, after = mock_qti_replacement(monkeypatch)
+  fields = {'id': 20, 'question_count': 4, 'published': False}
+  destination = make_classic_quiz(course, **fields)
+  monkeypatch.setattr(quizzes, "qti_check_target",
+                      lambda course, quiz_id: (destination, fields))
+  delete = MagicMock()
+  monkeypatch.setattr(quizzes, "delete_classic_questions", delete)
+
+  with pytest.raises(quizzes.QtiImportError, match="question bank"):
+    quizzes.qti_replace(course, receipt, tmp_path / "1-42.json", {}, 60)
+  assert receipt['phase'] == 'submitted'
+  delete.assert_not_called()
 
 def test_qti_replace_reports_changed_settings(monkeypatch, tmp_path):
   course, receipt, after = mock_qti_replacement(
@@ -17927,7 +18152,7 @@ def test_qti_replace_refuses_unverified_types_untouched(monkeypatch, tmp_path,
   course, receipt, after = mock_qti_replacement(
     monkeypatch, question_type=question_type)
   delete = MagicMock(return_value=True)
-  monkeypatch.setattr(quizzes, "delete_all_classic_quiz_questions", delete)
+  monkeypatch.setattr(quizzes, "delete_classic_questions", delete)
   path = tmp_path / "1-42.json"
 
   with pytest.raises(quizzes.QtiImportError, match="questions only"):
@@ -17980,7 +18205,7 @@ def test_qti_replace_stops_when_the_backup_cannot_be_read(monkeypatch,
           lambda quiz: export_classic_questions(quiz)
                        if quiz is destination
                        else export_staged_questions(quiz),
-      'delete_all_classic_quiz_questions': delete}.items():
+      'delete_classic_questions': delete}.items():
     monkeypatch.setattr(quizzes, name, replacement)
   monkeypatch.setattr(quizzes.modules, "export_module_specs",
                       lambda course, item_type, item_id: [])
@@ -24094,6 +24319,7 @@ def classic_question_to_dict(q):
 @
 
 \subsubsection{Folding grouped questions into group entries}
+\label{sec:folding-classic-groups}
 
 The Canvas API has no endpoint to list a quiz's question groups; a group can
 only be fetched by id.  We therefore recover the groups from the questions
@@ -24179,6 +24405,7 @@ Note that each group entry and [[pools]] share the same list object, so
 members found later in the walk still end up inside the already-emitted
 entry.
 
+\paragraph{Questions that Canvas does not list.}
 A group can also draw its questions from a question bank, which it names by
 [[assessment_question_bank_id]].
 Canvas does not list the questions of such a group, and since we find the
@@ -24197,19 +24424,35 @@ So the warning mentions both.
 If instead questions have been added, the count is too low, and we may miss a
 group that draws from a bank.
 <<warn if Canvas counts more questions>>=
-exported = sum(
-  entry['group']['pick_count'] or 0 if 'group' in entry
-  else entry['question_type'] != 'text_only_question' for entry in entries)
-if (getattr(quiz, 'question_count', None) or 0) > exported:
-  current = quiz._requester.request(
-    'GET', f'courses/{quiz.course_id}/quizzes/{quiz.id}').json()
-  if (current.get('question_count') or 0) > exported:
-    canvaslms.cli.warn(
-      f"{quiz.title}: Canvas counts {current['question_count']} questions, "
-      f"but the export has {exported}; a question group that draws from a "
-      "question bank cannot be exported" + (
-        " (or questions were deleted and the quiz not saved since)"
-        if current.get('published') else ""))
+counted = unlisted_classic_questions(quiz, entries)
+if counted:
+  warn_once(
+    f"{quiz.title}: Canvas counts {counted['question_count']} questions, "
+    f"but the export has {classic_question_count(entries)}; a question group "
+    "that draws from a question bank cannot be exported" + (
+      " (or questions were deleted and the quiz not saved since)"
+      if counted.get('published') else ""))
+@
+
+A replacement of the questions needs the same comparison, before it deletes
+them (\cref{sec:replacing-questions}).
+<<functions>>=
+def classic_question_count(entries):
+  """Return how many questions a student gets of an export's `entries`"""
+  return sum(entry['group'].get('pick_count') or 0 if 'group' in entry
+             else entry.get('question_type') != 'text_only_question'
+             for entry in entries)
+
+def unlisted_classic_questions(quiz, entries):
+  """Return the quiz as parsed JSON if it has more questions than `entries`
+
+  Returns None if Canvas counts no more than that.
+  """
+  exported = classic_question_count(entries)
+  if (getattr(quiz, 'question_count', None) or 0) <= exported:
+    return None
+  current = read_quiz(quiz.course, quiz.id, quiz._requester, is_new=False)
+  return current if (current.get('question_count') or 0) > exported else None
 @
 
 <<functions>>=
@@ -24497,7 +24740,7 @@ def test_edit_full_json_stops_when_questions_cannot_be_read(monkeypatch):
   editor = MagicMock(return_value=None)
   delete = MagicMock(return_value=True)
   monkeypatch.setattr(quizzes, "open_in_editor", editor)
-  monkeypatch.setattr(quizzes, "delete_all_classic_quiz_questions", delete)
+  monkeypatch.setattr(quizzes, "delete_classic_questions", delete)
 
   with pytest.raises(SystemExit) as exit_info:
     quizzes.edit_quiz_interactive_json(quiz, MagicMock(), replace_items=True)
