@@ -949,7 +949,11 @@ the sandbox.
 - A module lists a graded Classic Quiz or discussion under the type and ID of
   the quiz or topic: compare assignments with module items through
   `modules.assignment_item_keys` or `modules.item_matcher`, never by
-  `content_id` alone
+  `content_id` alone. A page item may hold an old slug: `item_matcher` or
+  `resolve_page_url`, never `page_url` alone. The same content may be in a
+  module twice
+- An assignment file with an empty `modules` list keeps a quiz's or discussion's
+  item, with a failure: versions up to 6.30 exported that list for them
 - Find everything a command will change before changing anything
   (`modules_to_change`, `items_to_change`)
 
