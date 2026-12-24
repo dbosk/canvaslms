@@ -100,6 +100,8 @@ import sys
 import canvaslms.cli
 
 from canvaslms.cli.submissions import (
+    add_grading_options,
+    check_grade,
     convert_to_md,
     extract_submission_text,
     filter_view_submissions,
@@ -110,6 +112,7 @@ from canvaslms.cli.submissions import (
     generate_diff,
     get_course_user,
     grade_submission,
+    is_grade_set,
     is_null_submission,
     is_ungraded,
     list_submissions,
@@ -5902,6 +5905,7 @@ if args.grade is not None:
 if args.message:
   results["comment"] = {"text_comment": args.message}
 <<resolve the rubric options for every assignment>>
+<<refuse a grade that Canvas would not understand>>
 @
 
 The two tests above differ on purpose.
@@ -5928,9 +5932,7 @@ elif not results and not rubric_updates:
   canvaslms.cli.err(1, "Nothing to set: the comment or the rubric "
                        "assessment given is empty")
 else:
-  for submission in submission_list:
-    grade_submission(submission, results,
-                     rubric_updates.get(submission.assignment.id))
+  <<grade [[submission_list]] with [[results]] and [[rubric_updates]]>>
 @
 
 The third way, [[-i]], is interactive grading (\cref{sec:grade-interactive}).
@@ -5945,9 +5947,12 @@ def grade_submission(submission, results, rubric_update=None):
 
   `results` holds keyword arguments for `Submission.edit` (grade, comment);
   `rubric_update` maps criterion IDs to the fields to change.
+  Returns whether Canvas set the grade that was asked for, if any, and warns
+  if it did not.
   """
   <<log the grading of [[submission]]>>
   <<grade submission with error handling>>
+  <<return whether Canvas set the grade asked for>>
 @
 
 Opening SpeedGrader means honouring [[speedgrader]]'s contract that there might
@@ -6021,6 +6026,7 @@ first, then the grade and comment---for reasons we give in
 <<grade submission with error handling>>=
 try:
   <<set the rubric assessment of [[submission]]>>
+  <<remember the grade of [[submission]] as [[before]]>>
   if results:
     submission.edit(**results)
 except canvasapi.exceptions.Forbidden as err:
@@ -6041,6 +6047,346 @@ except canvasapi.exceptions.CanvasException as err:
     f"Canvas API error when grading {submission.assignment.name} "
     f"for {submission.user}. "
     f"Canvas error: {err}")
+@
+
+
+\subsection{Grades that Canvas does not understand}
+\label{sec:grade-not-understood}
+
+Canvas reports no error for a grade that makes no sense.
+We tried it in a sandbox course: [[abc]] on an assignment graded in points and
+[[Q+]] on one graded with letters were both answered with success, and the
+student had no grade afterwards, not even the one from before.
+Worse, an assignment graded complete or incomplete turned an unknown word into
+\enquote{incomplete}, so [[canvaslms grade -g P]] on such an assignment fails
+the students it was meant to pass.
+We deal with this twice: we refuse what cannot work before anything is sent,
+and we look at Canvas's answer afterwards.
+
+\paragraph{Before: grades that cannot work.}
+What a grade may look like depends on how the assignment is graded.
+Canvas's source\footnote{%
+  The methods [[interpret_grade]] and [[grade_to_score]] in
+  [[app/models/abstract_assignment.rb]] of
+  \url{https://github.com/instructure/canvas-lms}, read in December 2026.
+} tells how it is read:
+\begin{description}
+\item[A number] is the points, and with a percent sign that share of the
+  points possible.
+\item[pass, complete, fail and incomplete] give full points or none, in lower
+  case only.
+\item[Any other word] is looked up in the grading scheme, if the assignment
+  is graded with one, and has no meaning otherwise.
+\end{description}
+An assignment graded in points or percent thus takes the first two, and we
+know enough to refuse the rest.
+One graded complete or incomplete takes the words, and a number only if it
+gives full points or none---and full points do not exist where nothing can be
+scored, so there not even [[100%]] passes.
+One graded with a scheme takes whatever that scheme says, which we cannot see
+from here, so we leave those grades to the second check.
+<<constants>>=
+PASSING_WORDS = ("pass", "complete")
+FAILING_WORDS = ("fail", "incomplete")
+GRADE_NUMBER = re.compile(r"[+-]?\d*\.?\d+%?")
+<<functions>>=
+def grade_points(grade, assignment):
+  """Return the points Canvas reads the numeric or pass/fail `grade` as.
+
+  None for any other grade, whose meaning is up to a grading scheme.
+  """
+  possible = assignment.points_possible or 0
+  if grade in PASSING_WORDS:
+    return possible
+  if grade in FAILING_WORDS:
+    return 0
+  if not GRADE_NUMBER.fullmatch(grade):
+    return None
+  if grade.endswith("%"):
+    return float(grade[:-1]) * possible / 100
+  return float(grade)
+
+def check_grade(grade, assignment):
+  """Raise `ValueError` if Canvas cannot set `grade` in `assignment`.
+
+  An empty grade is fine, it removes the grade.
+  """
+  canvaslms.cli.utils.ensure_assignment_attrs(assignment)
+  words = ", ".join(PASSING_WORDS + FAILING_WORDS)
+  if grade == "":
+    return
+  if grade in PASSING_WORDS + FAILING_WORDS:
+    return
+  points = grade_points(grade, assignment)
+  if assignment.grading_type in ("points", "percent") and points is None:
+    raise ValueError(
+      f"'{grade}' is not a grade for an assignment graded in "
+      f"{assignment.grading_type}; use a number, a percentage or one of "
+      f"{words}")
+  if assignment.grading_type == "pass_fail" and (
+      points is None
+      or points != (assignment.points_possible or None)
+      and float(grade.rstrip("%")) != 0):
+    raise ValueError(
+      f"'{grade}' is not a grade for an assignment graded complete or "
+      f"incomplete; use one of {words}")
+@
+
+The options give one grade for all the submissions, possibly in several
+assignments, so we check it for each assignment before the first submission is
+written, as we do with the rubric.
+<<refuse a grade that Canvas would not understand>>=
+if args.grade is not None:
+  for assignment in {submission.assignment.id: submission.assignment
+                     for submission in submission_list}.values():
+    try:
+      check_grade(args.grade, assignment)
+    except ValueError as error:
+      canvaslms.cli.err(1, f"{assignment.name}: {error}")
+@
+
+In interactive grading, the editing session handles a [[ValueError]] by
+offering the grader to edit again (\cref{sec:grading-file-read}).
+
+\paragraph{After: what Canvas answered.}
+Canvas answers a write with the submission as it is now, which
+[[submission.edit]] merges into our copy.
+The grade that was entered is [[entered_grade]]; [[grade]] may differ from it,
+since a late policy can take points off.
+We compare it with what we asked for.
+The two need not be spelled alike: Canvas answers 4.0 with 4, [[pass]] with
+[[complete]], points on an assignment graded in percent with a percentage, and
+points on one graded with letters with a letter.
+So we compare points where Canvas gives them, words where it gives words, and
+when we gave points and got a letter, any letter will do.
+Canvas rounds percentages to two decimals, which is the tolerance.
+<<functions>>=
+def is_grade_set(asked, answer, assignment):
+  """Tell whether Canvas's `answer` is the grade `asked` for.
+
+  `answer` is the grade Canvas has after the write, None or empty if none.
+  """
+  answer = "" if answer is None else str(answer)
+  if "" in (asked, answer) or asked.casefold() == answer.casefold():
+    return asked.casefold() == answer.casefold()
+
+  points = grade_points(asked, assignment)
+  if points is None:
+    return False
+  if assignment.grading_type == "pass_fail":
+    passes = asked in PASSING_WORDS or points > 0
+    return answer == ("complete" if passes else "incomplete")
+  if assignment.grading_type in ("letter_grade", "gpa_scale"):
+    return True
+  if not GRADE_NUMBER.fullmatch(answer):
+    return False
+  if answer.endswith("%"):
+    if not assignment.points_possible:
+      return True
+    points = 100 * points / assignment.points_possible
+  return abs(points - float(answer.rstrip("%"))) <= 0.01
+@
+
+<<remember the grade of [[submission]] as [[before]]>>=
+canvaslms.cli.utils.ensure_submission_attrs(submission)
+before = submission.entered_grade
+@
+
+The warning names what Canvas did with the grade, and the grade it replaced,
+which the grader may want back.
+Before we say that there is no grade, we look at [[grade]] as well.
+On a cached submission that may fetch it anew, which is worth it in this rare
+case and only there, so we do not do it for every grade we set.
+<<return whether Canvas set the grade asked for>>=
+if "submission" not in results:
+  return True
+canvaslms.cli.utils.ensure_submission_attrs(submission)
+asked = results["submission"]["posted_grade"]
+answer = submission.entered_grade
+if asked and answer in (None, ""):
+  answer = submission.grade
+if is_grade_set(asked, answer, submission.assignment):
+  return True
+
+canvaslms.cli.warn(
+  f"{submission.assignment.name}: Canvas did not set the grade '{asked}' for "
+  f"{submission.user}; the grade is now "
+  + ("empty" if answer in (None, "") else f"'{answer}'")
+  + ", before it was "
+  + ("empty" if before in (None, "") else f"'{before}'"))
+return False
+@
+
+If a grade was not understood for one student, it will not be for the next one
+in the same assignment, and every attempt costs a student the grade they had.
+So we leave the rest of that assignment alone, carry on with the other
+assignments, and end by saying what was not done, with an exit status that
+tells a script so.
+<<grade [[submission_list]] with [[results]] and [[rubric_updates]]>>=
+left_alone = {}
+for submission in submission_list:
+  assignment = submission.assignment
+  if assignment.id in left_alone:
+    left_alone[assignment.id].append(submission)
+  elif not grade_submission(submission, results,
+                            rubric_updates.get(assignment.id)):
+    left_alone[assignment.id] = []
+
+for submissions in left_alone.values():
+  if submissions:
+    canvaslms.cli.warn(
+      f"{submissions[0].assignment.name}: did not grade "
+      + ", ".join(str(submission.user) for submission in submissions)
+      + ", since Canvas did not take the grade")
+if left_alone:
+  canvaslms.cli.err(1, "Not all submissions were graded")
+@
+
+Let us verify the reading of grades first, against the answers we saw from
+Canvas and those its source gives, and then what the command does.
+<<test functions>>=
+class TestGradesCanvasDoesNotUnderstand:
+    """A grade is refused, or its absence noticed, never lost silently"""
+
+    def make_assignment(self, grading_type, points_possible=10.0, **fields):
+        return make_assignment(grading_type=grading_type, rubric=None,
+                               points_possible=points_possible, **fields)
+
+    @pytest.mark.parametrize("grading_type, grade", [
+        ("points", "4"), ("points", "4.5"), ("points", "+.5"),
+        ("points", "93%"), ("points", "pass"), ("points", ""),
+        ("percent", "93%"), ("percent", "incomplete"),
+        ("pass_fail", "pass"), ("pass_fail", "complete"),
+        ("pass_fail", "fail"), ("pass_fail", "incomplete"),
+        ("pass_fail", "0"), ("pass_fail", "10"), ("pass_fail", "100%"),
+        ("pass_fail", ""), ("letter_grade", "Q+"), ("gpa_scale", "3.7"),
+    ])
+    def test_grades_that_may_work(self, grading_type, grade):
+        check_grade(grade, self.make_assignment(grading_type))
+
+    @pytest.mark.parametrize("grading_type, grade", [
+        ("points", "abc"), ("points", "A"), ("points", "3,5"),
+        ("points", "93 %"), ("percent", "A-"), ("pass_fail", "P"),
+        ("pass_fail", "Pass"), ("pass_fail", "3"), ("pass_fail", "50%"),
+    ])
+    def test_grades_that_cannot_work(self, grading_type, grade):
+        with pytest.raises(ValueError, match="use"):
+            check_grade(grade, self.make_assignment(grading_type))
+
+    @pytest.mark.parametrize("grade", ["100%", "1"])
+    def test_no_number_passes_without_points(self, grade):
+        """Full points do not exist, and Canvas says incomplete"""
+        for points_possible in (0.0, None):
+            assignment = self.make_assignment("pass_fail", points_possible)
+            check_grade("0", assignment)
+            with pytest.raises(ValueError, match="use"):
+                check_grade(grade, assignment)
+
+    @pytest.mark.parametrize("grading_type, asked, answer, is_set", [
+        ("points", "4.0", "4", True), ("points", "93%", "9.3", True),
+        ("points", "4", "5", False), ("points", "4", None, False),
+        ("points", "pass", "10", True),
+        ("percent", "93%", "93%", True), ("percent", "93.0%", "93%", True),
+        ("percent", "3.33333", "33.33%", True),
+        ("percent", "93%", "83%", False),
+        ("pass_fail", "pass", "complete", True),
+        ("pass_fail", "fail", "incomplete", True),
+        ("pass_fail", "10", "complete", True),
+        ("pass_fail", "pass", "incomplete", False),
+        ("letter_grade", "a", "A", True), ("letter_grade", "8", "B", True),
+        ("letter_grade", "Q+", None, False),
+        ("letter_grade", "A", "B", False),
+        ("letter_grade", "", None, True), ("letter_grade", "", "A", False),
+        ("gpa_scale", "8", "3.7", True),
+    ])
+    def test_answer_is_compared_with_the_grade(self, grading_type, asked,
+                                               answer, is_set):
+        assert is_grade_set(asked, answer,
+                            self.make_assignment(grading_type)) is is_set
+
+    def test_points_of_an_assignment_without_points(self):
+        """Any percentage is right when there are no points possible"""
+        assignment = self.make_assignment("percent", None)
+        assert is_grade_set("93%", "93%", assignment)
+        assert is_grade_set("4", "400%", assignment)
+        assert is_grade_set("pass", "complete",
+                            self.make_assignment("pass_fail", None))
+
+    <<answered grade test methods>>
+@
+
+For the command we need a Canvas that answers.
+We stand in for its grading of an assignment with letters: [[edit]] merges the
+answer into the submission as [[canvasapi]] does, and an unknown grade gives
+none.
+<<answered grade test methods>>=
+def grade(self, monkeypatch, submissions, *options):
+    """Run the command on `submissions`, return the exit status"""
+    monkeypatch.setattr(
+        "canvaslms.cli.submissions.process_submission_options",
+        lambda canvas, args: submissions)
+    parser = argparse.ArgumentParser()
+    add_grading_options(parser)
+    try:
+        submissions_grade_command({}, None, parser.parse_args(options))
+    except SystemExit as stop:
+        return stop.code
+    return 0
+
+def make_submission(self, assignment, name):
+    submission = make_canvas_submission(assignment, grade="B",
+                                        entered_grade="B")
+    submission.user = make_user(2, name)
+
+    def answer(**kwargs):
+        if "submission" in kwargs:
+            asked = kwargs["submission"]["posted_grade"]
+            grade = asked if asked in ("A", "B") else None
+            submission.set_attributes({"grade": grade,
+                                       "entered_grade": grade})
+        return submission
+    stub_canvas_method(submission, "edit").side_effect = answer
+    return submission
+
+def test_unknown_grade_stops_the_assignment(self, monkeypatch, caplog):
+    """One student loses the grade, not the whole class"""
+    lab1 = self.make_assignment("letter_grade", id=2, name="Lab 1")
+    lab2 = self.make_assignment("letter_grade", id=3, name="Lab 2")
+    submissions = [self.make_submission(lab1, "Ada"),
+                   self.make_submission(lab1, "Bo"),
+                   self.make_submission(lab2, "Cy")]
+
+    assert self.grade(monkeypatch, submissions, "-g", "Q+") == 1
+
+    assert [submission.edit.called for submission in submissions] == [
+        True, False, True]
+    warnings = [record.getMessage() for record in caplog.records]
+    assert "Lab 1: Canvas did not set the grade 'Q+' for Ada" in warnings[0]
+    assert "is now empty, before it was 'B'" in warnings[0]
+    assert "Lab 1: did not grade Bo" in warnings[2]
+
+def test_known_grade_is_quiet(self, monkeypatch, caplog):
+    lab = self.make_assignment("letter_grade")
+    submissions = [self.make_submission(lab, "Ada"),
+                   self.make_submission(lab, "Bo")]
+
+    assert self.grade(monkeypatch, submissions, "-g", "A") == 0
+    assert self.grade(monkeypatch, submissions, "-g", "") == 0
+    assert self.grade(monkeypatch, submissions, "-m", "Good") == 0
+    assert not caplog.records
+
+def test_impossible_grade_is_not_sent(self, monkeypatch, caplog):
+    """No submission is touched, in any of the assignments"""
+    submissions = [
+        self.make_submission(self.make_assignment("letter_grade", id=2),
+                             "Ada"),
+        self.make_submission(self.make_assignment("pass_fail", id=3),
+                             "Bo")]
+
+    assert self.grade(monkeypatch, submissions, "-g", "P") == 1
+
+    assert not any(submission.edit.called for submission in submissions)
+    assert "complete" in caplog.text
 @
 
 
@@ -6797,10 +7143,19 @@ class TestGradeWithRubric:
         from canvaslms.hacks.canvasapi import LazySubmission
 
         assignment = make_assignment(name="Lab 1", rubric=self.RUBRIC)
+        def answering_edit(submission):
+            """Stub `edit`, answering with the grade as Canvas does"""
+            def edit(**kwargs):
+                if "submission" in kwargs:
+                    submission.set_attributes({"entered_grade":
+                        kwargs["submission"]["posted_grade"] or None})
+                return submission
+            stub_canvas_method(submission, "edit").side_effect = edit
+
         cached = Submission(MagicMock(), {
             "id": 1, "user_id": 2, "assignment_id": 2, "grade": None,
             **({} if cached is None else {"rubric_assessment": cached})})
-        stub_canvas_method(cached, "edit")
+        answering_edit(cached)
 
         def get_submission(assignment, user, **kwargs):
             fresh = Submission(MagicMock(), {
@@ -6808,7 +7163,7 @@ class TestGradeWithRubric:
                 "grade": None,
                 **({} if current is None
                    else {"rubric_assessment": current})})
-            stub_canvas_method(fresh, "edit")
+            answering_edit(fresh)
             return fresh
 
         submission = LazySubmission(cached, assignment,
@@ -7021,6 +7376,7 @@ def grade_interactively(submission_list, args, fbf_viewer=None):
 
   console = rich.console.Console()
   <<create [[tmpdir]]>>
+  all_set = True
   try:
     for submission, subdir in zip(
         submission_list,
@@ -7029,11 +7385,13 @@ def grade_interactively(submission_list, args, fbf_viewer=None):
       view_submission(submission, args, tmpdir/subdir, console, fbf_viewer)
       grading = ask_for_grading(submission)
       if grading:
-        grade_submission(submission, *grading)
+        all_set &= grade_submission(submission, *grading)
       else:
         logger.info(f"Leaving {submission.user.name} as it was")
   except KeyboardInterrupt:
     print("\nStopped grading.", file=sys.stderr)
+  if not all_set:
+    canvaslms.cli.err(1, "Not all grades were set")
 @
 
 
@@ -7260,6 +7618,7 @@ if "grade" in data:
   before = None if current["grade"] is None else str(current["grade"])
   if grade != before:
     results["submission"] = {"posted_grade": grade or ""}
+    check_grade(grade or "", submission.assignment)
 if comment:
   results["comment"] = {"text_comment": comment}
 @
@@ -7378,10 +7737,18 @@ class TestGradingFile:
     def test_grade_and_comment(self):
         submission = self.make_submission()
         text, current = grading_template(submission)
-        text = self.edit(text, "grade: F", "grade: P") + "Well done!\n"
+        text = self.edit(text, "grade: F", "grade: pass") + "Well done!\n"
         assert parse_grading(text, submission, current) == (
-            {"submission": {"posted_grade": "P"},
+            {"submission": {"posted_grade": "pass"},
              "comment": {"text_comment": "Well done!"}}, None)
+
+    def test_impossible_grade_is_an_error(self):
+        """The assignment is graded complete or incomplete, not P or F"""
+        submission = self.make_submission()
+        text, current = grading_template(submission)
+        with pytest.raises(ValueError, match="complete"):
+            parse_grading(self.edit(text, "grade: F", "grade: P"),
+                          submission, current)
 
     def test_numeric_grade_compares_as_text(self):
         submission = self.make_submission(grade="7")
@@ -7500,6 +7867,27 @@ class TestAskForGrading:
                             lambda text, suffix: "no front matter")
         monkeypatch.setattr("builtins.input", lambda prompt: "s")
         assert ask_for_grading(submission) is None
+
+    def test_unset_grade_fails_the_command(self, monkeypatch, tmp_path,
+                                           caplog):
+        """Interactive grading goes on, but its exit status tells"""
+        stand_in = TestGradesCanvasDoesNotUnderstand()
+        submissions = [
+            stand_in.make_submission(
+                stand_in.make_assignment("letter_grade"), name)
+            for name in ("Ada", "Bo")]
+        monkeypatch.setattr(
+            "canvaslms.cli.utils.edit_text",
+            lambda text, suffix: text.replace("grade: B", "grade: Q+"))
+        parser = argparse.ArgumentParser()
+        add_grading_options(parser)
+
+        with pytest.raises(SystemExit):
+            grade_interactively(
+                submissions, parser.parse_args(["-o", str(tmp_path)]))
+
+        assert "'Q+' for Ada" in caplog.text
+        assert "'Q+' for Bo" in caplog.text
 
     def test_interactive_refuses_option_values(self, monkeypatch):
         monkeypatch.setattr(
