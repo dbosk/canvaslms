@@ -939,6 +939,22 @@ the sandbox.
 - Raise `canvaslms.cli.EmptyListError` when no results match filters
 - Main CLI catches this and exits with code 1 (suppressed if `-q/--quiet`)
 
+### Quiz Files
+
+A quiz file (`quizzes create`/`edit -f`/`--full-json`) must not lose content
+silently (`src/canvaslms/cli/quizzes.nw`):
+- A setting that an export writes or a user may set must be in
+  `NEW_QUIZ_SETTINGS`, `NEW_QUIZ_QUIZ_SETTINGS` (or the two nested schemas) or
+  `CLASSIC_QUIZ_SETTINGS`, or every use of it gives a warning.
+- An edit writes through `apply_quiz_changes`: questions first, then the
+  settings, so that `published` comes last and is left out if a question failed.
+- Questions are replaced only by `replace_quiz_items`, which refuses before the
+  first deletion (`check_item_replacement`) and saves a backup.
+- A null clears the settings in `clearable_settings` and
+  `NEW_QUIZ_NULL_MEANS_CLEAR`; for the others it is named in a warning.
+- Warnings about the file go through `warn_once`, since one file can be applied
+  to many quizzes.
+
 ### Cache Freshness
 
 Five mechanisms keep the persisted cache fresh, see the design overview in

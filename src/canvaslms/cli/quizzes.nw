@@ -7068,7 +7068,8 @@ SETTINGS FOR NEW QUIZZES (time_limit in seconds), named as in the New
 Quizzes API documentation (https://canvas.instructure.com/doc/api/new_quizzes.html):
   title, instructions, points_possible, grading_type, due_at, unlock_at,
   lock_at
-  published: not a documented parameter, but Canvas applies it
+  published: not a documented parameter, but Canvas applies it; the quiz is
+    published when its questions have been added, and not if one failed
   time_limit: ours, translated into the quiz_settings time limit below
   The Classic-only settings (allowed_attempts, shuffle_answers, etc.) are
   not sent for a New Quiz; use their quiz_settings counterparts below.
@@ -7328,6 +7329,7 @@ def create_command(config, canvas, args):
 
   # Create the quiz
   requester = canvas._Canvas__requester
+  <<wait with publishing a New Quiz that gets questions>>
   if quiz_type == "new":
     quiz = create_new_quiz(course, requester, quiz_params)
   else:
@@ -7364,13 +7366,32 @@ A New Quiz whose questions Canvas refused is there, but it is not the quiz the
 file describes.  Each refused question is reported as it fails, and since a
 script reads the exit status rather than those lines, the command then ends
 with an error that names the quiz to look at.
+
+\paragraph{A New Quiz is published last.}
+\label{sec:create-questions-last}
+A published quiz is there for the students, so publishing it before it has its
+questions shows them an empty quiz, for as long as adding the questions takes,
+and for good if a question is refused.  So we create the quiz unpublished and
+publish it when all questions are in place.  A quiz whose file has no
+questions is published at once.
+<<wait with publishing a New Quiz that gets questions>>=
+publish_new_quiz = (quiz_type == "new" and quiz_data['items']
+                    and quiz_params.get('published'))
+if publish_new_quiz:
+  del quiz_params['published']
 <<add the questions of the created New Quiz>>=
 print(f"Adding {len(items)} question(s)...")
 success, failed = add_new_quiz_items(course, quiz_id, requester, items)
 print(f"Added {success} question(s), {failed} failed")
 if failed:
   canvaslms.cli.err(1, f"{failed} of {len(items)} questions could not be "
-                       f"added to quiz {quiz_id}")
+                       f"added to quiz {quiz_id}" + (
+                         "; the quiz is not published" if publish_new_quiz
+                         else ""))
+if publish_new_quiz and not update_new_quiz(
+    course, quiz_id, requester, {'published': True}):
+  canvaslms.cli.err(1, f"Quiz {quiz_id} has its questions, but it could not "
+                       "be published")
 @
 
 Without [[-f]] the structure is the one [[read_quiz_from_file]] would have
@@ -10419,6 +10440,8 @@ FILE MODE (-f):
   A setting the file does not mention keeps its value, also instructions
   (description for a Classic Quiz); a key that has no effect is named in a
   warning.  In JSON and YAML the instructions are HTML, in .md Markdown.
+  null removes a setting that a quiz can be without: a date, time_limit,
+  access_code, etc.; for other settings it is named in a warning.
 
   When using -f, the -a/--assignment selector is optional if the file provides
   enough information to identify the quiz. We use the first available of:
@@ -14731,7 +14754,11 @@ OUTPUT FORMAT:
   }
 
 Use --importable/-I for clean JSON ready for 'quizzes create'.
-Without -I, the output includes Canvas IDs and metadata for reference.""")
+Without -I, the output includes Canvas IDs and metadata for reference, and
+"banks", the questions of the item banks a New Quiz refers to.
+
+If the quiz is published, so is a quiz that 'quizzes create' makes from the
+file; change "published" to false to look at the copy first.""")
 
 export_parser.set_defaults(func=export_command)
 canvaslms.cli.links.add_link_options(export_parser)
@@ -14854,6 +14881,16 @@ exported file lists its settings in the same order however the fetch went---a
 diff between two exports should show what changed on Canvas, not what happened
 to our network.
 
+\paragraph{What used to be left out.}
+Two things were missing from the file, and nothing said so.  The first is
+whether the quiz is [[published]], which the Classic export has always had.
+[[quizzes create]] publishes the copy accordingly, after its questions
+(\cref{sec:create-questions-last}).  The second is the [[banks]], the questions of
+the item banks that the quiz draws from, with [[--include-banks]].  We
+fetched them, one request per bank, and then kept only the references to them.
+Now they are in the file as in that of [[quizzes items export]].  With
+[[--importable]] they are not, since nothing can create them from the file.
+
 <<functions>>=
 def export_full_new_quiz(quiz, requester, include_banks=True, importable=False):
   """Exports a complete New Quiz with settings and items
@@ -14887,6 +14924,7 @@ def export_full_new_quiz(quiz, requester, include_banks=True, importable=False):
     'due_at': getattr(quiz, 'due_at', None),
     'unlock_at': getattr(quiz, 'unlock_at', None),
     'lock_at': getattr(quiz, 'lock_at', None),
+    'published': bool(getattr(quiz, 'published', False)),
   }
 
   <<drop the time limit we never learned>>
@@ -14903,11 +14941,14 @@ def export_full_new_quiz(quiz, requester, include_banks=True, importable=False):
     items_cleaned = clean_for_import({'items': items}, quiz_type='new_quiz')
     items = items_cleaned.get('items', [])
 
-  return {
+  export = {
     'quiz_type': 'new',
     'settings': settings,
     'items': items
   }
+  if items_export.get('banks') and not importable:
+    export['banks'] = items_export['banks']
+  return export
 <<drop the time limit we never learned>>=
 if quiz_settings is None and settings['time_limit'] is None:
   del settings['time_limit']
@@ -14930,6 +14971,30 @@ def test_new_quiz_time_limit_comes_from_the_quiz_settings():
            'session_time_limit_in_seconds': 1800}) is None
 
   assert quizzes.new_quiz_time_limit(quiz, None) is None
+@
+
+The two things that were missing must be in the export, and what it writes must
+be read back without a warning.
+<<test functions>>=
+@pytest.mark.parametrize("importable", [False, True])
+def test_export_of_a_new_quiz_has_its_state_and_banks(
+    monkeypatch, caplog, importable):
+  banks = {'9': {'bank_id': '9', 'title': 'Old exams', 'questions': []}}
+  quiz = make_new_quiz(make_course(), id=42, published=True)
+  monkeypatch.setattr(quizzes, "fetch_new_quiz_settings", lambda q, r: {})
+  monkeypatch.setattr(quizzes.modules, "export_module_specs",
+                      lambda course, item_type, item_id: [])
+  monkeypatch.setattr(
+    quizzes, "export_new_quiz_items",
+    lambda q, r, include_banks=True: {'items': [], 'banks': banks})
+
+  export = quizzes.export_full_new_quiz(quiz, MagicMock(),
+                                        importable=importable)
+
+  assert export['settings']['published'] is True
+  assert export.get('banks') == (None if importable else banks)
+  quizzes.warn_unknown_settings(quizzes.quiz_settings_from_dict(export), True)
+  assert not caplog.records
 @
 
 To watch the export make the three statements, we need a quiz whose settings
@@ -20347,6 +20412,41 @@ def test_create_fails_when_canvas_refuses_a_question(monkeypatch, tmp_path,
   assert exit_info.value.code == 1
   assert "item_body is missing" in capsys.readouterr().err
   assert "1 of 2 questions" in caplog.text
+
+@responses.activate
+@pytest.mark.parametrize("refused,published,expected", [
+  (False, True, ['POST', 'POST', 'PATCH']), (False, False, ['POST', 'POST']),
+  (True, True, ['POST', 'POST'])])
+def test_a_new_quiz_is_published_after_its_questions(
+    monkeypatch, tmp_path, caplog, refused, published, expected):
+  if refused:
+    refuse_second_question(394105)
+  else:
+    responses.post(f"{NEW_QUIZZES_API}/courses/1/quizzes/394105/items",
+                   json={"id": "1"})
+  publish = responses.patch(f"{NEW_QUIZZES_API}/courses/1/quizzes/394105",
+                            json={"id": "394105"})
+  contents = json.loads(TWO_QUESTIONS)
+  contents['settings']['published'] = published
+  course, sent = wrapped_course(), {}
+  stub_canvas_method(course, "get_assignment_groups")
+
+  with pytest.raises(SystemExit) if refused else contextlib.nullcontext():
+    create_quiz_from_file(monkeypatch, tmp_path, 'quiz.json',
+                          json.dumps(contents), course=course, sent=sent)
+
+  assert not sent.get('published')
+  assert [method for method, _ in writes()] == expected
+  assert ('not published' in caplog.text) is refused
+  if 'PATCH' in expected:
+    assert fields_sent(publish) == {'published': True}
+
+def test_a_new_quiz_without_questions_is_published_at_once(monkeypatch,
+                                                           tmp_path):
+  assert create_quiz_from_file(
+    monkeypatch, tmp_path, 'quiz.json',
+    '{"quiz_type": "new", "settings": {"title": "Q", "published": true}}'
+  )['published'] is True
 
 @responses.activate
 def test_items_add_fails_when_canvas_refuses_a_question(monkeypatch, tmp_path,
