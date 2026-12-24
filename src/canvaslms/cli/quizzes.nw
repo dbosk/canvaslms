@@ -13795,6 +13795,33 @@ def warn_kept_settings(title, is_new, kept):
       f"write the value the quiz should have, see {docs}")
 @
 
+\subsubsection{Telling the user what was removed}
+\label{sec:removed-settings}
+
+A null that does have an effect is worth a word too.  It is one of many in an
+export, and most of them remove nothing.  If somebody has set an access code
+since the file was exported, the file removes it, and nobody would know before
+the exam.  So the functions that update a quiz compare what they are about to
+send with the quiz, and say what is gone when Canvas has accepted it.  They
+must compare with the quiz as it is now (\cref{sec:fetching-new-quiz-settings}):
+our cache would not know of that access code either.  If the quiz cannot be
+read, the removal is not sent.  Instructions that an empty text clears count as
+well.
+<<functions>>=
+def removed_settings(quiz_params, current):
+  """Return the keys that `quiz_params` empties though the quiz has a value
+
+  `current` holds the settings the quiz has.
+  """
+  return [key for key, value in quiz_params.items()
+          if value in (None, '') and current.get(key) not in SAYS_NOTHING_SET]
+
+def warn_removed_settings(title, removed):
+  """Warn that an update removed the settings `removed` of a quiz"""
+  if removed:
+    canvaslms.cli.warn(f"{title}: removed {', '.join(removed)}")
+@
+
 \subsubsection{Nulls among the settings of a New Quiz}
 \label{sec:new-quiz-nulls}
 
@@ -13847,9 +13874,10 @@ def resolve_setting_nulls(stated, current, prefix, title):
   `stated` and `current` are the same mapping in the file and in the
   quiz, and `prefix` is its path. A null that clears a setting is
   replaced by what Canvas takes for it, the others are left out. Warns
-  about those that leave a value in the quiz titled `title`.
+  about those that leave a value in the quiz titled `title`. Also
+  returns the paths of the settings that are removed from the quiz.
   """
-  resolved, kept, limits = {}, [], []
+  resolved, removed, kept, limits = {}, [], [], []
   for key, value in stated.items():
     path = f'{prefix}{key}'
     has_value = current.get(key) not in SAYS_NOTHING_SET
@@ -13858,20 +13886,27 @@ def resolve_setting_nulls(stated, current, prefix, title):
       current.get(switch) if stated.get(switch) is None else stated[switch])
     if value is not None:
       resolved[key] = value
+      if value == '' and has_value:
+        removed.append(path)
     elif switched_on:
       if has_value or not current.get(switch):
         limits.append(f"{path}: set {prefix}{switch} to false to remove the "
                       "limit, or state a number")
     elif has_value and path in NEW_QUIZ_NULLS:
       resolved[key] = NEW_QUIZ_NULLS[path]
+      if not switch or current.get(switch):
+        removed.append(path)
     elif has_value:
       kept.append(path)
 
   warn_kept_settings(title, True, kept)
   if limits:
     canvaslms.cli.warn(f"{title}: null is not sent for {'; '.join(limits)}")
-  return resolved
+  return resolved, removed
 @
+
+A limit whose switch is off already does not limit anything, so clearing the
+number that is left beside it removes nothing that is worth a warning.
 
 \subsubsection{Building the parameters}
 
@@ -14100,13 +14135,13 @@ The quiz has no [[locked]], so that null says nothing and is not named.
 @responses.activate
 def test_edit_clears_the_classic_settings_that_can_be_empty(
     monkeypatch, tmp_path, caplog):
-  quiz, write = quiz_on_canvas("classic")
   settings = {'time_limit': 60, 'access_code': 'x1', 'ip_filter': '10.0.0.0/8',
               'hide_results': 'always',
               'show_correct_answers_at': '2027-01-13T12:00:00Z',
               'hide_correct_answers_at': '2027-01-20T12:00:00Z'}
   kept = {'allowed_attempts': 2, 'only_visible_to_overrides': True,
           'assignment_group_id': 3}
+  quiz, write = quiz_on_canvas("classic", settings=settings)
   for key, value in {**settings, **kept}.items():
     setattr(quiz, key, value)
   nulls = [*settings, 'allowed_attempts', 'only_visible_to_overrides',
@@ -14116,9 +14151,56 @@ def test_edit_clears_the_classic_settings_that_can_be_empty(
                      json.dumps({'title': 'Exam', **dict.fromkeys(nulls)}))
 
   assert fields_sent(write) == {'title': 'Exam', **dict.fromkeys(settings, '')}
-  [record] = caplog.records
+  [ignored, removed] = [record.getMessage() for record in caplog.records]
   assert ("null does not change allowed_attempts, only_visible_to_overrides, "
-          "assignment_group;" in record.getMessage())
+          "assignment_group;" in ignored)
+  assert f"Exam: removed {', '.join(settings)}" in removed
+@
+
+What an update removes must be named for both quiz systems, by comparison with
+Canvas and not with our cache.  Below, somebody has set a date and written
+instructions since we listed the quiz.
+<<test functions>>=
+@responses.activate
+@KINDS
+def test_what_an_edit_removes_is_named(monkeypatch, tmp_path, caplog, kind):
+  body = 'instructions' if kind == "new" else 'description'
+  quiz, write = quiz_on_canvas(kind)
+  write.quiz.update({'due_at': '2027-01-15T12:00:00Z', body: '<p>Read.</p>'})
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json', json.dumps(
+    {'title': 'Exam', 'due_at': None, 'lock_at': None, body: ''}))
+
+  assert write.call_count == 1
+  [record] = caplog.records
+  assert record.getMessage().endswith(f"Exam: removed due_at, {body}")
+
+@responses.activate
+@KINDS
+def test_nothing_is_removed_from_a_quiz_that_cannot_be_read(
+    monkeypatch, tmp_path, caplog, kind):
+  quiz, write = quiz_on_canvas(kind)
+  responses.replace(responses.GET, write.url, status=500)
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       '{"title": "Exam", "due_at": null}')
+
+  assert write.call_count == 0
+
+@responses.activate
+@KINDS
+def test_a_refused_removal_is_not_called_done(monkeypatch, tmp_path, caplog,
+                                              kind):
+  quiz, write = quiz_on_canvas(kind)
+  write.quiz['due_at'] = '2027-01-15T12:00:00Z'
+  responses.replace(write.method, write.url, status=400)
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       '{"title": "Exam", "due_at": null}')
+
+  assert "removed" not in caplog.text
 @
 
 For a New Quiz we look at what Canvas has after the edit.  The quiz below has
@@ -14148,26 +14230,35 @@ def merged_settings(settings, changes):
 
 @responses.activate
 @pytest.mark.parametrize("stated,changed,warning", [
-  ({'calculator_type': None}, {'calculator_type': 'none'}, None),
-  ({'student_access_code': None}, {'student_access_code': None}, None),
-  ({'filters': {'ips': None}}, {'filters': {'ips': None}}, None),
+  ({'calculator_type': None}, {'calculator_type': 'none'},
+   "removed quiz_settings.calculator_type"),
+  ({'student_access_code': None}, {'student_access_code': None},
+   "removed quiz_settings.student_access_code"),
+  ({'student_access_code': ''}, {'student_access_code': ''},
+   "removed quiz_settings.student_access_code"),
+  ({'filters': {'ips': None}}, {'filters': {'ips': None}},
+   "removed quiz_settings.filters.ips"),
   ({'one_at_a_time_type': None, 'shuffle_answers': True},
    {'shuffle_answers': True},
    "null does not change quiz_settings.one_at_a_time_type;"),
   ({'session_time_limit_in_seconds': None}, {},
    "set quiz_settings.has_time_limit to false"),
   ({'has_time_limit': False, 'session_time_limit_in_seconds': None},
-   {'has_time_limit': False, 'session_time_limit_in_seconds': None}, None),
+   {'has_time_limit': False, 'session_time_limit_in_seconds': None},
+   "removed quiz_settings.session_time_limit_in_seconds"),
   ({'multiple_attempts': {'max_attempts': None}}, {},
    "set quiz_settings.multiple_attempts.attempt_limit to false"),
   ({'multiple_attempts': {'attempt_limit': False, 'max_attempts': None}},
-   {'multiple_attempts': {'attempt_limit': False, 'max_attempts': 0}}, None),
+   {'multiple_attempts': {'attempt_limit': False, 'max_attempts': 0}},
+   "removed quiz_settings.multiple_attempts.max_attempts"),
   ({'multiple_attempts': {'cooling_period_seconds': None}}, {},
    "set quiz_settings.multiple_attempts.cooling_period to false"),
   ({'multiple_attempts': {'cooling_period': False,
                           'cooling_period_seconds': None}},
    {'multiple_attempts': {'cooling_period': False,
-                          'cooling_period_seconds': 0}}, None),
+                          'cooling_period_seconds': 0}},
+   "removed quiz_settings.multiple_attempts.cooling_period_seconds"),
+  ({'shuffle_answers': True}, {'shuffle_answers': True}, None),
 ])
 def test_a_null_among_the_new_quiz_settings(
     monkeypatch, tmp_path, caplog, stated, changed, warning):
@@ -14200,6 +14291,33 @@ def test_a_null_beside_the_time_limit_says_nothing(monkeypatch, tmp_path,
   assert write.quiz['quiz_settings'] == {
     **EXAM_SETTINGS, 'session_time_limit_in_seconds': 600}
   assert not caplog.records
+
+@responses.activate
+def test_a_number_without_its_limit_is_removed_in_silence(
+    monkeypatch, tmp_path, caplog):
+  quiz, write = quiz_on_canvas("new", settings={
+    'has_time_limit': False, 'session_time_limit_in_seconds': 1800})
+
+  run_edit_from_file(
+    monkeypatch, tmp_path, quiz, 'quiz.json', json.dumps(
+      {'title': 'Exam',
+       'quiz_settings': {'session_time_limit_in_seconds': None}}))
+
+  assert write.quiz['quiz_settings']['session_time_limit_in_seconds'] is None
+  assert not caplog.records
+
+@responses.activate
+def test_a_removed_time_limit_is_named_once(monkeypatch, tmp_path, caplog):
+  quiz, write = quiz_on_canvas("new", settings=EXAM_SETTINGS)
+
+  run_edit_from_file(
+    monkeypatch, tmp_path, quiz, 'quiz.json', json.dumps(
+      {'title': 'Exam', 'time_limit': None, 'quiz_settings': {
+        'has_time_limit': False, 'session_time_limit_in_seconds': None}}))
+
+  assert write.quiz['quiz_settings']['has_time_limit'] is False
+  [record] = caplog.records
+  assert record.getMessage().endswith("Exam: removed time_limit")
 
 @responses.activate
 def test_a_limit_turned_on_without_a_number_is_named(monkeypatch, tmp_path,
@@ -14343,18 +14461,21 @@ REPLACED_AS_A_WHOLE = ('multiple_attempts', 'result_view_settings')
 def quiz_settings_for_update(stated, current, title):
   """Return the quiz_settings to send to change those of a New Quiz
 
+  Also returns the paths of the settings that this removes.
+
   Args:
     stated: The quiz_settings of the file
     current: The quiz_settings the quiz has
     title: The title of the quiz, for warnings
   """
   prefix = 'quiz_settings.'
-  settings = resolve_setting_nulls(stated, current, prefix, title)
+  settings, removed = resolve_setting_nulls(stated, current, prefix, title)
   for key, value in list(settings.items()):
     if not isinstance(value, dict):
       continue
     had = current.get(key) or {}
-    changes = resolve_setting_nulls(value, had, f'{prefix}{key}.', title)
+    changes, gone = resolve_setting_nulls(value, had, f'{prefix}{key}.', title)
+    removed += gone
     if not changes:
       del settings[key]
       continue
@@ -14362,14 +14483,14 @@ def quiz_settings_for_update(stated, current, title):
       changes = {**{name: old for name, old in had.items()
                     if old is not None}, **changes}
     settings[key] = changes
-  return settings
+  return settings, removed
 @
 
 The settings must be those the quiz has now, so we ask Canvas each time.  If
 we cannot learn them, we would have to choose between losing settings and
 guessing, so then nothing is sent at all.  An answer without
-[[quiz_settings]] does not tell what the quiz has either.  Most updates state
-none of these mappings and no null, and need no such question.
+[[quiz_settings]] does not tell what the quiz has either.  Updates that state
+none of these mappings, and no null or empty value, need no such question.
 
 \paragraph{Canvas does not take [[published]] alone.}
 A request that states nothing but [[published]] is refused with \enquote{quiz
@@ -14378,17 +14499,19 @@ the title.  So we add the title then.  It must be the one the quiz has now,
 since the one we know can come from a cached listing, and sending it would undo
 a change of title in the web interface.
 
-Both needs are met by one reading of the quiz.  When the nulls have been
+Both needs are met by one reading of the quiz, which also tells what the update
+removes (\cref{sec:removed-settings}).  When the nulls have been
 resolved, [[published]] can be all that is left of an update that stated more,
 so we look for that last, and read the quiz whenever it can happen.
 <<functions>>=
 def needs_current_quiz(quiz_params):
   """Return whether an update of a New Quiz depends on what it has now"""
-  if set(quiz_params) - {'quiz_settings'} == {'published'}:
+  if set(quiz_params) - {'quiz_settings'} == {'published'} or any(
+      value in (None, '') for value in quiz_params.values()):
     return True
   settings = quiz_params.get('quiz_settings')
   return isinstance(settings, dict) and any(
-    value is None or key in REPLACED_AS_A_WHOLE
+    value in (None, '') or key in REPLACED_AS_A_WHOLE
     or isinstance(value, dict) and None in value.values()
     for key, value in settings.items())
 
@@ -14396,20 +14519,24 @@ def params_for_update(quiz_params, current):
   """Return `quiz_params` completed for an update of a New Quiz
 
   `current` is the quiz as Canvas has it. Raises KeyError if it lacks
-  what is needed.
+  what is needed. Also returns the settings that the update removes.
   """
   params = dict(quiz_params)
+  removed = removed_settings(quiz_params, {
+    **current,
+    'time_limit': quiz_settings_time_limit(current.get('quiz_settings'))})
   if isinstance(params.get('quiz_settings'), dict):
     stated = params.pop('quiz_settings')
     if 'time_limit' in params:
       <<drop a null time limit that the top-level one overrides>>
-    settings = quiz_settings_for_update(
+    settings, gone = quiz_settings_for_update(
       stated, current['quiz_settings'] or {}, current.get('title', ''))
+    removed += gone
     if settings:
       params['quiz_settings'] = settings
   if set(params) == {'published'}:
     params['title'] = current['title']
-  return params
+  return params, removed
 @
 
 A [[time_limit]] at the top level wins over the pair inside [[quiz_settings]]
@@ -14441,13 +14568,13 @@ def update_new_quiz(course, assignment_id, requester, quiz_params):
     True on success, False on failure
   """
   endpoint = f"courses/{course.id}/quizzes/{assignment_id}"
+  title, removed = '', []
   if needs_current_quiz(quiz_params):
     try:
-      quiz_params = params_for_update(
-        quiz_params, requester.request('GET', endpoint,
-                                       _url="new_quizzes").json())
-    except (CanvasException, requests.RequestException, ValueError,
-            KeyError, TypeError) as e:
+      current = read_quiz(course, assignment_id, requester, is_new=True)
+      quiz_params, removed = params_for_update(quiz_params, current)
+      title = current.get('title', '')
+    except (CanvasException, KeyError) as e:
       canvaslms.cli.warn("Could not read the settings the New Quiz has, which "
                          "the update would overwrite, so nothing was sent: "
                          f"{e!r}")
@@ -14463,6 +14590,7 @@ def update_new_quiz(course, assignment_id, requester, quiz_params):
   except Exception as e:
     canvaslms.cli.warn(f"Failed to update New Quiz: {e}")
     return False
+  warn_removed_settings(title, removed)
 
   if IP_RANGES_PARAM in params:
     warn_unless_ip_ranges_arrived(params, json_or_none(response))
@@ -14579,6 +14707,8 @@ quiz has (sandbox, November 2026).
 
 \subsection{Updating a Classic Quiz}
 
+A Classic Quiz takes the settings as they are.  We only read it if something
+is to be emptied, to say what that removes (\cref{sec:removed-settings}).
 <<functions>>=
 def update_classic_quiz(quiz, quiz_params):
   """Updates a Classic Quiz using the canvasapi library
@@ -14591,10 +14721,15 @@ def update_classic_quiz(quiz, quiz_params):
     True on success, False on failure
   """
   try:
+    removed = []
+    if any(value in (None, '') for value in quiz_params.values()):
+      removed = removed_settings(quiz_params, read_quiz(
+        quiz.course, quiz.id, quiz._requester, is_new=False))
     edited = keep_settings_of_unlimited_attempts(
       quiz.edit(quiz=quiz_params), quiz_params)
     quiz.assignment_id = getattr(edited, 'assignment_id',
                                  getattr(quiz, 'assignment_id', None))
+    warn_removed_settings(quiz.title, removed)
     return True
   except Exception as e:
     canvaslms.cli.warn(f"Failed to update Classic Quiz: {e}")
