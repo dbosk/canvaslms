@@ -1043,7 +1043,7 @@ calendar_create_parser.add_argument("--event-type",
   help="Type of calendar event to create (default: event)")
 calendar_create_parser.add_argument("--time-slot-duration", type=int,
   help="Duration in minutes for each bookable time slot (only for appointment_group type)")
-calendar_create_parser.add_argument("--max-appointments", type=int, default=1,
+calendar_create_parser.add_argument("--max-appointments", type=int,
   help="Maximum appointments per time slot (only for appointment_group type, default: 1)")
 @
 
@@ -1054,6 +1054,7 @@ finally written out as Canvas timestamps.
 <<create calendar event>>=
 <<parse start and end times>>
 <<reject events that end before they start>>
+<<reject slot options for regular events>>
 
 try:
   if args.event_type == "appointment_group":
@@ -1119,6 +1120,22 @@ only when the user actually gave us an end time.
 <<reject events that end before they start>>=
 if end_time and end_time < start_time:
   canvaslms.cli.err(1, "End time cannot be before start time.")
+@
+
+Two options are about the slots of an appointment group.
+On a regular event they do nothing, and saying nothing about it would hide
+the likely mistake: whoever writes [[--time-slot-duration 20]] wants bookable
+slots and has forgotten [[--event-type appointment_group]].
+The event would be created without them, in front of the whole course.
+To tell whether [[--max-appointments]] was given we register it without a
+default; the one appointment per slot is added when the group is created.
+<<reject slot options for regular events>>=
+if args.event_type != "appointment_group":
+  for option, value in [("--time-slot-duration", args.time_slot_duration),
+                        ("--max-appointments", args.max_appointments)]:
+    if value is not None:
+      canvaslms.cli.err(1, f"{option} requires "
+                           "--event-type appointment_group")
 @
 
 \subsection{Distinguishing no course from all courses}
@@ -1233,7 +1250,8 @@ So we stop, and we name the option the user has to supply.
 params = {
   'appointment_group': {
     'title': args.title,
-    'participants_per_appointment': args.max_appointments,
+    'participants_per_appointment':
+      1 if args.max_appointments is None else args.max_appointments,
     'max_appointments_per_participant': 1,
     'min_appointments_per_participant': 1,
     'publish': True,
@@ -1290,8 +1308,10 @@ Canvas stores---the arithmetic that produced them never sees text at all.
 <<compute time slots>>=
 if not args.end_time:
   canvaslms.cli.err(1, "--end-time is required for appointment groups")
-if not args.time_slot_duration:
+if args.time_slot_duration is None:
   canvaslms.cli.err(1, "--time-slot-duration is required for appointment groups")
+if args.time_slot_duration <= 0:
+  canvaslms.cli.err(1, "--time-slot-duration must be at least one minute")
 
 params["appointment_group"]["new_appointments"] = {}
 
@@ -1308,6 +1328,84 @@ while current_start + slot_duration <= end:
   params["appointment_group"]["new_appointments"][str(slot_num)] = slot
   current_start += slot_duration
   slot_num += 1
+
+<<report time that is in no slot>>
+@
+
+The slots seldom fill the interval by accident.
+If they don't, the user has miscounted either the duration or the end time,
+and finds out when the students cannot book the last slot.
+An interval shorter than one slot is worse: Canvas would get an appointment
+group without a single time to book, so we stop.
+Otherwise the group is what the options say, and a warning tells which part of
+the interval is left over.
+<<report time that is in no slot>>=
+if slot_num == 0:
+  canvaslms.cli.err(1, "the time between --start-time and --end-time is "
+                       f"shorter than a slot of {args.time_slot_duration} "
+                       "minutes, so there would be nothing to book")
+if current_start < end:
+  canvaslms.cli.warn(
+    f"no slot covers {current_start.format('HH:mm')}--{end.format('HH:mm')}: "
+    f"it is shorter than a slot of {args.time_slot_duration} minutes")
+@
+
+The tests run the real parser, since one of the checks depends on what
+[[argparse]] fills in when an option is not given.
+<<test helper functions>>=
+def run_create(canvas, *arguments):
+    """Run `calendar create` with a title and a start time of 10:00"""
+    parser = argparse.ArgumentParser()
+    calendar.add_command(parser.add_subparsers())
+    args = parser.parse_args([
+        "calendar", "create", "Oral exam",
+        "--start-time", "2026-08-24 10:00", *arguments])
+    args.func({}, canvas, args)
+
+APPOINTMENTS = ["--event-type", "appointment_group", "-c", "CS"]
+
+@
+
+<<test functions>>=
+@pytest.mark.parametrize("option", [
+    ["--time-slot-duration", "20"], ["--max-appointments", "1"]])
+def test_slot_options_need_an_appointment_group(mock_canvas, caplog, option):
+    with pytest.raises(SystemExit):
+        run_create(mock_canvas, *option)
+    assert f"{option[0]} requires --event-type" in caplog.text
+    mock_canvas.create_calendar_event.assert_not_called()
+
+@pytest.mark.parametrize("end, duration, reason", [
+    ("2026-08-24 10:10", "20", "nothing to book"),
+    ("2026-08-24 10:00", "20", "nothing to book"),
+    ("2026-08-24 11:00", "0", "at least one minute"),
+    ("2026-08-24 11:00", "-5", "at least one minute"),
+])
+def test_a_group_without_slots_is_refused(mock_canvas, mock_courses, caplog,
+                                          end, duration, reason):
+    mock_canvas.get_courses.return_value = mock_courses
+    with pytest.raises(SystemExit):
+        run_create(mock_canvas, *APPOINTMENTS, "--end-time", end,
+                   f"--time-slot-duration={duration}")
+    assert reason in caplog.text
+    mock_canvas.create_appointment_group.assert_not_called()
+
+@pytest.mark.parametrize("end, warnings", [
+    ("2026-08-24 10:40", []),
+    ("2026-08-24 10:50", ["10:40--10:50"]),
+])
+def test_only_time_in_no_slot_gives_a_warning(mock_canvas, mock_courses,
+                                              caplog, end, warnings):
+    mock_canvas.get_courses.return_value = mock_courses
+    run_create(mock_canvas, *APPOINTMENTS, "--end-time", end,
+               "--time-slot-duration", "20")
+    group = mock_canvas.create_appointment_group.call_args.kwargs[
+        "appointment_group"]
+    assert len(group["new_appointments"]) == 2
+    assert group["participants_per_appointment"] == 1
+    assert len(caplog.records) == len(warnings)
+    assert all(period in caplog.text for period in warnings)
+
 @
 
 
@@ -1381,7 +1479,7 @@ def create_args(**overrides):
         event_type="event",
         course=None,
         time_slot_duration=None,
-        max_appointments=1,
+        max_appointments=None,
     )
     for name, value in overrides.items():
         setattr(args, name, value)
