@@ -2326,8 +2326,8 @@ assignment_data = {}
 <<parse lock date argument>>
 
 if not assignment_data:
-  logger.error("No date options provided. Use --due-at, --unlock-at, or --lock-at.")
-  return
+  canvaslms.cli.err(1, "No date options provided. "
+                       "Use --due-at, --unlock-at, or --lock-at.")
 
 # Wrap the assignment data in the structure Canvas expects
 updates = {"assignment": assignment_data}
@@ -2344,27 +2344,26 @@ many human-readable formats the rest of the tool accepts and, in addition,
 understands a request to clear the date. That second job turns out to be
 subtler than it looks, so it gets its own discussion in
 \cref{clearing-a-date}.
+A date that cannot be read ends the command with an error, before any
+assignment has been changed.
 <<parse due date argument>>=
 if args.due_at is not None:
   try:
     assignment_data['due_at'] = canvaslms.cli.utils.parse_date(args.due_at)
   except ValueError as e:
-    logger.error(f"Error parsing due date: {e}")
-    return
+    canvaslms.cli.err(1, f"Error parsing due date: {e}")
 <<parse unlock date argument>>=
 if args.unlock_at is not None:
   try:
     assignment_data['unlock_at'] = canvaslms.cli.utils.parse_date(args.unlock_at)
   except ValueError as e:
-    logger.error(f"Error parsing unlock date: {e}")
-    return
+    canvaslms.cli.err(1, f"Error parsing unlock date: {e}")
 <<parse lock date argument>>=
 if args.lock_at is not None:
   try:
     assignment_data['lock_at'] = canvaslms.cli.utils.parse_date(args.lock_at)
   except ValueError as e:
-    logger.error(f"Error parsing lock date: {e}")
-    return
+    canvaslms.cli.err(1, f"Error parsing lock date: {e}")
 @
 
 \subsection{Clearing a date}%
@@ -2420,7 +2419,12 @@ This subcommand once declared a [[-v]]/[[--verbose]] of its own alongside the
 date options above, which no code ever read; all it accomplished was to
 overwrite the global count with its own [[False]] default and thereby suppress
 the very messages it was named after (\cref{sec:global-options-are-global}).
+
+An assignment that Canvas refuses to update doesn't stop the others.
+A script must be able to tell that some dates were not set, so the command
+then fails when it is done.
 <<update assignment dates>>=
+failed_count = 0
 for assignment in assignment_list:
   logger.info(f"Updating assignment '{assignment.name}' (ID: {assignment.id})")
   for field, value in assignment_data.items():
@@ -2435,6 +2439,9 @@ for assignment in assignment_list:
     logger.info(f"Updated dates for assignment '{assignment.name}'")
   except Exception as e:
     logger.error(f"Error updating assignment '{assignment.name}' (ID: {assignment.id}): {e}")
+    failed_count += 1
+if failed_count > 0:
+  canvaslms.cli.err(1, f"{failed_count} assignment(s) could not be updated")
 @
 
 \subsection{Updating the cache after editing}
@@ -3541,11 +3548,69 @@ def test_an_unreadable_assignment_does_not_stop_the_others(
   monkeypatch.setenv("EDITOR", "sed -i 's/^name: Lab 2$/name: Exam/'")
   answers = iter(["y", "a"])
   monkeypatch.setattr("builtins.input", lambda *_: next(answers))
-  run_edit(rubric_server, "-a", "^Lab")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(rubric_server, "-a", "^Lab")
+  assert exit_info.value.code == 1
   assert rubric_server.assignments[number]["name"] == "Exam"
-  shown = capsys.readouterr().err
-  assert "Cannot read assignment 'Lab 1'" in shown
-  assert "Skipped 1 assignment" in shown
+  assert "Cannot read assignment 'Lab 1'" in capsys.readouterr().err
+
+def test_a_refused_assignment_fails_after_the_others(rubric_server,
+                                                     monkeypatch, caplog):
+  refused, number = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.failing = lambda _, path: path == f"/assignments/{refused}"
+  monkeypatch.setenv("EDITOR", "sed -i 's/^name: Lab/name: Exam/'")
+  answers = iter(["y", "a", "a"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(rubric_server, "-a", "^Lab")
+  assert exit_info.value.code == 1
+  assert "1 assignment(s) could not be updated" in caplog.text
+  assert rubric_server.assignments[number]["name"] == "Exam 2"
+
+def test_a_discarded_assignment_is_no_failure(rubric_server, monkeypatch):
+  rubric_server.add_assignment("Lab")
+  monkeypatch.setenv("EDITOR", "true")
+  answers = iter(["y", "d"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert rubric_server.writes == []
+
+def test_editing_no_assignment_is_an_error(rubric_server):
+  with pytest.raises(canvaslms.cli.EmptyListError):
+    run_edit(rubric_server, "-a", "^No such assignment$")
+
+def set_dates(server, *arguments):
+  """Run `assignments set-dates` on the assignments called Lab."""
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  args = parser.parse_args(["assignments", "set-dates", "-c", "SBX101",
+                            "-a", "^Lab", *arguments])
+  with patch("canvaslms.cli.assignments.courses.process_course_option",
+             return_value=[server.course]):
+    assignments_set_dates_command({}, MagicMock(), args)
+
+@pytest.mark.parametrize("arguments, message", [
+    ([], "No date options"),
+    (["--due-at", "2026-12-01", "--lock-at", "soonish"], "lock date"),
+    (["--unlock-at", "soonish"], "unlock date"),
+    (["--due-at", "soonish"], "due date")])
+def test_set_dates_with_nothing_to_set_is_an_error(rubric_server, caplog,
+                                                   arguments, message):
+  rubric_server.add_assignment("Lab")
+  with pytest.raises(SystemExit) as exit_info:
+    set_dates(rubric_server, *arguments)
+  assert exit_info.value.code == 1
+  assert message in caplog.text
+  assert rubric_server.writes == []
+
+def test_a_refused_date_fails_after_the_others(rubric_server, caplog):
+  refused, number = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.failing = lambda _, path: path == f"/assignments/{refused}"
+  with pytest.raises(SystemExit) as exit_info:
+    set_dates(rubric_server, "--due-at", "2026-12-01T10:00:00Z")
+  assert exit_info.value.code == 1
+  assert "Error updating assignment 'Lab 1'" in caplog.text
+  assert rubric_server.assignments[number]["due_at"] == "2026-12-01T10:00:00Z"
 
 @pytest.mark.parametrize("description", ["", "<p>Do it.</p>"])
 @pytest.mark.parametrize("mistake, message", [
@@ -3629,12 +3694,9 @@ assignments with a regex and then review each one before committing changes.
 
 First we fetch the matching assignments. We use [[process_assignment_option]]
 which handles the course and assignment filtering.
+If there are none, its [[EmptyListError]] ends the command with an error.
 <<get assignments for interactive editing>>=
-try:
-  assignment_list = process_assignment_option(canvas, args)
-except canvaslms.cli.EmptyListError as e:
-  print(f"Error: {e}", file=sys.stderr)
-  return
+assignment_list = process_assignment_option(canvas, args)
 @
 
 Before starting the edit loop, we show the user what will be edited and ask for
@@ -3664,9 +3726,13 @@ Now we edit each assignment one by one. For each assignment, we:
 \item Show preview and enter accept/edit/discard loop
 \item On accept, update the assignment in Canvas
 \end{enumerate}
+We count the assignments that could not be edited by themselves, apart from
+the ones that the user chose to skip, since they make the command fail in the
+end.
 <<edit each assignment interactively>>=
 updated_count = 0
 skipped_count = 0
+failed_count = 0
 
 for assignment in assignment_list:
   course_code = assignment.course.course_code if hasattr(assignment, 'course') else "?"
@@ -3699,7 +3765,7 @@ try:
   shown = with_base_dates(assignment)
 except (ValueError, CanvasException) as e:
   print(f"Cannot read assignment '{assignment.name}': {e}", file=sys.stderr)
-  skipped_count += 1
+  failed_count += 1
   continue
 current_attrs = canvaslms.cli.content.extract_attributes_from_object(
     shown, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
@@ -3817,7 +3883,7 @@ try:
 except Exception as e:
   logger.error(f"Error updating assignment '{assignment.name}': {e}")
   print(f"Error updating assignment '{assignment.name}': {e}", file=sys.stderr)
-  skipped_count += 1
+  failed_count += 1
 @
 
 Let's verify that the editor round trip keeps the assignment's grading
@@ -3875,4 +3941,6 @@ Finally, we report a summary of what was done.
 print(f"\nDone. Updated {updated_count}/{len(assignment_list)} assignment(s).", file=sys.stderr)
 if skipped_count > 0:
   print(f"Skipped {skipped_count} assignment(s).", file=sys.stderr)
+if failed_count > 0:
+  canvaslms.cli.err(1, f"{failed_count} assignment(s) could not be updated")
 @
