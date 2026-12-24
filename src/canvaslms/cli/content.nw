@@ -46,6 +46,19 @@ We want to support two directions of content flow:
 The YAML front matter format is familiar from static site generators like
 Jekyll and Hugo, making it intuitive for developers to work with.
 
+What goes either way is kept, or the user hears what is not.
+For the front matter this holds key by key: what we write to a file can be read
+back without a warning and, unchanged, changes none of those settings in
+Canvas.
+For the body it only holds with [[--html]], which keeps it as it is.
+Markdown has no words for much of what HTML can say, for example that a
+paragraph is centred or a table 80 percent wide, so an unchanged Markdown file
+can make the item look plainer.
+We warn when styles are lost that way (\cref{sec:lost-styles}).
+In the other direction we refuse what we cannot read before anything reaches
+Canvas, since a guess may publish something, or delete it
+(\cref{sec:content-schemas}).
+
 \section{Module outline}
 
 We structure the module to follow the logical flow of content processing:
@@ -143,6 +156,7 @@ The [[parse_yaml_front_matter]] function extracts the YAML section from content
 and returns both the parsed attributes and the remaining content. If no front
 matter is present, it returns an empty dictionary and the original content
 unchanged.
+If there is front matter that it cannot read, it raises [[ValueError]].
 
 The delicate part is deciding where the front matter ends, and it is easy to
 get subtly wrong. The tempting reading of the format is \enquote{split the
@@ -189,6 +203,37 @@ else means the [[---]] lines we found are prose, such as a Markdown
 horizontal rule further down the document. This test is stricter than the
 [[content.strip().startswith('---')]] check it replaces, which also accepted
 a first line of, say, [[---title]] and then split in the middle of the text.
+A byte order mark, which some editors put first in a file, is not text either.
+
+What if the file opens as front matter but we cannot read it as such?
+This function once handed everything back as the body then, with a warning.
+The commands went on and published it, [[published: false]] and all, to the
+students from whom it should have been hidden.
+A forgotten second delimiter did the same without the warning.
+So front matter that we cannot read is an error, and nothing is written.
+
+We must then tell broken front matter from a body that begins with a
+horizontal rule, which Markdown also writes as \texttt{---}.
+What tells them apart is what follows: front matter is made of keys.
+\begin{description}
+\item[Two delimiters] If YAML reads the block between them as a mapping, it is
+  front matter.
+  If YAML reads it as something else, such as a sentence or a list, it is text
+  between two rules.
+  If YAML cannot read it, a line that begins with a key decides.
+\item[One delimiter] It is front matter that was never closed if the very next
+  line, comments aside, begins with a key.
+  A rule is usually followed by an empty line, and then it is a rule.
+\end{description}
+A paragraph such as \enquote{Note: bring a pen} directly below a rule is
+still taken for front matter, so the message says how to write the rule
+instead.
+<<content constants>>=
+FRONT_MATTER_KEY = re.compile(r"""^(["']?)[\w-]+\1[ \t]*:(?:\s|$)""",
+                              re.MULTILINE)
+FRONT_MATTER_COMMENTS = re.compile(r"(?:#.*\n)*")
+RULE_HINT = ("If the text is to begin with a horizontal rule, write the "
+             "rule as ***")
 <<yaml front matter functions>>=
 def parse_yaml_front_matter(content):
     """Parse YAML front matter from content.
@@ -201,19 +246,107 @@ def parse_yaml_front_matter(content):
 
     Returns:
         Tuple of (attributes dict, content string without front matter)
+
+    Raises:
+        ValueError: If the content opens with front matter that cannot be
+            read. The message begins with the line, as "line 3: ...".
     """
-    parts = FRONT_MATTER_DELIMITER.split(content, maxsplit=2)
-    if len(parts) < 3 or parts[0].strip():
+    content = content.removeprefix("\ufeff")
+    opening = FRONT_MATTER_DELIMITER.search(content)
+    if not opening or content[:opening.start()].strip():
+        return {}, content
+    first_line = content.count("\n", 0, opening.start()) + 1
+
+    closing = FRONT_MATTER_DELIMITER.search(content, opening.end())
+    if not closing:
+        start = FRONT_MATTER_COMMENTS.match(content, opening.end()).end()
+        if FRONT_MATTER_KEY.match(content, start):
+            raise ValueError(
+                f"line {first_line}: the front matter that begins here is "
+                f"never closed, a line with only --- must follow the last "
+                f"key. {RULE_HINT}")
         return {}, content
 
+    block = content[opening.end():closing.start()]
     try:
-        yaml_str = parts[1]
-        attributes = yaml.safe_load(yaml_str) or {}
-        message_content = parts[2].lstrip('\n')
-        return attributes, message_content
-    except yaml.YAMLError as e:
-        logger.warning(f"Failed to parse YAML front matter: {e}")
+        attributes = front_matter_attributes(block, first_line + 1)
+    except ValueError:
+        if FRONT_MATTER_KEY.search(block):
+            raise
+        attributes = None
+    if attributes is None:
         return {}, content
+    return attributes, content[closing.end():].lstrip('\n')
+@
+
+The block itself is read by YAML, in two steps.
+[[yaml.safe_load]] would do both at once, but the nodes in between know on
+which line each key is.
+We need that for two mistakes that YAML does not report itself.
+A key given twice is one: YAML takes the last, so a [[published: false]] is
+lost if a [[published: true]] follows further down.
+The other is a date that does not exist, such as 2026-02-30, which YAML
+recognises as a date and then fails to make one of.
+
+The nodes also have each value as it is written.
+Without quotes YAML takes the title 1.10 for the number 1.1, and
+\enquote{No} for a boolean, so the page would get the title 1.1 or
+\enquote{False}.
+Which keys hold text we know, so for them we take what is written.
+The keys that name an assignment group or a grading scheme hold text too,
+but for them a whole number is an ID (\cref{sec:resolve-named-item}).
+<<content constants>>=
+TEXT_KEYS = ('title', 'name', 'regex', 'course')
+NAME_OR_ID_KEYS = ('assignment_group', 'grading_standard')
+<<yaml front matter functions>>=
+def front_matter_attributes(block, first_line):
+    """Return the attributes in the YAML of `block`.
+
+    `first_line` is the line of the file on which `block` begins.
+    Returns None if `block` is YAML but not a mapping. Raises ValueError
+    naming the line if it is not YAML, gives a key twice or has a value
+    that cannot be read.
+    """
+    def problem(mark, message):
+        line = first_line + (mark.line if mark else 0)
+        return ValueError(f"line {line}: {message}. {RULE_HINT}")
+    try:
+        loader = yaml.SafeLoader(block)
+        node = loader.get_single_node()
+        if node is None:
+            return {}
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        seen = set()
+        for key, value in node.value:
+            name = str(key.value)
+            if name in seen:
+                raise problem(key.start_mark,
+                              f"the key '{name}' is given twice")
+            seen.add(name)
+            try:
+                loader.construct_object(value, deep=True)
+            except ValueError as e:
+                raise problem(value.start_mark,
+                              f"cannot read the value of '{name}': {e}")
+        attributes = loader.construct_document(node)
+        for key, value in node.value:
+            if is_text(key.value, value):
+                attributes[key.value] = value.value
+        return attributes
+    except yaml.YAMLError as e:
+        raise problem(
+            getattr(e, "problem_mark", None),
+            f"the front matter is not valid YAML, "
+            f"{getattr(e, 'problem', None) or e} (a value with a colon in it "
+            f"needs quotes)") from e
+
+def is_text(key, node):
+    """Tell whether the value `node` of `key` is text, whatever YAML says."""
+    if not isinstance(node, yaml.ScalarNode) or node.tag.endswith(":null"):
+        return False
+    return key in TEXT_KEYS or (key in NAME_OR_ID_KEYS
+                                and not node.value.isdigit())
 
 @
 
@@ -318,6 +451,53 @@ Body text"""
         assert attrs == {}
         assert result == original
 
+    @pytest.mark.parametrize("text, line", [
+        ("---\ntitle: Week 1: Intro\n---\nBody\n", 2),
+        ("---\ntitle: A\n\npublished: [\n---\nBody\n", 5),
+        ("---\npublished: false\ntitle: A\n\nBody\n", 1),
+        ("\n---\ntitle: A\nregex: b\nBody\n", 2),
+        ("---\npublished: true\npublished: false\n---\nBody\n", 3),
+        ("---\ntitle: A\ndue_at: 2026-02-30\n---\nBody\n", 3)])
+    def test_front_matter_that_cannot_be_read_is_an_error(self, text, line):
+        """Taking it for the body would publish it."""
+        with pytest.raises(ValueError, match=f"^line {line}: "):
+            content.parse_yaml_front_matter(text)
+
+    @pytest.mark.parametrize("text", [
+        "---\n\nText after a rule\n",
+        "---\n\nNote: bring your laptop\n",
+        "---\nText between rules\n---\n\nEnd\n",
+        "---\n**Obs!** Read: this\n---\n\nEnd\n",
+        "---\n- a\n- b\n\n---\n\nEnd\n"])
+    def test_a_body_may_begin_with_a_horizontal_rule(self, text):
+        assert content.parse_yaml_front_matter(text) == ({}, text)
+
+    @pytest.mark.parametrize("key", ["title", "name", "regex", "course"])
+    @pytest.mark.parametrize("written", [
+        "1.10", "No", "2026-12-01", "007", "0x1F", "12:30", "1e3"])
+    def test_a_text_is_what_the_file_says(self, key, written):
+        """Not the number, date or boolean that YAML makes of it."""
+        attrs, _ = content.parse_yaml_front_matter(
+            f"---\n{key}: {written}\n---\n")
+        assert attrs == {key: written}
+
+    @pytest.mark.parametrize("empty", ["", "null", "~"])
+    def test_an_empty_text_is_still_empty(self, empty):
+        attrs, _ = content.parse_yaml_front_matter(f"---\ntitle: {empty}\n---\n")
+        assert attrs == {"title": None}
+
+    @pytest.mark.parametrize("key", ["assignment_group", "grading_standard"])
+    def test_a_name_or_id_is_an_id_only_if_it_is_a_whole_number(self, key):
+        for written, value in [("37658", 37658), ("1.10", "1.10"),
+                               ("12:30", "12:30")]:
+            attrs, _ = content.parse_yaml_front_matter(
+                f"---\n{key}: {written}\n---\n")
+            assert attrs == {key: value}
+
+    def test_a_byte_order_mark_does_not_hide_the_front_matter(self):
+        assert content.parse_yaml_front_matter(
+            "\ufeff---\ntitle: A\n---\nBody") == ({"title": "A"}, "Body")
+
 
 class TestFormatYamlFrontMatter:
     """Tests for format_yaml_front_matter function."""
@@ -381,6 +561,7 @@ A schema is a dictionary that defines:
 \item[required] Whether the attribute must be provided
 \item[canvas\_attr] The name of the attribute on the Canvas API object
 \item[description] Human-readable description for documentation
+\item[type] For some, what the value must be: [[date]] or [[boolean]]
 \end{description}
 
 \subsection{The announcement schema}
@@ -408,42 +589,49 @@ ANNOUNCEMENT_SCHEMA = {
         'description': 'Announcement body (HTML)'
     },
     'published': {
+        'type': 'boolean',
         'default': True,
         'required': False,
         'canvas_attr': 'published',
         'description': 'Whether to publish immediately'
     },
     'delayed_post_at': {
+        'type': 'date',
         'default': None,
         'required': False,
         'canvas_attr': 'delayed_post_at',
         'description': 'Schedule for future posting (ISO datetime)'
     },
     'lock_at': {
+        'type': 'date',
         'default': None,
         'required': False,
         'canvas_attr': 'lock_at',
         'description': 'Date to lock discussion (ISO datetime)'
     },
     'require_initial_post': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'require_initial_post',
         'description': 'Require initial post before viewing'
     },
     'allow_rating': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'allow_rating',
         'description': 'Allow rating posts'
     },
     'only_graders_can_rate': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'only_graders_can_rate',
         'description': 'Restrict rating to graders'
     },
     'sort_by_rating': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'sort_by_rating',
@@ -517,18 +705,21 @@ ASSIGNMENT_SCHEMA = {
         'description': 'Regular expression for matching this assignment (against name or ID)'
     },
     'due_at': {
+        'type': 'date',
         'default': None,
         'required': False,
         'canvas_attr': 'due_at',
         'description': 'Due date (ISO 8601 datetime)'
     },
     'unlock_at': {
+        'type': 'date',
         'default': None,
         'required': False,
         'canvas_attr': 'unlock_at',
         'description': 'Available from date (ISO 8601 datetime)'
     },
     'lock_at': {
+        'type': 'date',
         'default': None,
         'required': False,
         'canvas_attr': 'lock_at',
@@ -547,6 +738,7 @@ ASSIGNMENT_SCHEMA = {
         'description': 'Regex naming the assignment group (name or ID)'
     },
     'published': {
+        'type': 'boolean',
         'default': True,
         'required': False,
         'canvas_attr': 'published',
@@ -566,6 +758,7 @@ ASSIGNMENT_SCHEMA = {
         'description': 'Regex naming the grading scheme (title or ID)'
     },
     'omit_from_final_grade': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'omit_from_final_grade',
@@ -578,12 +771,14 @@ ASSIGNMENT_SCHEMA = {
         'description': 'Submissions allowed; -1 for unlimited'
     },
     'peer_reviews': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'peer_reviews',
         'description': 'Require peer reviews'
     },
     'automatic_peer_reviews': {
+        'type': 'boolean',
         'default': None,
         'required': False,
         'canvas_attr': 'automatic_peer_reviews',
@@ -659,12 +854,14 @@ PAGE_SCHEMA = {
         'description': 'Regular expression for matching this page (against title or URL)'
     },
     'published': {
+        'type': 'boolean',
         'default': True,
         'required': False,
         'canvas_attr': 'published',
         'description': 'Whether the page is visible to students'
     },
     'front_page': {
+        'type': 'boolean',
         'default': False,
         'required': False,
         'canvas_attr': 'front_page',
@@ -766,6 +963,164 @@ def validate_attributes(attributes, schema):
 
 @
 
+A required key is not the only thing that can be wrong.
+We used to ignore whatever a file said that we did not understand, and the
+user got a page that was not the one described.
+The worst case is a slip of the keyboard: with [[publishd: false]] the page
+is published.
+So [[attribute_errors]] looks at everything the front matter says, before the
+command writes anything.
+
+A key that we do not know can be two things, and we treat them differently.
+\begin{description}
+\item[A misspelt key] It resembles one that we know.
+  The user meant that one, and what it guards, such as who can see the page
+  or when, may be impossible to undo, so it is an error.
+  We do not try to tell which keys are that important: a misspelt
+  [[points_possible]] should be corrected as well.
+\item[A key with no effect] It resembles none, such as [[tags]] in a file that
+  another program reads too.
+  Such files must still work, so it is only a warning, given once.
+\end{description}
+\enquote{Resembles} is what [[difflib]] calls a close match with its default
+cutoff, 0.6.
+That takes [[due_date]] for [[due_at]] and [[grading_standard_id]] for
+[[grading_standard]].
+
+Some ordinary words resemble a key without being one: with that cutoff
+[[subtitle]] is close to [[title]], and [[date]] to [[due_at]].
+A file that is also read by pandoc or by a site generator, or that keeps what
+Canvas said about the item, may well have them, so the [[METADATA_KEYS]] are no
+misspellings.
+We compared our keys with the fields of pandoc's templates, of Jekyll and Hugo
+and of Canvas's own answers, and with other words that files about a course are
+likely to have, and took those that come close; those that don't are only a
+warning anyway.
+Hugo's [[publishDate]] is left out on purpose.
+Who writes it expects the item to stay hidden until then, so it remains an
+error.
+There is one catch: [[due]] is an ordinary word in a page, but in an assignment
+it is [[due_at]] cut short.
+So a word that one of the known keys begins with is a mistake after all.
+
+Some fields of the Canvas API are neither.
+\begin{description}
+\item[ [[not_written]] ] Fields that the caller knows but does not write.
+  They are no misspellings, even though [[allowed_extensions]] resembles
+  [[allowed_attempts]].
+\item[ [[RESTRICTING_FIELDS]] ] Fields that limit who sees the item, or
+  when.
+  We do not write them either, but ignoring [[specific_sections]] would send
+  an announcement meant for one section to the whole course, so they are
+  errors.
+  With an empty value or [[false]] they limit nothing, and only have no
+  effect.
+\item[The field with the body] What the user writes there would be lost, and
+  the body in Canvas replaced by whatever is below the front matter, so it is
+  an error too.
+\end{description}
+
+The values are checked too, for the two types where a mistake would show the
+item to students: a date that cannot be read, and something that is neither
+true nor false.
+The schema says which keys have those types.
+<<content constants>>=
+API_DOCS = "https://canvas.instructure.com/doc/api/"
+RESTRICTING_FIELDS = ('specific_sections', 'publish_at',
+                      'only_visible_to_overrides', 'assignment_overrides')
+METADATA_KEYS = ('subtitle', 'pagetitle', 'toc_title', 'nav_title',
+                 'linktitle', 'date', 'due', 'time', 'locale', 'kind',
+                 'file', 'files', 'filename', 'source', 'sources',
+                 'course_id', 'course_code', 'courses',
+                 'created_at', 'updated_at', 'user_name', 'all_dates',
+                 'lock_info', 'lock_explanation')
+<<content imports>>=
+import difflib
+<<schema functions>>=
+def attribute_errors(attributes, schema, content_attr, docs, extra_keys=(),
+                     not_written=()):
+    """Return what is wrong with the front matter `attributes`.
+
+    A key that has no effect but is no misspelling is only warned about.
+
+    Args:
+        attributes: Dict of attribute values
+        schema: Schema of the content type
+        content_attr: The attribute that is the body, not front matter
+        docs: The page of the API documentation, e.g. 'pages.html'
+        extra_keys: Keys the command uses that are not in the schema
+        not_written: Fields of the API that the command does not write
+
+    Returns:
+        List of error messages (empty if the front matter can be used)
+    """
+    schema = {key: defn for key, defn in schema.items()
+              if key != content_attr}
+    known = [*schema, *extra_keys]
+    errors = validate_attributes(attributes, schema)
+    for key, value in attributes.items():
+        if key in schema:
+            errors += value_errors(key, value, schema[key].get('type'))
+        elif key not in extra_keys:
+            errors += unknown_key_errors(str(key), value, known, content_attr,
+                                         docs, not_written)
+    return errors
+
+def unknown_key_errors(key, value, known, content_attr, docs, not_written):
+    """Return the error of an unknown `key`, or warn that it has no effect."""
+    see = f"see {API_DOCS}{docs}"
+    if key == content_attr:
+        return [f"the {key} is what follows below the front matter, not a "
+                f"key '{key}' in it"]
+    if key in RESTRICTING_FIELDS and value:
+        return [f"canvaslms does not set '{key}', and without it more "
+                f"people would see this, or earlier; {see}"]
+    word = key.lower().replace('-', '_')
+    ordinary = word in METADATA_KEYS and not any(
+        name.startswith(f"{word}_") for name in known)
+    if not ordinary and key not in (*not_written, *RESTRICTING_FIELDS):
+        meant = difflib.get_close_matches(word, known, n=1)
+        if meant:
+            return [f"unknown key '{key}', did you mean '{meant[0]}'? "
+                    f"Otherwise remove it; {see}"]
+    warn_once(f"the key '{key}' in the front matter has no effect, canvaslms "
+              f"does not write it; {see}")
+    return []
+
+def value_errors(key, value, value_type):
+    """Return the error if `value` of `key` is not of `value_type`."""
+    if value is None:
+        return []
+    if value_type == 'date' and value != '':
+        try:
+            readable = canvaslms.cli.utils.format_canvas_time(value)
+        except ValueError:
+            readable = None
+        if not readable:
+            return [f"{key}: cannot read '{value}' as a date, write it as "
+                    f"2026-12-24 08:00"]
+    if value_type == 'boolean' and not isinstance(value, bool) \
+            and str(value).lower() not in ('true', 'false'):
+        return [f"{key}: must be true or false, not '{value}'"]
+    return []
+@
+
+A command may handle many items, but the user needs to hear a thing only
+once.
+A [[key]] makes messages that differ in their example count as the same thing.
+<<content constants>>=
+WARNED = set()
+<<schema functions>>=
+def warn_once(message, key=None):
+    """Warn with `message`, unless this run has already done so.
+
+    Messages with the same `key` count as the same message.
+    """
+    if (key or message) not in WARNED:
+        WARNED.add(key or message)
+        canvaslms.cli.warn(message)
+@
+
 \subsection{Verifying schema functions}
 <<test schema functions>>=
 class TestSchemaFunctions:
@@ -836,6 +1191,93 @@ class TestSchemaFunctions:
         errors = content.validate_attributes({'title': 'Test'}, schema)
         assert errors == []
 
+def page_errors(**attributes):
+    """The errors in the front matter of a page called Test."""
+    return content.attribute_errors(
+        {'title': 'Test', **attributes}, content.PAGE_SCHEMA, 'body',
+        'pages.html', extra_keys=('modules',))
+
+@pytest.mark.parametrize("key, meant", [
+    ("publishd", "published"), ("Published", "published"),
+    ("front-page", "front_page"), ("module", "modules")])
+def test_a_misspelt_key_is_an_error(key, meant):
+    (error,) = page_errors(**{key: False})
+    assert f"'{key}'" in error and f"'{meant}'" in error
+
+@pytest.mark.parametrize("schema, content_attr, keys", [
+    (content.ASSIGNMENT_SCHEMA, 'description', [
+        'date', 'created_at', 'updated_at', 'locale', 'filename']),
+    (content.PAGE_SCHEMA, 'body', [
+        'subtitle', 'toc-title', 'pagetitle', 'linkTitle', 'file', 'due']),
+    (content.ANNOUNCEMENT_SCHEMA, 'message', [
+        'subtitle', 'file', 'kind', 'time']),
+    ({'course': {}}, 'syllabus_body', [
+        'source', 'courses', 'course_id', 'course_code'])])
+def test_a_key_of_another_program_is_no_misspelling(caplog, schema,
+                                                    content_attr, keys):
+    for key in keys:
+        content.WARNED.clear()
+        caplog.clear()
+        assert content.unknown_key_errors(
+            key, "x", list(schema), content_attr, "pages.html", ()) == []
+        assert f"'{key}'" in caplog.text
+
+@pytest.mark.parametrize("key, meant", [
+    ("due", "due_at"), ("due_date", "due_at"), ("lock", "lock_at"),
+    ("due-at", "due_at"), ("points_posible", "points_possible")])
+def test_a_mistake_in_a_key_of_an_assignment_is_an_error(key, meant):
+    (error,) = content.attribute_errors(
+        {'name': 'Lab', key: "2027-01-01"}, content.ASSIGNMENT_SCHEMA,
+        'description', 'assignments.html')
+    assert f"'{key}'" in error and f"'{meant}'" in error
+
+def test_a_key_without_effect_is_a_warning_given_once(caplog):
+    for _ in range(2):
+        assert page_errors(tags="intro") == []
+    (record,) = caplog.records
+    assert "'tags'" in record.getMessage()
+    assert "https://canvas.instructure.com/doc/api/pages.html" in \
+        record.getMessage()
+
+def test_known_keys_are_neither_errors_nor_warnings(caplog):
+    attributes = dict.fromkeys(content.PAGE_SCHEMA, None)
+    assert page_errors(**{**attributes, 'title': 'Test', 'modules': []}) == []
+    assert caplog.records == []
+
+def test_the_body_does_not_go_in_the_front_matter():
+    (error,) = page_errors(body="Hello")
+    assert "'body'" in error and "below the front matter" in error
+
+@pytest.mark.parametrize("key", content.RESTRICTING_FIELDS)
+def test_a_field_that_limits_who_sees_it_is_not_ignored(key):
+    (error,) = page_errors(**{key: "2027-01-01"})
+    assert f"'{key}'" in error and "more people" in error
+
+@pytest.mark.parametrize("key", content.RESTRICTING_FIELDS)
+@pytest.mark.parametrize("value", [None, False, []])
+def test_a_field_that_limits_nothing_is_a_warning(caplog, key, value):
+    assert page_errors(**{key: value}) == []
+    assert f"'{key}'" in caplog.text
+
+@pytest.mark.parametrize("value, readable", [
+    (None, True), ("", True), ("2026-12-01", True),
+    (datetime(2026, 12, 1, 10, 0), True),
+    ("1st of Janury", False), (False, False), (0, False), ([], False)])
+def test_a_date_must_be_readable(value, readable):
+    errors = content.attribute_errors(
+        {'title': 'Test', 'delayed_post_at': value},
+        content.ANNOUNCEMENT_SCHEMA, 'message', 'discussion_topics.html')
+    assert (errors == []) == readable
+    assert all("delayed_post_at" in error for error in errors)
+
+@pytest.mark.parametrize("value, readable", [
+    (None, True), (True, True), (False, True), ("false", True),
+    ("flase", False), (3, False), ("", False)])
+def test_a_yes_or_no_must_be_one(value, readable):
+    errors = page_errors(published=value)
+    assert (errors == []) == readable
+    assert all("published" in error for error in errors)
+
 @
 
 
@@ -871,6 +1313,22 @@ Markdown reader accepts as raw HTML on the way back---the same form a
 user pastes in by hand---so the unwrapped output is both readable and
 faithful when pushed.
 
+Pandoc's Markdown has a trap of its own.
+An image that is alone in a paragraph is there an \emph{implicit figure}: on
+the way back its alternative text also becomes a visible caption, although
+Canvas had none.
+So we turn off that extension, [[implicit_figures]], in both directions.
+A real [[<figure>]], with or without a caption, is then written as HTML
+tags, which survive.
+The price is paid by who writes [[![Caption](a.png)]] alone in a paragraph to
+get a caption: nothing in the file tells that image from one whose alternative
+text we exported, so we cannot do right by both.
+Adding text that students see, and that nobody wrote for them, is the worse
+mistake.
+A caption is therefore written as [[<figure>]] with [[<figcaption>]], and
+since files written before this change may count on the old behaviour, the help
+of [[-f]] and the manual say so.
+
 We contrast this with the [[--html]] export modes, which never convert and
 therefore never had the problem; the fix belongs to the Markdown path only.
 Every caller goes through this one function so that the exports of all
@@ -896,7 +1354,8 @@ def html_to_markdown(html, course=None):
     Raises whatever pypandoc raises if pandoc is missing or fails.
     """
     html = symbolize_body(html, course)
-    markdown = pypandoc.convert_text(html, 'md', format='html+raw_html')
+    markdown = pypandoc.convert_text(html, 'markdown-implicit_figures',
+                                     format='html+raw_html')
     markdown = RAW_HTML_FENCE.sub(lambda m: m.group(1), markdown)
     markdown = RAW_HTML_SPAN.sub(lambda m: m.group(1), markdown)
     markdown = SPLIT_EMBED.sub(r"\1\3", markdown)
@@ -982,6 +1441,18 @@ had forgotten it, so the same missing [[pandoc]] produced a diagnostic on
 one command and a traceback on the next.
 A noweb chunk cannot be shared between modules, so a function is the unit
 that keeps the rule in one place.
+
+The body must reach Canvas whole, and pandoc's Markdown leaves out text that
+it takes for metadata: everything between two [[---]] lines, anywhere in the
+body, if it can be read as YAML, and up to three lines at the top that begin
+with a percent sign.
+Our front matter is gone by now, so in the body both are text, and we turn
+off the two extensions that read them.
+The third, [[implicit_figures]], is off for the reason in
+\cref{sec:html-to-markdown}.
+<<content constants>>=
+BODY_MARKDOWN = ('markdown-yaml_metadata_block-pandoc_title_block'
+                 '-implicit_figures')
 <<html conversion functions>>=
 def markdown_to_html(md):
     """Convert Markdown to the HTML Canvas stores, degrading gracefully.
@@ -991,7 +1462,7 @@ def markdown_to_html(md):
     recoverable, an aborted push is not.
     """
     try:
-        return pypandoc.convert_text(md, 'html', format='md')
+        return pypandoc.convert_text(md, 'html', format=BODY_MARKDOWN)
     except Exception as e:
         logger.warning(f"Failed to convert markdown to HTML: {e}")
         return md
@@ -1009,6 +1480,50 @@ class TestMarkdownToHtml:
     def test_converts_markdown(self):
         html = content.markdown_to_html("Some **bold** text.")
         assert "<strong>bold</strong>" in html
+
+    @needs_pandoc
+    @pytest.mark.parametrize("body", [
+        "Before\n\n---\ntitle: kept\n---\n\nAfter\n",
+        "Before\n\n---\nRoom: kept: too\n---\n\nAfter\n",
+        "% kept\n\nAfter\n", "% a\n% b\n% kept\n\nAfter\n"])
+    def test_no_text_is_taken_for_metadata(self, body):
+        html = content.markdown_to_html(body)
+        assert "kept" in html and "After" in html
+
+    @needs_pandoc
+    @pytest.mark.parametrize("html", [
+        '<p><img src="/c/1" width="300" alt="A cat" /></p>',
+        '<ul>\n<li><img src="/c/1" alt="A cat" /></li>\n<li>b</li>\n</ul>',
+        '<p>a</p>\n<figure>\n<img src="/c/1" alt="A cat" />\n</figure>'
+        '\n<p>b</p>'])
+    def test_an_image_gets_no_caption(self, html):
+        for _ in range(2):
+            html_again = content.markdown_to_html(
+                content.html_to_markdown(html))
+            assert html_again.strip() == html
+
+    @needs_pandoc
+    def test_a_figure_written_by_hand_has_a_caption(self):
+        html = content.markdown_to_html(
+            '<figure>\n<img src="map.png" alt="A map">\n'
+            '<figcaption>Our campus</figcaption>\n</figure>')
+        assert html.count("<figure") == html.count("<figcaption") == 1
+
+    def test_the_help_says_how_to_write_a_caption(self):
+        import argparse
+        parser = argparse.ArgumentParser()
+        content.add_file_option(parser)
+        assert "<figcaption>" in parser.format_help()
+
+    @needs_pandoc
+    def test_a_figure_keeps_its_caption(self):
+        html = ('<figure class="x"><img src="/c/1" alt="A cat">'
+                '<figcaption>My <em>cat</em></figcaption></figure>')
+        for _ in range(3):
+            html = content.markdown_to_html(content.html_to_markdown(html))
+        assert html.count("<figure") == html.count("<figcaption") == 1
+        assert 'class="x"' in html and 'alt="A cat"' in html
+        assert "My <em>cat</em>" in html
 
     def test_returns_markdown_when_pandoc_fails(self, monkeypatch, caplog):
         def boom(*args, **kwargs):
@@ -1230,6 +1745,88 @@ class TestLinkTranslation:
 
 \section{Rendering Canvas objects to Markdown}
 
+\subsection{Styles that Markdown cannot hold}
+\label{sec:lost-styles}
+
+The editor in Canvas's web interface puts [[style]] attributes in the HTML.
+Pandoc's Markdown keeps them on some elements, such as [[span]] and [[div]],
+but not on paragraphs, lists or tables.
+Which ones is up to pandoc and may change between versions, so we don't list
+them.
+We convert the Markdown back, as a push would, and compare the styles before
+and after.
+That is an extra run of pandoc, so we only do it when there are styles to lose.
+
+Other things can be lost too, such as the [[class]] of a paragraph.
+We leave those to the documentation: pandoc gives program code classes of its
+own, so a comparison would warn about pages that look the same.
+<<content imports>>=
+from collections import Counter
+from html.parser import HTMLParser
+<<rendering functions>>=
+class StyleCounter(HTMLParser):
+    """Count the CSS declarations in the style attributes of some HTML."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.styles = Counter()
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        for style in (value for name, value in attrs
+                      if name == 'style' and value):
+            for declaration in style.lower().split(';'):
+                name, colon, value = declaration.partition(':')
+                if colon:
+                    self.styles[f"{name.strip()}: {value.strip()}"] += 1
+
+def lost_styles(html, markdown):
+    """Return the styles in `html` that are gone when `markdown` is pushed."""
+    styles = StyleCounter(html).styles
+    if not styles:
+        return []
+    return list(styles - StyleCounter(markdown_to_html(markdown)).styles)
+@
+
+Both the file that [[view]] writes and the editor get their Markdown from
+[[editable_markdown]], so that both warn.
+One example is enough to make the user look, and one warning per command: who
+exports a whole course should not get one for every page.
+If pandoc is missing, the HTML is used as it is, and nothing is lost.
+<<rendering functions>>=
+def editable_markdown(html, name, course=None):
+    """Return the body `html` of the item `name` as Markdown to edit.
+
+    Warns if styles are lost. Falls back to the HTML if it cannot be
+    converted. With `course`, links into it are made symbolic.
+    """
+    if not html:
+        return ''
+    try:
+        markdown = html_to_markdown(html, course)
+    except Exception as e:
+        logger.warning(f"Failed to convert HTML to Markdown: {e}")
+        return html
+    lost = lost_styles(html, markdown)
+    if lost:
+        warn_once(f"Markdown cannot hold all styles, for example "
+                  f"'{lost[0]}' in '{name}'. They are lost if the text is "
+                  f"pushed to Canvas; use --html to keep them",
+                  key="lost styles")
+    return markdown
+@
+
+The option is described in one place, for all commands that show content.
+<<content constants>>=
+KEEP_HTML_HELP = ("Output raw HTML instead of converting to Markdown. Only "
+                  "this keeps everything in the text: Markdown loses some "
+                  "styles, such as centred paragraphs and the width of "
+                  "tables")
+@
+
+\subsection{The whole file}
+
 The [[render_to_markdown]] function implements the Canvas-to-file direction.
 Given a Canvas object and schema, it produces a Markdown string with YAML
 front matter that can be saved to a file and version-controlled.
@@ -1262,15 +1859,9 @@ def render_to_markdown(obj, schema, content_attr='message',
     if extra_attributes:
         attributes.update(extra_attributes)
 
-    html_content = getattr(obj, content_attr, '') or ''
-    if html_content:
-        try:
-            markdown_content = html_to_markdown(html_content, course)
-        except Exception as e:
-            logger.warning(f"Failed to convert HTML to Markdown: {e}")
-            markdown_content = html_content
-    else:
-        markdown_content = ''
+    markdown_content = editable_markdown(
+        getattr(obj, content_attr, ''),
+        getattr(obj, 'title', None) or getattr(obj, 'name', ''), course)
 
     return format_yaml_front_matter(attributes, markdown_content)
 
@@ -1368,6 +1959,65 @@ class TestRenderToMarkdown:
         assert "- Week 2" in result
 
 
+@needs_pandoc
+class TestLostStyles:
+    """Tests for the warning about styles that Markdown cannot hold."""
+
+    TITLE_SCHEMA = {
+        'title': {'default': '', 'required': True, 'canvas_attr': 'title'}}
+    CENTRED = '<p style="text-align: center;">Text</p>'
+
+    def page(self, body, title="Notes"):
+        return type("Page", (), {"title": title, "body": body})()
+
+    @pytest.mark.parametrize("body, lost", [
+        (CENTRED, "text-align: center"),
+        ('<table style="width: 100%;"><tbody><tr><td>1</td></tr></tbody>'
+         '</table>', "width: 100%"),
+        ('<ul><li style="color: red;">a</li><li>b</li></ul>', "color: red")])
+    def test_a_lost_style_is_named(self, caplog, body, lost):
+        content.render_to_markdown(self.page(body), self.TITLE_SCHEMA, 'body')
+        (record,) = caplog.records
+        assert "'Notes'" in record.getMessage()
+        assert f"'{lost}'" in record.getMessage()
+        assert "--html" in record.getMessage()
+
+    @pytest.mark.parametrize("body", [
+        '<p>Text with <strong>bold</strong></p>',
+        '<table border="1"><tbody><tr><td>1</td></tr></tbody></table>',
+        '<p><span style="color: #ff0000;">Red</span></p>',
+        '<div style="COLOR:red">Red</div>',
+        '<p><img style="float: left;" src="/c/1" alt="" width="3" /></p>',
+        '<p><iframe style="width: 720px; height: 405px;" src="/u"></iframe>'
+        '</p>',
+        '<table><tbody><tr><td style="text-align: center;">1</td></tr>'
+        '</tbody></table>',
+        '<p><code>&lt;p style="color: red"&gt;</code></p>'])
+    def test_no_warning_when_the_styles_are_kept(self, caplog, body):
+        content.render_to_markdown(self.page(body), self.TITLE_SCHEMA, 'body')
+        assert caplog.records == []
+
+    def test_html_loses_nothing(self, caplog):
+        output = content.render_to_html(self.page(self.CENTRED),
+                                        self.TITLE_SCHEMA, 'body')
+        assert self.CENTRED in output and caplog.records == []
+
+    def test_many_items_give_one_warning(self, caplog):
+        for title in "AB":
+            content.render_to_markdown(self.page(self.CENTRED, title),
+                                       self.TITLE_SCHEMA, 'body')
+        assert len(caplog.records) == 1
+
+    def test_the_editor_loses_the_same_styles(self, caplog, monkeypatch):
+        monkeypatch.setattr("canvaslms.cli.utils.edit_text",
+                            lambda text, suffix=".txt": text)
+        for html_mode, warnings in ((True, 0), (False, 1)):
+            content.get_content_from_editor(
+                self.TITLE_SCHEMA, {"title": "Notes", "body": self.CENTRED},
+                content_attr='body', html_mode=html_mode)
+            assert len(caplog.records) == warnings
+
+
 class TestRenderToHtml:
     """Tests for render_to_html function."""
 
@@ -1406,7 +2056,35 @@ class TestRenderToHtml:
 The [[read_content_from_file]] function implements the file-to-Canvas
 direction. It reads a Markdown file with YAML front matter and returns the
 parsed attributes and content.
+Front matter that cannot be read is an error that names the file and the line.
+
+A file holds one item.
+[[pages view]] and [[assignments view]] print every item that the user
+selected, one after the other, which is good for reading and for searching.
+But [[edit -f]] took such a file for one item, whose body was the text of the
+first followed by all of the others, front matter included.
+We cannot tell which item the user wanted to write, so that is an error too.
+The next item begins with a block that our own [[view]] wrote: it has
+[[published]] and [[regex]], and a [[title]] or a [[name]].
+We ask for all three, since a body may have horizontal rules and other
+metadata in it, and we skip code blocks, where a page about \texttt{canvaslms}
+would show an example.
+<<content constants>>=
+CODE_BLOCK = re.compile(r"^(```+|~~~+)[^\n]*\n.*?^\1[`~]*[ \t]*$",
+                        re.MULTILINE | re.DOTALL)
 <<file input functions>>=
+def next_item_line(body):
+    """Return the line of `body` where another exported item begins, or None.
+    """
+    body = CODE_BLOCK.sub(lambda block: "\n" * block[0].count("\n"), body)
+    lines = [line.rstrip() for line in body.split("\n")]
+    rules = [number for number, line in enumerate(lines) if line == "---"]
+    for start, end in zip(rules, rules[1:]):
+        keys = {line.split(":")[0] for line in lines[start+1:end]}
+        if {'published', 'regex'} <= keys and keys & {'title', 'name'}:
+            return start + 1
+    return None
+
 def read_content_from_file(file_path):
     """Read content from a Markdown file with YAML front matter.
 
@@ -1421,14 +2099,82 @@ def read_content_from_file(file_path):
 
     Raises:
         FileNotFoundError: If file doesn't exist
-        ValueError: If file has invalid YAML front matter
+        ValueError: If the front matter cannot be read or the file has
+            several items
     """
     with open(file_path, 'r', encoding='utf-8') as f:
         file_content = f.read()
 
-    attributes, markdown_content = parse_yaml_front_matter(file_content)
-    return attributes, markdown_content
+    try:
+        attributes, body = parse_yaml_front_matter(file_content)
+    except ValueError as e:
+        raise ValueError(f"{file_path}, {e}") from e
+    next_item = next_item_line(body)
+    if next_item:
+        line = file_content.count("\n") - body.count("\n") + next_item
+        raise ValueError(f"{file_path}, line {line}: another item begins "
+                         f"here, but a file can only have one item. Put each "
+                         f"in a file of its own")
+    return attributes, body
 
+@
+
+The one who writes such a file should hear it then, and not when they push it.
+A terminal gets no warning, since there nothing is written to a file.
+<<file input functions>>=
+def warn_several_items(items, what):
+    """Warn if `view` is about to write several `items` to a file or pipe.
+
+    `what` names them, in the plural.
+    """
+    if len(items) > 1 and not sys.stdout.isatty():
+        warn_once(f"this output has {len(items)} {what}, one after the other. "
+                  f"To read, that is fine, but 'edit -f' only takes a file "
+                  f"with one item")
+
+@
+
+Let's verify that the error for a file that cannot be read says where to look.
+<<test file input functions>>=
+def test_unreadable_front_matter_names_file_and_line(tmp_path):
+    file = tmp_path / "page.md"
+    file.write_text("---\npublished: false\ntitle: Week 1: Intro\n---\nBody\n")
+    with pytest.raises(ValueError) as error:
+        content.read_content_from_file(file)
+    assert str(error.value).startswith(f"{file}, line 3: ")
+@
+
+And let's verify that a second item is found, but not mistaken for text that
+only looks like one: rules, other metadata, and an example in a code block.
+<<test file input functions>>=
+FIRST_ITEM = "---\ntitle: A\npublished: true\nregex: ^A$\n---\n\nText\n\n"
+NEXT_ITEM = "---\nname: B\npublished: false\nregex: ^B$\n---\n\nMore\n"
+
+def test_a_second_item_in_the_file_is_an_error(tmp_path):
+    file = tmp_path / "pages.md"
+    file.write_text(FIRST_ITEM + "---\n\n" + NEXT_ITEM)
+    with pytest.raises(ValueError) as error:
+        content.read_content_from_file(file)
+    assert str(error.value).startswith(f"{file}, line 11: ")
+    assert "one item" in str(error.value)
+
+@pytest.mark.parametrize("body", [
+    "Text\n\n---\n\nMore\n\n---\n\nThe end\n",
+    "---\ntitle: B\nauthor: Me\n---\n",
+    f"```\n{NEXT_ITEM}```\n", f"~~~~ yaml\n{NEXT_ITEM}~~~~\n",
+    "    " + NEXT_ITEM.replace("\n", "\n    ")])
+def test_text_that_resembles_an_item_is_not_one(tmp_path, body):
+    file = tmp_path / "page.md"
+    file.write_text(FIRST_ITEM + body)
+    assert content.read_content_from_file(file)[1].endswith(body)
+
+@pytest.mark.parametrize("count, terminal, warnings", [
+    (2, False, 1), (1, False, 0), (2, True, 0)])
+def test_writing_several_items_to_a_file_warns(
+        monkeypatch, caplog, count, terminal, warnings):
+    monkeypatch.setattr("sys.stdout.isatty", lambda: terminal)
+    content.warn_several_items(["item"] * count, "pages")
+    assert len(caplog.records) == warnings
 @
 
 \subsection{The file option}
@@ -1444,7 +2190,12 @@ def add_file_option(parser):
     """
     parser.add_argument("-f", "--file",
         help="Read content from a Markdown file with YAML front matter. "
-             "When specified, ignores -i/--interactive and -m/--message.")
+             "When specified, ignores -i/--interactive and -m/--message. "
+             "Nothing is written if a key looks misspelt, a date cannot be "
+             "read or the front matter is not valid YAML; any other key that "
+             "has no effect gives a warning. The text in ![text](image) is "
+             "only for those who cannot see the image; for a visible caption, "
+             "write <figure> with <figcaption>.")
 
 @
 
@@ -1491,6 +2242,35 @@ File content here""")
         finally:
             os.unlink(temp_path)
 
+@
+
+
+\section{One file, one course}
+\label{sec:one-course}
+
+A file describes one page, assignment or syllabus, but the option for the
+course is a regex, which may match several courses.
+The edit commands used to write to the first of them and say nothing about the
+others.
+Which course came first was up to Canvas, so the file could reach last year's
+course and not this one.
+So we stop and list the courses, before anything is written.
+We don't write to all of them either: the user has not asked for that, and
+the regex may match more than they think.
+<<matching functions>>=
+def one_course(course_list, what="a file"):
+    """Return the only course in `course_list`, or exit with an error.
+
+    `what` is what the user has for one course, for the message.
+    """
+    if not course_list:
+        canvaslms.cli.err(1, "No courses found matching criteria")
+    if len(course_list) > 1:
+        names = ", ".join(f"{course.course_code} ({course.id})"
+                          for course in course_list)
+        canvaslms.cli.err(1, f"{what} is for one course, but -c matches "
+                             f"several: {names}")
+    return course_list[0]
 @
 
 
@@ -1962,8 +2742,7 @@ returns the attributes and content.
 The editing itself is done by [[edit_text]] (\cref{sec:utils:edit-text}),
 which also copes with editor settings that carry arguments.
 
-This is a generalized version of [[get_announcement_from_editor]] from
-[[discussions.nw]], designed to work with any content type through schemas.
+It works with any content type, through the schemas.
 
 When editing existing content, the [[content_attr]] parameter specifies which
 attribute contains the body content (e.g., \verb|description| for assignments,
@@ -1985,10 +2764,19 @@ example, in the edit-again loop of [[interactive_confirm_and_edit]]), we pass
 [[content_is_markdown=True]] to skip the HTML-to-Markdown conversion---since
 the content is already in the target format. Without this, pypandoc would
 parse the Markdown as HTML and produce garbled output.
+
+What the user saved may have front matter that we cannot read.
+It must not be taken for the text, for the reason given with
+[[parse_yaml_front_matter]], and it must not be thrown away either, since the
+user may have written a page or more below it.
+So we say what is wrong and offer to open the editor again, on exactly what
+was saved.
+The same goes for front matter that the caller's [[check]] finds errors in.
 <<editor functions>>=
 def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
                             extra_attributes=None, html_mode=False,
-                            content_is_markdown=False):
+                            content_is_markdown=False, check=None,
+                            fill_in=True):
     """Open editor to edit content with YAML front matter.
 
     Args:
@@ -2002,6 +2790,10 @@ def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
         html_mode: If True, skip HTML-to-Markdown conversion and use .html suffix
         content_is_markdown: If True, content_attr value is already Markdown;
                             skip HTML-to-Markdown conversion.
+        check: Optional function from the edited attributes to a list of
+               errors, for example one that calls attribute_errors
+        fill_in: Whether to show the keys of the schema that
+                 initial_attributes lacks, with their defaults
 
     Returns:
         Tuple of (attributes dict, content), or None if cancelled.
@@ -2014,19 +2806,15 @@ def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
     body_content = ""
     if content_attr and content_attr in initial_attributes:
         raw_content = initial_attributes.get(content_attr, '') or ''
-        if raw_content:
-            if html_mode or content_is_markdown:
-                body_content = raw_content
-            else:
-                try:
-                    body_content = html_to_markdown(raw_content)
-                except Exception:
-                    body_content = raw_content
+        if html_mode or content_is_markdown:
+            body_content = raw_content
+        else:
+            body_content = editable_markdown(
+                raw_content, initial_attributes.get('title')
+                or initial_attributes.get('name', ''))
 
     # Build template: schema defaults + initial_attributes, minus content_attr
-    template_attrs = create_schema_template(schema)
-    if content_attr:
-        template_attrs.pop(content_attr, None)
+    template_attrs = create_schema_template(schema) if fill_in else {}
     template_attrs.update(initial_attributes)
     if content_attr:
         template_attrs.pop(content_attr, None)  # Also remove from merged attrs
@@ -2036,18 +2824,47 @@ def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
     template_content = format_yaml_front_matter(template_attrs, body_content)
 
     file_suffix = '.html' if html_mode else '.md'
-    try:
-        file_content = canvaslms.cli.utils.edit_text(template_content,
-                                                     suffix=file_suffix)
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Editor exited with error code {e.returncode}")
-        return None
-    except OSError as e:
-        logger.error(f"Error opening editor: {e}")
-        return None
+    text = template_content
+    while True:
+        try:
+            text = canvaslms.cli.utils.edit_text(text, suffix=file_suffix)
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Editor exited with error code {e.returncode}")
+            return None
+        except OSError as e:
+            logger.error(f"Error opening editor: {e}")
+            return None
 
-    attributes, content = parse_yaml_front_matter(file_content)
-    return attributes, content.strip()
+        try:
+            attributes, content = parse_yaml_front_matter(text)
+            problems = check(attributes) if check else []
+        except ValueError as e:
+            problems = [str(e)]
+        if not problems:
+            return attributes, content.strip()
+        if not wants_to_edit_again(problems):
+            return None
+
+def wants_to_edit_again(problems):
+    """Show what is wrong with a saved text; return whether to correct it."""
+    print("\nThis cannot be used as it is:", file=sys.stderr)
+    for problem in problems:
+        print(f"  {problem}", file=sys.stderr)
+    print("Options:", file=sys.stderr)
+    print("  [e] Edit again, nothing is lost", file=sys.stderr)
+    print("  [d] Discard and cancel", file=sys.stderr)
+    while True:
+        try:
+            choice = input("Your choice (e/d): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.", file=sys.stderr)
+            return False
+        if choice in ('e', 'edit'):
+            return True
+        if choice in ('d', 'discard', 'cancel'):
+            return False
+        print(f"Invalid choice '{choice}'. Please enter 'e' or 'd'.",
+              file=sys.stderr)
 @
 
 Let us verify that an editor setting with arguments now works (issue~\#496),
@@ -2066,6 +2883,55 @@ def test_editor_setting_with_arguments(monkeypatch):
 
     assert attributes["title"] == "Final"
     assert body == "Text"
+@
+
+Let us also verify that front matter that cannot be read costs the user
+nothing: the editor opens again on the very text that was saved.
+Only the editor and the prompt are replaced.
+<<test editor functions>>=
+PLAIN_SCHEMA = {"title": {"default": "", "required": True,
+                          "canvas_attr": "title", "description": "Title"}}
+
+def edited(monkeypatch, texts, answers, **options):
+    """Save `texts` in turn; return the result and what the editor showed."""
+    shown, texts, answers = [], iter(texts), iter(answers)
+    def editor(text, suffix=".txt"):
+        shown.append(text)
+        return next(texts)
+    monkeypatch.setattr(canvaslms.cli.utils, "edit_text", editor)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    return content.get_content_from_editor(PLAIN_SCHEMA, **options), shown
+
+def test_unreadable_front_matter_can_be_edited_again(monkeypatch, capsys):
+    broken = "---\ntitle: Week 1: Intro\n---\nA long text\n"
+    result, shown = edited(
+        monkeypatch, [broken, broken.replace("1: I", "1 I")], ["x", "e"])
+
+    assert shown[1] == broken
+    assert result == ({"title": "Week 1 Intro"}, "A long text")
+    assert "line 2: " in capsys.readouterr().err
+
+def test_a_text_that_does_not_pass_the_check_can_be_edited_again(
+        monkeypatch, capsys):
+    result, shown = edited(
+        monkeypatch, ["---\ntitl: A\n---\nText", "---\ntitle: A\n---\nText"],
+        ["e"], check=lambda attributes:
+            [] if "title" in attributes else ["there is no title"])
+
+    assert shown[1] == "---\ntitl: A\n---\nText"
+    assert result == ({"title": "A"}, "Text")
+    assert "there is no title" in capsys.readouterr().err
+
+@pytest.mark.parametrize("answer", ["d", EOFError, KeyboardInterrupt])
+def test_unreadable_front_matter_can_be_discarded(monkeypatch, answer):
+    def reply(prompt=""):
+        if isinstance(answer, str):
+            return answer
+        raise answer
+    monkeypatch.setattr(canvaslms.cli.utils, "edit_text",
+                        lambda text, suffix="": "---\ntitle: a: b\n---\n")
+    monkeypatch.setattr("builtins.input", reply)
+    assert content.get_content_from_editor(PLAIN_SCHEMA) is None
 @
 
 
@@ -2122,16 +2988,23 @@ a [[content_attr]] parameter specifying which key to use. Because the content
 at this point is already Markdown (returned from a previous editor session),
 we pass [[content_is_markdown=True]] to avoid a spurious HTML-to-Markdown
 conversion that would garble the text.
+We also pass [[fill_in=False]], so that the front matter is the one the user
+left.
+A key that they removed is one that Canvas is to keep as it is; its default
+value would be a change.
 
 An announcement without a message is a mistake, so an edit that leaves the body
 empty is not taken.
 An assignment, a quiz, a page or the syllabus may well be without one.
 Throwing away the edit would then also throw away what the user changed in the
 front matter, so [[require_content=False]] accepts it.
+
+What the user is about to accept may have consequences that the preview does
+not show, which the caller can explain through [[notes]].
 <<interactive functions>>=
 def interactive_confirm_and_edit(title, message, attributes, schema,
                                  content_type="Content", content_attr='message',
-                                 require_content=True):
+                                 require_content=True, check=None, notes=None):
     """Interactive loop for confirming or editing content.
 
     Args:
@@ -2142,6 +3015,9 @@ def interactive_confirm_and_edit(title, message, attributes, schema,
         content_type: Type label for display
         content_attr: Name of attribute that holds body content (for re-editing)
         require_content: Whether to reject an edit that leaves the body empty
+        check: As for get_content_from_editor, for the edits made here
+        notes: Optional function from the attributes to a list of lines to
+               show with the preview
 
     Returns:
         Tuple of (attributes, message), or None if cancelled
@@ -2152,6 +3028,8 @@ def interactive_confirm_and_edit(title, message, attributes, schema,
 
     while True:
         render_content_preview(current_title, current_message, current_attributes, content_type)
+        for note in notes(current_attributes) if notes else []:
+            print(f"Note: {note}\n", file=sys.stderr)
 
         print("Options:", file=sys.stderr)
         print(f"  [a] Accept and post {content_type.lower()}", file=sys.stderr)
@@ -2171,7 +3049,8 @@ def interactive_confirm_and_edit(title, message, attributes, schema,
             edit_attrs[content_attr] = current_message
             result = get_content_from_editor(schema, edit_attrs,
                                              content_attr=content_attr,
-                                             content_is_markdown=True)
+                                             content_is_markdown=True,
+                                             check=check, fill_in=False)
             if result is None:
                 print("Editor cancelled or failed. Keeping previous content.", file=sys.stderr)
             else:
@@ -2187,4 +3066,23 @@ def interactive_confirm_and_edit(title, message, attributes, schema,
         else:
             print(f"Invalid choice '{choice}'. Please enter 'a', 'e', or 'd'.", file=sys.stderr)
 
+@
+
+Let's verify that a key which the user took out of the front matter does not
+come back when they edit again.
+The schema's default for [[published]] is true, so if it did, accepting the
+second edit would publish a page that the first edit left alone.
+<<test editor functions>>=
+def test_edit_again_does_not_bring_back_a_removed_key(monkeypatch):
+    shown = []
+    def editor(text, suffix=".txt"):
+        shown.append(text)
+        return text
+    monkeypatch.setattr(canvaslms.cli.utils, "edit_text", editor)
+    answers = iter(["e", "a"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    attributes, _ = content.interactive_confirm_and_edit(
+        "Test", "Text", {"title": "Test"}, content.PAGE_SCHEMA, "Page", "body")
+    assert shown == ["---\ntitle: Test\n---\nText"]
+    assert attributes == {"title": "Test"}
 @

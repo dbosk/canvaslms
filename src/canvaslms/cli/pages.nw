@@ -135,6 +135,26 @@ def get_full_page(course, url):
   return canvaslms.cli.utils.ensure_full_page_attrs(page)
 @
 
+\subsection{Pages of the block editor}
+\label{sec:block-editor-pages}
+
+Canvas has a second editor for pages, the block editor.
+A page made with it has [[block_editor]] in its [[editor]] field, and its
+[[body]] is [[null]], since its content is elsewhere.
+Such a page looks empty to us, so its file would be empty, and writing a body
+to it could replace everything the page shows.
+So we don't edit these pages, and [[pages view]] warns that what it shows is
+not the page.
+<<functions>>=
+def block_editor_problem(page):
+  """Return why `page` cannot be read or edited here, or None if it can."""
+  if page.editor != 'block_editor':
+    return None
+  return (f"'{page.title}' was made in the block editor of Canvas, so its "
+          f"content cannot be read or edited here, only in the web "
+          f"interface: {page.html_url}")
+@
+
 \subsection{Sequential filtering}
 
 We apply filters sequentially: first filter by page title/URL, then by module
@@ -322,7 +342,7 @@ view_parser.set_defaults(func=pages_view_command)
 add_page_options(view_parser)
 view_parser.add_argument("--html",
     action="store_true",
-    help="Output raw HTML instead of converting to Markdown")
+    help=canvaslms.cli.content.KEEP_HTML_HELP)
 canvaslms.cli.links.add_link_options(view_parser)
 @
 
@@ -331,9 +351,12 @@ def pages_view_command(config, canvas, args):
   """View wiki page content."""
   console = rich.console.Console()
   pages = process_page_option(canvas, args)
+  canvaslms.cli.content.warn_several_items(pages, "pages")
 
   for page in pages:
     <<fetch full page content>>
+    if block_editor_problem(full_page):
+      canvaslms.cli.warn(block_editor_problem(full_page))
 
     if sys.stdout.isatty():
       if args.html:
@@ -357,6 +380,7 @@ When output is piped (not a TTY), we output the page in an editable format:
 YAML front matter with attributes followed by the body converted to Markdown.
 This format can be saved to a file, edited, and pushed back to Canvas using
 [[pages edit -f]].
+That only takes a file with one page, so we warn when several are written.
 
 The front matter includes a [[modules]] field listing which modules currently
 contain this page, each as a mapping with an anchored regex and the page's
@@ -573,17 +597,29 @@ This mode is script-friendly and does not require user interaction.
 <<update pages with new content>>
 @
 
-We read the file using the content module's infrastructure, then validate the
-attributes against the page schema. The body content may be Markdown (default)
-or HTML (when [[--html]] is specified).
+We read the file using the content module's infrastructure, then check what
+its front matter says. The body content may be Markdown (default) or HTML (when
+[[--html]] is specified).
 
-The [[modules]] list is not part of the schema, so we validate it separately
-with [[validate_module_specs]] (\cref{sec:module-positions}) and fold its
-messages into the same error list.
-It has to happen here, before the content is written, because the module
+The interactive path has to refuse the same mistakes as this one, so the
+check is a function.
+The [[modules]] list is not part of the schema, so the function validates it
+separately with [[validate_module_specs]] (\cref{sec:module-positions}) and
+folds its messages into the same error list.
+All this has to happen here, before the content is written, because the module
 update runs after the page body has been pushed to Canvas: a malformed spec
 caught only then would leave the user with an updated page and a message
 saying the update failed.
+<<functions>>=
+def page_errors(attributes):
+  """Return what is wrong with the front matter of a page."""
+  errors = canvaslms.cli.content.attribute_errors(
+      attributes, canvaslms.cli.content.PAGE_SCHEMA, 'body', 'pages.html',
+      extra_keys=('modules',))
+  if 'modules' in attributes:
+    errors += canvaslms.cli.modules.validate_module_specs(
+        attributes['modules'])
+  return errors
 <<read and validate page content from file>>=
 try:
   # body_content is Markdown or HTML depending on args.html
@@ -593,14 +629,142 @@ except FileNotFoundError:
 except Exception as e:
   canvaslms.cli.err(1, f"Error reading file: {e}")
 
-errors = canvaslms.cli.content.validate_attributes(
-    attributes, canvaslms.cli.content.PAGE_SCHEMA)
-if 'modules' in attributes:
-  errors += canvaslms.cli.modules.validate_module_specs(attributes['modules'])
+errors = page_errors(attributes)
 if errors:
   for error in errors:
     logger.error(f"Validation error: {error}")
   canvaslms.cli.err(1, "File validation failed")
+@
+
+Let's verify that no way of writing a page takes front matter with a mistake
+in it, and that what [[pages view]] writes has none.
+The fake Canvas refuses requests it does not know, so a page written all the
+same would fail the test.
+Interactively the user corrects the mistake, both when the page is first
+opened and when they choose to edit it again.
+<<test functions>>=
+MISTAKES = ["publishd: false", "modules: ^Week 1$", "published: flase"]
+
+def edit_args(**options):
+  """Return the arguments of pages edit, with `options`."""
+  return argparse.Namespace(**{
+      "course": "SBX101", "file": None, "create": False, "html": False,
+      "page": ".*", "module": "", "no_link_translation": True,
+      "allow_unresolved_links": False, **options})
+
+def run_edit(*courses, **options):
+  """Run pages edit on `courses`."""
+  with patch("canvaslms.cli.courses.process_course_option",
+             return_value=list(courses)):
+    pages_edit_command({}, None, edit_args(**options))
+
+@responses.activate
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("mistake", MISTAKES)
+def test_a_file_with_a_mistake_writes_nothing(tmp_path, caplog, create,
+                                              mistake):
+  course, _ = course_with_pages(page_json("notes", "Notes"))
+  page_file = tmp_path / "page.md"
+  page_file.write_text(f"---\ntitle: Notes\n{mistake}\n---\nx\n")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(course, file=str(page_file), create=create)
+  assert exit_info.value.code == 1
+  assert mistake.split(":")[0] in caplog.text
+
+@responses.activate
+@pytest.mark.parametrize("mistake", MISTAKES)
+def test_a_mistake_in_the_editor_can_be_corrected(user_who, mistake):
+  course, _ = course_with_pages(page_json("notes", "Notes"))
+  responses.get(f"{API}/courses/1/modules", json=[])
+  updated = responses.put(f"{API}/courses/1/pages/notes",
+                          json={**page_json("notes", "Notes"), "body": "y"})
+  wrong = f"---\ntitle: Notes\n{mistake}\n---\ny\n"
+  right = "---\ntitle: Notes\npublished: false\n---\ny\n"
+  shown = user_who(saves=[wrong, right, wrong, right],
+                   answers=["y", "e", "e", "e", "a"])
+  run_edit(course)
+  assert shown[1] == wrong and shown[3] == wrong
+  sent = parse_qs(updated.calls[0].request.body)
+  assert sent["wiki_page[published]"] == ["false"]
+
+@responses.activate
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("name", ["title: Notes", "title: N\nregex: ^Notes$"])
+def test_a_file_is_for_one_course(tmp_path, caplog, create, name):
+  course, _ = course_with_pages(page_json("notes", "Notes"))
+  other = canvasapi.course.Course(None, {"id": 2, "course_code": "SBX102"})
+  page_file = tmp_path / "page.md"
+  page_file.write_text(f"---\n{name}\n---\nx\n")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(course, other, file=str(page_file), create=create)
+  assert exit_info.value.code == 1
+  assert "SBX101 (1), SBX102 (2)" in caplog.text
+
+@responses.activate
+@pytest.mark.parametrize("html", [False, True])
+def test_a_file_with_two_exported_pages_is_refused(tmp_path, capsys, caplog,
+                                                   html):
+  course, _ = course_with_pages(page_json("notes", "Notes"),
+                                page_json("plan", "Plan", 2))
+  page_file = tmp_path / "page.md"
+  page_file.write_text(exported(capsys, course, html=html))
+  assert "one item" in caplog.text
+  caplog.clear()
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(course, file=str(page_file), html=html)
+  assert exit_info.value.code == 1
+  assert "one item" in caplog.text
+
+def exported(capsys, course, **options):
+  """Return what pages view writes to a file."""
+  responses.get(f"{API}/courses/1/modules", json=[])
+  with patch("canvaslms.cli.courses.process_course_option",
+             return_value=[course]):
+    pages_view_command({}, None, edit_args(**options))
+  return capsys.readouterr().out
+
+def course_with_a_block_page():
+  """Return a course with a page made in the block editor."""
+  course = canvasapi.course.Course(Canvas(SERVER, "token")._Canvas__requester,
+                                   {"id": 1, "course_code": "SBX101"})
+  blocks = {**page_json("notes", "Notes"), "editor": "block_editor"}
+  responses.get(f"{API}/courses/1/pages", json=[blocks])
+  responses.get(f"{API}/courses/1/pages/notes", json={**blocks, "body": None})
+  return course
+
+@responses.activate
+@pytest.mark.parametrize("name", ["title: Notes", "title: N\nregex: ^Notes$"])
+def test_a_block_editor_page_is_not_overwritten_from_a_file(tmp_path, caplog,
+                                                            name):
+  page_file = tmp_path / "page.md"
+  page_file.write_text(f"---\n{name}\n---\nx\n")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(course_with_a_block_page(), file=str(page_file))
+  assert exit_info.value.code == 1
+  assert "block editor" in caplog.text
+
+@responses.activate
+def test_a_block_editor_page_is_not_opened_in_the_editor(monkeypatch, capsys):
+  monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+  monkeypatch.setattr("canvaslms.cli.utils.edit_text", None)
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(course_with_a_block_page())
+  assert exit_info.value.code == 1
+  assert "block editor" in capsys.readouterr().err
+
+@responses.activate
+def test_viewing_a_block_editor_page_warns(capsys, caplog):
+  assert "title: Notes" in exported(capsys, course_with_a_block_page())
+  assert "block editor" in caplog.text
+
+@responses.activate
+@pytest.mark.parametrize("html", [False, True])
+def test_an_exported_page_has_no_mistake(capsys, caplog, html):
+  course, _ = course_with_pages(page_json("notes", "Notes"))
+  attributes, _ = canvaslms.cli.content.parse_yaml_front_matter(
+      exported(capsys, course, html=html))
+  assert page_errors(attributes) == []
+  assert caplog.records == []
 @
 
 \subsection{Updating pages with new content}
@@ -672,13 +836,8 @@ def listed_pages(course):
 
 <<update or create page by regex>>=
 regex_pattern = attributes['regex']
-course_list = canvaslms.cli.courses.process_course_option(
-    canvas, args)
-if not course_list:
-  canvaslms.cli.err(
-      1, "No courses found matching criteria")
-
-course = course_list[0]
+course = canvaslms.cli.content.one_course(
+    canvaslms.cli.courses.process_course_option(canvas, args))
 
 try:
   matched_page = canvaslms.cli.content.match_after_refresh(
@@ -710,6 +869,9 @@ rather than where the body was converted: the conversion happens once
 per file, the resolution once per course written to
 (\cref{sec:content-links}).
 <<update existing page>>=
+if block_editor_problem(full_page):
+  canvaslms.cli.err(1, block_editor_problem(full_page))
+
 update_data = {
   'wiki_page': {
     'title': attributes.get('title', full_page.title),
@@ -896,19 +1058,16 @@ When no [[regex]] is specified in the YAML but a [[title]] is present, we use
 [[match_item_by_name]] from the content module for exact title matching. This
 prevents the catastrophic scenario where the default [[-p '.*']] pattern matches
 all pages in the course and overwrites them all with the file content.
+For the same reason [[-c]] must match only one course
+(\cref{sec:one-course}).
 
 If exactly one page matches, we update it. If none match and [[--create]] is
 specified, we create a new page. If multiple pages share the same title, the
 exception tells the user to add a [[regex]] field to disambiguate.
 <<update or create page by title>>=
 title = attributes['title']
-course_list = canvaslms.cli.courses.process_course_option(
-    canvas, args)
-if not course_list:
-  canvaslms.cli.err(
-      1, "No courses found matching criteria")
-
-course = course_list[0]
+course = canvaslms.cli.content.one_course(
+    canvaslms.cli.courses.process_course_option(canvas, args))
 
 try:
   matched_page = canvaslms.cli.content.match_after_refresh(
@@ -1047,21 +1206,6 @@ if 'modules' in final_attrs:
   canvaslms.cli.modules.print_module_changes(added, removed, moved, required)
 @
 
-When the user's edited front matter has a malformed [[modules]] list we
-report it and skip the page, leaving its content untouched, for the same
-reason as in the file-based path.
-<<reject invalid module specs before editing page>>=
-if 'modules' in final_attrs:
-  spec_errors = canvaslms.cli.modules.validate_module_specs(
-      final_attrs['modules'])
-  if spec_errors:
-    for error in spec_errors:
-      print(f"Invalid modules for page '{full_page.title}': {error}",
-            file=sys.stderr)
-    skipped_count += 1
-    continue
-@
-
 \subsection{Interactive editing}
 
 When no [[-f]] is given, we enter interactive mode. This involves:
@@ -1083,12 +1227,9 @@ pages with a regex and then review each one before committing changes.
 
 First we fetch the matching pages. We use [[process_page_option]] which handles
 the course and page filtering.
+If there are none, its [[EmptyListError]] ends the command with an error.
 <<get pages for interactive editing>>=
-try:
-  page_list = process_page_option(canvas, args)
-except canvaslms.cli.EmptyListError as e:
-  print(f"Error: {e}", file=sys.stderr)
-  return
+page_list = process_page_option(canvas, args)
 @
 
 Before starting the edit loop, we show the user what will be edited and ask for
@@ -1119,16 +1260,28 @@ content (the list only has basic info), then:
 \item Show preview and enter accept/edit/discard loop
 \item On accept, update the page in Canvas
 \end{enumerate}
+A page that cannot be edited must not stop the user from editing the others.
+We count those pages by themselves, apart from the ones that the user chose to
+skip, since they make the command fail in the end.
 <<edit each page interactively>>=
 updated_count = 0
 skipped_count = 0
+failed_count = 0
 
 for page in page_list:
-  # Fetch full page content (list only has basic info)
-  full_page = get_full_page(page.course, page.url)
-
   course_code = page.course.course_code if hasattr(page, 'course') else "?"
-  print(f"\nEditing: {course_code}: {full_page.title}", file=sys.stderr)
+  print(f"\nEditing: {course_code}: {page.title}", file=sys.stderr)
+
+  # Fetch full page content (list only has basic info)
+  try:
+    full_page = get_full_page(page.course, page.url)
+    problem = block_editor_problem(full_page)
+  except canvasapi.exceptions.CanvasException as e:
+    problem = f"Cannot read page '{page.title}': {e}"
+  if problem:
+    print(problem, file=sys.stderr)
+    failed_count += 1
+    continue
 
   <<render current page content>>
   <<open editor with page content>>
@@ -1163,7 +1316,7 @@ result = canvaslms.cli.content.get_content_from_editor(
     current_attrs,
     content_attr='body',
     extra_attributes={'modules': page_modules},
-    html_mode=args.html)
+    html_mode=args.html, check=page_errors)
 if result is None:
   print("Editor cancelled. Skipping this page.", file=sys.stderr)
   skipped_count += 1
@@ -1181,7 +1334,7 @@ title = attributes.get('title', full_page.title)
 result = canvaslms.cli.content.interactive_confirm_and_edit(
     title, body_content, attributes,
     canvaslms.cli.content.PAGE_SCHEMA, "Page",
-    content_attr='body', require_content=False)
+    content_attr='body', require_content=False, check=page_errors)
 
 if result is None:
   print("Discarded changes for this page.", file=sys.stderr)
@@ -1194,11 +1347,9 @@ final_attrs, final_content = result
 
 When the user accepts, we convert the Markdown to HTML (unless [[--html]] is
 specified, in which case the content is already HTML) and update the page.
-As in the file-based path, the [[modules]] list is checked before the page is
-written; the interactive editor validates the schema attributes for us but
-knows nothing about module specs.
+The front matter was checked with [[page_errors]] when the user left the
+editor, so a mistake in it could be corrected there.
 <<update single page from interactive edit>>=
-<<reject invalid module specs before editing page>>
 if args.html:
   html_content = final_content
 else:
@@ -1228,8 +1379,7 @@ try:
   updated_count += 1
 except Exception as e:
   logger.error(f"Error updating page '{full_page.title}': {e}")
-  print(f"Error updating page '{full_page.title}': {e}", file=sys.stderr)
-  skipped_count += 1
+  failed_count += 1
 @
 
 Finally, we report a summary of what was done.
@@ -1237,6 +1387,75 @@ Finally, we report a summary of what was done.
 print(f"\nDone. Updated {updated_count}/{len(page_list)} page(s).", file=sys.stderr)
 if skipped_count > 0:
   print(f"Skipped {skipped_count} page(s).", file=sys.stderr)
+if failed_count > 0:
+  canvaslms.cli.err(1, f"{failed_count} page(s) could not be updated")
+@
+
+Let's verify that a page that Canvas refuses to update, or does not show, is
+a failure, but one that does not stop the edits of the others.
+A page the user discards is not a failure, and no match is an error.
+<<test functions>>=
+def edit_two_pages(monkeypatch, *answers):
+  """Edit the pages Notes and Plan; return the mock that updates Plan.
+
+  Canvas refuses to update Notes. The editor changes nothing.
+  """
+  course, _ = course_with_pages(page_json("notes", "Notes"),
+                                page_json("plan", "Plan", 2))
+  responses.get(f"{API}/courses/1/modules", json=[])
+  responses.put(f"{API}/courses/1/pages/notes", status=400, json={})
+  updated = responses.put(f"{API}/courses/1/pages/plan",
+                          json=page_json("plan", "Plan", 2))
+  monkeypatch.setattr("canvaslms.cli.utils.edit_text",
+                      lambda text, suffix=".txt": text)
+  replies = iter(answers)
+  monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+  run_edit(course)
+  return updated
+
+@responses.activate
+def test_a_refused_page_fails_after_the_others(monkeypatch, caplog):
+  with pytest.raises(SystemExit) as exit_info:
+    edit_two_pages(monkeypatch, "y", "a", "a")
+  assert exit_info.value.code == 1
+  assert "1 page(s) could not be updated" in caplog.text
+  assert responses.calls[-1].request.url == f"{API}/courses/1/pages/plan"
+  assert responses.calls[-1].request.method == "PUT"
+
+@responses.activate
+def test_a_discarded_page_is_no_failure(monkeypatch):
+  assert edit_two_pages(monkeypatch, "y", "d", "a").call_count == 1
+
+@responses.activate
+def test_a_page_canvas_does_not_show_fails_after_the_others(monkeypatch):
+  course, _ = course_with_pages(page_json("notes", "Notes"),
+                                page_json("plan", "Plan", 2))
+  del course.page_cache["notes"]
+  responses.replace("GET", f"{API}/courses/1/pages/notes", status=404,
+                    json={})
+  pages = [canvasapi.page.Page(course._requester, {
+      **page_json(url, url), "course_id": 1}) for url in ("notes", "plan")]
+  for page in pages:
+    page.course = course
+  responses.get(f"{API}/courses/1/modules", json=[])
+  updated = responses.put(f"{API}/courses/1/pages/plan",
+                          json=page_json("plan", "Plan", 2))
+  monkeypatch.setattr("canvaslms.cli.utils.edit_text",
+                      lambda text, suffix=".txt": text)
+  replies = iter(["y", "a"])
+  monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+  with patch("canvaslms.cli.pages.process_page_option", return_value=pages), \
+       pytest.raises(SystemExit) as exit_info:
+    run_edit(course)
+  assert exit_info.value.code == 1
+  assert updated.call_count == 1
+
+@responses.activate
+def test_editing_no_page_is_an_error():
+  course, _ = course_with_pages(page_json("notes", "Notes"))
+  course.page_all_fetched = datetime.now()
+  with pytest.raises(canvaslms.cli.EmptyListError):
+    run_edit(course, page="^Plan$")
 @
 
 Let's verify that \enquote{Edit again} takes an edit that leaves the page
