@@ -3038,7 +3038,8 @@ The semantics are:
 \begin{description}
 \item[Empty list] Remove the item from all modules
 \item[Non-empty list] The item should be in exactly those modules matching
-  at least one pattern---add to matching modules, remove from non-matching
+  at least one pattern---add to matching modules, remove from non-matching;
+  if it cannot be put in all it should be in, it is not removed from any
 \item[Spec with a position] Additionally, the item should sit at that
   position in each module the spec matches---created there if new, moved
   there if present elsewhere
@@ -3068,7 +3069,8 @@ def update_item_modules(course, item_type, item_id, module_specs):
   Returns:
       Tuple of (added, removed, moved, required) as lists of module names;
       `required` lists the modules where the item's completion requirement
-      was set or removed.
+      was set or removed. What could not be done is reported through
+      canvaslms.cli.fail.
 
   Raises:
       ValueError: if module_specs is malformed.
@@ -3112,24 +3114,38 @@ an earlier one, which gives the \enquote{last one wins} rule, and a spec
 without a position (or requirement) leaves no entry, which is how
 \enquote{absent means don't touch} falls out.
 
-A pattern that matches no module is not an error here: the item is simply not
-put anywhere for it.
-That makes a stale listing easy to overlook, since a module made in the web
-interface a moment ago is silently left out.
+A pattern that matches no module may only mean that our listing is stale.
 So if any pattern matches nothing we first look at the course's module
 listing in Canvas once more (\cref{sec:refresh-on-miss}).
 That is one question for all the patterns, so that several patterns without
 a module cost one listing, also when the refresh fails.
+
+If the module still is not there, we say so.
+We used to call that no error and keep quiet, reasoning that the item is
+simply not put anywhere for the pattern.
+But nobody writes a pattern to have nothing happen: either it is misspelled, or
+the module is not made yet, or it has been renamed, and in each case the author
+believes that students find the item in a module where it is not.
+It is a warning and not a failure, since a course is set up from its files in
+any order, and a file may well be pushed before its module exists
+(\cref{sec:links-syntax} has the same case for links).
 <<find modules matching regex patterns>>=
-def every_pattern_has_a_module():
+def patterns_without_module():
   names = [(module.name, str(module.id))
            for module in map(canvaslms.cli.utils.ensure_module_attrs,
                              course.get_modules())]
-  return [True] if all(
-    any(re.search(pattern, name) or re.search(pattern, module_id)
-        for name, module_id in names)
-    for pattern, _, _ in module_specs) else []
-list(retry_after_miss(every_pattern_has_a_module, [(course, "module")]))
+  return [pattern for pattern in dict.fromkeys(p for p, _, _ in module_specs)
+          if not any(re.search(pattern, name) or re.search(pattern, module_id)
+                     for name, module_id in names)]
+list(retry_after_miss(lambda: [] if patterns_without_module() else [True],
+                      [(course, "module")]))
+unmatched = patterns_without_module()
+if unmatched:
+  canvaslms.cli.warn(
+    f"No module in {course.course_code} matches "
+    + ", ".join(repr(pattern) for pattern in unmatched)
+    + f", so the {item_type.lower()} is in no module for that")
+
 all_modules = [
     canvaslms.cli.utils.ensure_module_attrs(module)
     for module in course.get_modules()
@@ -3154,6 +3170,25 @@ where, with which requirement?) and the desired state (does the module match
 a spec, and with which position and requirement?).
 Then we add, remove, move or re-require as needed.
 
+The order is a matter of what is left when something goes wrong halfway.
+\begin{enumerate}
+\item We read all the modules before we change any.
+  If one of them cannot be read we do not know the current state
+  (\cref{sec:module-items-error}), and change nothing.
+\item We place the item where it should be, before we remove it from anywhere.
+\item We remove it from the other modules, but only if the item is now in every
+  module the user asked for.
+\end{enumerate}
+Suppose that a page is to go from Week~1 to Week~2.
+We used to take the modules in the order of the course, so the page left Week~1
+first; when Canvas then refused to add it to Week~2 it was in no module at all,
+and students could not find it.
+The same happens without any refusal when the file says [[^Wek 2$]]: the
+pattern has no module, so there is only the removal to do.
+Now the page stays in Week~1 in both cases, and the user is told.
+A page in one module too many is seen and easily put right, and the next push
+does it.
+
 A page brings the question of \cref{sec:page-url-resolution}---which
 page is this slug, really?---and [[item_matcher]] settles it when it is
 called, so we call it once, before the loop.
@@ -3171,21 +3206,30 @@ removed = []
 moved = []
 required = []
 
-matches = item_matcher(course, item_type, item_id)
-for module in all_modules:
-  <<find current module item if present>>
-  should_be_in = module.id in matching_module_ids
-  desired_position = desired_positions.get(module.id)
-  desired_requirement = desired_requirements.get(module.id)
-  <<add or remove item from module as needed>>
+kind = item_type.lower()
+<<find the current item of each module>>
+<<add the item to the modules that lack it>>
+<<move or re-require the item in the modules that have it>>
+<<remove the item from the other modules>>
 @
 
 We search the module's items to find if our item is currently present.
 What counts as \enquote{the same item} cannot mean one thing when we list an
 item's modules and another when we change them, so the test is the one of
 \cref{sec:item-matcher}.
-<<find current module item if present>>=
-current_item = find_module_item(module, matches)
+
+The error is reported here rather than raised.
+Our callers have written the page or the assignment by now, some of them are in
+the middle of a loop over several, and to all of them the modules are the last
+step: they have nothing better to do than to go on with the next.
+<<find the current item of each module>>=
+try:
+  matches = item_matcher(course, item_type, item_id)
+  current_items = {module.id: find_module_item(module, matches)
+                   for module in all_modules}
+except ModuleItemsError as e:
+  canvaslms.cli.fail(f"{e}. The modules of the {kind} are left as they were")
+  return added, removed, moved, required
 @
 
 Let's verify the duplicate this recognition exists to prevent.
@@ -3319,65 +3363,179 @@ def set_item_requirement(module, item, requirement):
   invalidate_module_items(module)
 @
 
-Finally, we add, remove, move or re-require based on comparing current vs
+Finally, we add, move, re-require or remove based on comparing current vs
 desired state.
 When adding, we use [[create_module_item]] with the appropriate type and ID,
 and with the position and the completion requirement when the user gave
 them: Canvas accepts both on creation, which saves extra requests and avoids
 the item briefly appearing at the end or without its requirement.
-When removing, we call [[delete()]] on the module item object.
-When the item is already present we move it only if it is not at the asked
-position, and set the requirement only if it differs, so that pushing an
-unchanged file is a no-op in Canvas as well as in our output.
 Every mutation invalidates the module's cached items afterwards.
-<<add or remove item from module as needed>>=
-if should_be_in and current_item is None:
-  # Add to module
-  try:
-    if item_type == 'Page':
-      new_item = {'type': 'Page', 'page_url': item_id}
-    else:
-      new_item = {'type': item_type, 'content_id': item_id}
-    if desired_position is not None:
-      new_item['position'] = desired_position
-    if desired_requirement is not None and desired_requirement['type'] != 'none':
-      new_item['completion_requirement'] = desired_requirement
+
+Each of these requests can be refused, by a locked course or a teaching
+assistant's missing permission for instance.
+All four refusals used to be skipped in silence, and the command said that the
+page was updated.
+Now each is reported, with Canvas's reason, and the rest is still done
+(\cref{sec:fail-and-go-on}).
+<<add the item to the modules that lack it>>=
+lacking = [module for module in all_modules
+           if module.id in matching_module_ids
+           and current_items[module.id] is None]
+for module in lacking:
+  if item_type == 'Page':
+    new_item = {'type': 'Page', 'page_url': item_id}
+  else:
+    new_item = {'type': item_type, 'content_id': item_id}
+  if module.id in desired_positions:
+    new_item['position'] = desired_positions[module.id]
+  requirement = desired_requirements.get(module.id, {'type': 'none'})
+  if requirement['type'] != 'none':
+    new_item['completion_requirement'] = requirement
+  with canvaslms.cli.or_fail(f"add the {kind} to module '{module.name}'"):
     module.create_module_item(new_item)
     invalidate_module_items(module)
     added.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't add
-elif not should_be_in and current_item is not None:
-  # Remove from module
-  try:
-    current_item.delete()
+@
+
+When the item is already present we move it only if it is not at the asked
+position, and set the requirement only if it differs, so that pushing an
+unchanged file is a no-op in Canvas as well as in our output.
+<<move or re-require the item in the modules that have it>>=
+for module in all_modules:
+  item = current_items[module.id]
+  if module.id not in matching_module_ids or item is None:
+    continue
+  position = desired_positions.get(module.id, item.position)
+  if item.position != position:
+    with canvaslms.cli.or_fail(
+        f"move the {kind} in module '{module.name}'"):
+      move_module_item(module, item, position)
+      moved.append(module.name)
+  requirement = desired_requirements.get(module.id)
+  if (requirement is not None and not
+      requirement_matches(item.completion_requirement, requirement)):
+    with canvaslms.cli.or_fail("set the completion requirement of the "
+                               f"{kind} in module '{module.name}'"):
+      set_item_requirement(module, item, requirement)
+      required.append(module.name)
+@
+
+When removing, we call [[delete()]] on the module item object.
+An item we keep because it is not where it should be is a removal the user
+asked for and did not get, so it is a failure, also when all that went wrong is
+a pattern without a module.
+<<remove the item from the other modules>>=
+all_placed = not unmatched and len(added) == len(lacking)
+for module in all_modules:
+  item = current_items[module.id]
+  if module.id in matching_module_ids or item is None:
+    continue
+  if not all_placed:
+    canvaslms.cli.fail(f"Kept the {kind} in module '{module.name}', since it "
+                       "is not in all the modules it should be in instead")
+    continue
+  with canvaslms.cli.or_fail(
+      f"remove the {kind} from module '{module.name}'"):
+    item.delete()
     invalidate_module_items(module)
     removed.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't remove
-elif should_be_in:
-  <<move item to desired position>>
-  <<set completion requirement if asked>>
 @
 
-<<move item to desired position>>=
-if desired_position is not None and current_item.position != desired_position:
-  try:
-    move_module_item(module, current_item, desired_position)
-    moved.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't move
-@
+Let's verify what is left in Canvas when a page is to go from one module to
+another and something goes wrong.
+The course is a real one, and [[responses]] plays a Canvas that refuses what
+the test says.
+We look at the requests that change something, in the order they are sent.
+<<test functions>>=
+def course_with_page_in_week_1(**refused):
+  """Serve modules Week 1, with the page intro, and Week 2; return the course.
 
-<<set completion requirement if asked>>=
-if (desired_requirement is not None
-    and not requirement_matches(current_item.completion_requirement,
-                                desired_requirement)):
-  try:
-    set_item_requirement(module, current_item, desired_requirement)
-    required.append(module.name)
-  except Exception:
-    pass  # Silently skip if we can't set the requirement
+  `refused` maps `post`, `delete`, `put` or `get`, a request about the items,
+  to the status it is refused with; what is read is the items of Week 2.
+  """
+  url = f"{API}/courses/1/modules"
+  responses.get(url, json=[module_json(11, "Week 1"),
+                           module_json(12, "Week 2")])
+  page = item_json(5, "Intro", "Page", page_url="intro", module_id=11)
+  responses.get(f"{url}/11/items", json=[page])
+  responses.get(f"{url}/12/items", json=[], status=refused.get("get", 200))
+  responses.post(f"{url}/12/items", json=page,
+                 status=refused.get("post", 200))
+  for method in ("put", "delete"):
+    getattr(responses, method)(f"{url}/11/items/5", json=page,
+                               status=refused.get(method, 200))
+  responses.get(f"{API}/courses/1/pages/intro",
+                json={"url": "intro", "title": "Intro"})
+  return Course(Canvas(SERVER, "token")._Canvas__requester,
+                {"id": 1, "name": "Course", "course_code": "CODE"})
+
+def changes_sent():
+  """Return the method and module of each request that changes an item."""
+  return [(call.request.method, call.request.url.split("/")[8])
+          for call in responses.calls if call.request.method != "GET"]
+
+@pytest.fixture
+def failures(monkeypatch):
+  """What was reported with canvaslms.cli.fail during the test."""
+  monkeypatch.setattr(canvaslms.cli, "failures", [])
+  return canvaslms.cli.failures
+
+@responses.activate
+def test_an_item_is_added_before_it_is_removed(failures):
+  course = course_with_page_in_week_1()
+  assert update_item_modules(course, 'Page', "intro", ["^Week 2$"]) == (
+    ["Week 2"], ["Week 1"], [], [])
+  assert changes_sent() == [("POST", "12"), ("DELETE", "11")]
+  assert failures == []
+
+@responses.activate
+def test_an_item_that_cannot_be_added_stays_where_it_was(failures):
+  course = course_with_page_in_week_1(post=403)
+  assert update_item_modules(course, 'Page', "intro", ["^Week 2$"]) == (
+    [], [], [], [])
+  assert changes_sent() == [("POST", "12")]
+  assert "add the page to module 'Week 2'" in failures[0]
+  assert "Kept the page in module 'Week 1'" in failures[1]
+
+@responses.activate
+def test_a_pattern_without_module_removes_nothing(failures, caplog):
+  course = course_with_page_in_week_1()
+  assert update_item_modules(course, 'Page', "intro", ["^Wek 2$"]) == (
+    [], [], [], [])
+  assert changes_sent() == []
+  assert "No module in CODE matches '^Wek 2$'" in caplog.text
+  assert len(failures) == 1 and "Kept the page" in failures[0]
+
+@responses.activate
+def test_a_pattern_without_module_is_a_warning_when_nothing_is_kept(
+    failures, caplog):
+  course = course_with_page_in_week_1()
+  update_item_modules(course, 'Page', "intro", ["^Week 1$", "^Week 3$"])
+  assert caplog.text.count("No module in CODE matches '^Week 3$'") == 1
+  assert "^Week 1$" not in caplog.text
+  assert failures == [] and changes_sent() == []
+
+@responses.activate
+def test_nothing_changes_when_a_module_cannot_be_read(failures):
+  course = course_with_page_in_week_1(get=403)
+  assert update_item_modules(course, 'Page', "intro", ["^Week 2$"]) == (
+    [], [], [], [])
+  assert changes_sent() == []
+  assert len(failures) == 1 and "items of module 'Week 2'" in failures[0]
+
+@responses.activate
+@pytest.mark.parametrize("refused, specs, message", [
+  ("delete", [], "remove the page from module 'Week 1'"),
+  ("put", [{"module": "^Week 1$", "position": 2}],
+   "move the page in module 'Week 1'"),
+  ("put", [{"module": "^Week 1$", "completion_requirement": "must_view"}],
+   "set the completion requirement of the page in module 'Week 1'"),
+])
+def test_each_refused_change_is_a_failure(failures, refused, specs, message):
+  course = course_with_page_in_week_1(**{refused: 403})
+  assert update_item_modules(course, 'Page', "intro", specs) == (
+    [], [], [], [])
+  assert len(failures) == 1 and message in failures[0]
 @
 
 Let's verify the position handling: a new item is created at the requested
