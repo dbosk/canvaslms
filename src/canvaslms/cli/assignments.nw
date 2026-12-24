@@ -2363,9 +2363,31 @@ This mode is script-friendly and does not require user interaction.
 <<update assignment with new content>>
 @
 
-We read the file using the content module's infrastructure, then validate the
-attributes against the assignment schema. The body content may be Markdown
-(default) or HTML (when [[--html]] is specified).
+We read the file using the content module's infrastructure, then check what
+its front matter says. The body content may be Markdown (default) or HTML (when
+[[--html]] is specified).
+
+The interactive path has to refuse the same mistakes as this one, so the
+check is a function.
+Some fields of the Assignments API are left out of the schema on purpose
+(\cref{sec:content-schemas}).
+A file that has them all the same is told that they do nothing.
+<<constants>>=
+ASSIGNMENT_WEB_SETTINGS = ('submission_types', 'allowed_extensions',
+                           'group_category_id',
+                           'grade_group_students_individually',
+                           'anonymous_grading')
+<<functions>>=
+def assignment_errors(attributes):
+  """Return what is wrong with the front matter of an assignment.
+
+  The modules and the rubric have checks of their own.
+  """
+  return canvaslms.cli.content.attribute_errors(
+      attributes, canvaslms.cli.content.ASSIGNMENT_SCHEMA, 'description',
+      'assignments.html', extra_keys=('modules',),
+      not_written=ASSIGNMENT_WEB_SETTINGS)
+@
 
 The [[modules]] list is not part of the schema, so we validate it separately
 with [[validate_module_specs]] (\cref{sec:module-positions}) and fold its
@@ -2383,8 +2405,7 @@ except FileNotFoundError:
 except Exception as e:
   canvaslms.cli.err(1, f"Error reading file: {e}")
 
-errors = canvaslms.cli.content.validate_attributes(
-    attributes, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
+errors = assignment_errors(attributes)
 if 'modules' in attributes:
   errors += modules.validate_module_specs(attributes['modules'])
 errors += rubrics.validate_rubric(attributes)
@@ -2392,6 +2413,58 @@ if errors:
   for error in errors:
     logger.error(f"Validation error: {error}")
   canvaslms.cli.err(1, "File validation failed")
+@
+
+Let's verify that neither a file nor the editor can get a mistake past the
+check, and that a field we do not write is only a warning.
+The helper that edits a file is defined in
+\cref{sec:assignment-attributes-to-params}, and the server that plays Canvas
+for the editor is that of \cref{sec:rubric-server}.
+<<test functions>>=
+@pytest.mark.parametrize("mistake", [
+    "publishd: false", "due_date: 2026-12-01", "due_at: next Fridy",
+    "grading_standard_id: 77", "description: Text"])
+def test_a_file_with_a_mistake_writes_nothing(tmp_path, caplog, mistake):
+  with patch("canvasapi.assignment.Assignment.edit") as edit, \
+       pytest.raises(SystemExit) as exit_info:
+    edit_assignment_from_file(tmp_path, f"name: Lab\n{mistake}\n")
+  assert exit_info.value.code == 1
+  assert mistake.split(":")[0] in caplog.text
+  edit.assert_not_called()
+
+def test_a_field_set_on_the_web_is_named_and_the_rest_written(
+    tmp_path, caplog):
+  sent = edit_assignment_from_file(
+      tmp_path, "name: Lab\nsubmission_types: [on_paper]\n"
+                "allowed_extensions: [pdf]\npoints_possible: 2\n")
+  assert "submission_types" in caplog.text
+  assert "allowed_extensions" in caplog.text
+  assert sent["assignment[points_possible]"] == 2
+  assert "assignment[submission_types]" not in sent
+
+def test_a_mistake_in_the_editor_can_be_corrected(rubric_server,
+                                                  monkeypatch):
+  number = rubric_server.add_assignment("Lab")
+  texts = iter(["---\nname: Lab\npublishd: false\n---\nText\n",
+                "---\nname: Exam\npublished: false\n---\nText\n"])
+  monkeypatch.setattr("canvaslms.cli.utils.edit_text",
+                      lambda text, suffix=".txt": next(texts))
+  answers = iter(["y", "e", "a"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert rubric_server.assignments[number]["name"] == "Exam"
+
+@pytest.mark.parametrize("html", [False, True])
+def test_an_exported_assignment_has_no_mistake(capsys, caplog, html):
+  out = view_output(capsys, {"due_at": "2026-12-01T10:00:00Z",
+                             "published": True, "peer_reviews": False}, html)
+  attributes, _ = canvaslms.cli.content.parse_yaml_front_matter(out)
+  assert assignment_errors(attributes) == []
+  assert caplog.records == []
+
+@pytest.fixture(autouse=True)
+def nothing_is_warned_yet():
+  canvaslms.cli.content.WARNED.clear()
 @
 
 \subsection{Updating assignment with new content}
@@ -3391,7 +3464,7 @@ result = canvaslms.cli.content.get_content_from_editor(
                       'rubric_settings': assignment_rubric_settings,
                       'assignment_group': assignment_group,
                       'grading_standard': grading_standard},
-    html_mode=args.html)
+    html_mode=args.html, check=assignment_errors)
 if result is None:
   print("Editor cancelled. Skipping this assignment.", file=sys.stderr)
   skipped_count += 1
@@ -3416,7 +3489,8 @@ while True:
   result = canvaslms.cli.content.interactive_confirm_and_edit(
       title, body_content, attributes,
       canvaslms.cli.content.ASSIGNMENT_SCHEMA, "Assignment",
-      content_attr='description', require_content=False)
+      content_attr='description', require_content=False,
+      check=assignment_errors)
   if result is None:
     break
   attributes, body_content = final_attrs, final_content = result
@@ -3505,9 +3579,10 @@ def test_editor_round_trip_keeps_an_equally_named_scheme():
   assignment.course = course
 
   def save_unchanged(schema, attrs, content_attr, extra_attributes,
-                     html_mode):
+                     html_mode, check):
     shown = {**attrs, **extra_attributes}
-    del shown['modules']
+    del shown['modules'], shown['description']
+    assert check(shown) == []
     return shown, ''
 
   parser = argparse.ArgumentParser()

@@ -75,8 +75,9 @@ Examples:
 \item [[2024-12-25T08:00:00Z]]: December 25, 2024 at 8:00 AM UTC
 \end{itemize}
 
-If the title is not provided in the YAML front matter or command line, you will
-be prompted to return to the editor rather than losing your work.
+If the title is not provided in the YAML front matter or command line, or if
+something else in the front matter is wrong, you will be prompted to return to
+the editor rather than losing your work.
 
 \subsection{File-based workflow with [[-f]]}
 
@@ -165,12 +166,74 @@ placed after the code they verify.
 """Tests for the discussions command."""
 import argparse
 import re
+from unittest.mock import patch
+from urllib.parse import parse_qs
 
 import pytest
+import responses
+from canvasapi import Canvas
+from canvasapi.course import Course
 
+import canvaslms.hacks.canvasapi
 from canvaslms.cli.discussions import *
 
 <<test functions>>
+@
+
+The tests of [[announce]] and [[edit]] run the whole command, on courses that
+are real [[canvasapi]] objects and whose requests [[responses]] answers.
+It refuses requests it was not told about, so an announcement posted by
+mistake fails the test.
+Only the selection of courses, the editor and the prompt are replaced.
+<<test functions>>=
+SERVER = "https://canvas.example.invalid"
+API = f"{SERVER}/api/v1"
+
+def courses_named(*codes):
+  """Return a course for each course code, with ID 1 and up."""
+  requester = Canvas(SERVER, "token")._Canvas__requester
+  return [Course(requester, {"id": number, "course_code": code, "name": code})
+          for number, code in enumerate(codes, start=1)]
+
+def run(courses, *arguments, texts=(), answers=(), monkeypatch=None):
+  """Run `discussions` with `arguments`; return what the editor showed."""
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  args = parser.parse_args(["discussions", *arguments, "-c", "SBX",
+                            "--no-link-translation"])
+  shown = []
+  if monkeypatch:
+    texts, answers = iter(texts), iter(answers)
+    def editor(text, suffix=".txt"):
+      shown.append(text)
+      saved = next(texts)
+      return saved(text) if callable(saved) else saved
+    monkeypatch.setattr("canvaslms.cli.utils.edit_text", editor)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+  with patch("canvaslms.cli.courses.filter_courses", return_value=courses):
+    args.func({}, None, args)
+  return shown
+
+def text_file(tmp_path, front_matter, body="Text"):
+  """Return the path of a file with `front_matter` and `body`."""
+  path = tmp_path / "announcement.md"
+  path.write_text(f"---\n{front_matter}\n---\n{body}\n")
+  return str(path)
+
+def topic(number=5, title="Exam", **fields):
+  """Return an announcement as Canvas sends it."""
+  return {"id": number, "title": title, "message": "<p>Old</p>",
+          "published": True, "delayed_post_at": None, "lock_at": None,
+          "created_at": "2026-12-01T08:00:00Z", **fields}
+
+def form_of(call):
+  """Return the form fields of the request of `call`, one value each."""
+  return {key: values[0] for key, values in parse_qs(
+      call.request.body, keep_blank_values=True).items()}
+
+@pytest.fixture(autouse=True)
+def nothing_is_warned_yet():
+  canvaslms.cli.content.WARNED.clear()
 @
 
 
@@ -303,6 +366,46 @@ loop, and the options are the ones every writing command has
 canvaslms.cli.links.add_link_options(announce_parser, push=True)
 @
 
+\section{Checking the front matter}
+
+An announcement cannot be taken back, since students may have read it as soon
+as it is posted.
+So what the front matter says is checked before the first course gets it, with
+the function that all files with front matter share
+(\cref{sec:content-schemas}).
+Among other things that takes a [[delayed_post_at]] that cannot be read, or
+that is misspelt, for the mistake it is.
+We used to warn about it and leave the date out, and the announcement was
+posted at once.
+<<functions>>=
+def announcement_errors(attributes):
+  """Return what is wrong with the front matter of an announcement."""
+  return canvaslms.cli.content.attribute_errors(
+      attributes, canvaslms.cli.content.ANNOUNCEMENT_SCHEMA, 'message',
+      'discussion_topics.html')
+
+def read_announcement(path, title=None):
+  """Return the attributes and body of the announcement in the file `path`.
+
+  `title` is used if the file has none. Exits with an error if the file
+  cannot be read or has mistakes in its front matter.
+  """
+  try:
+    attributes, body = canvaslms.cli.content.read_content_from_file(path)
+  except FileNotFoundError:
+    canvaslms.cli.err(1, f"File not found: {path}")
+  except Exception as e:
+    canvaslms.cli.err(1, f"Error reading file: {e}")
+  if title and not attributes.get('title'):
+    attributes['title'] = title
+  errors = announcement_errors(attributes)
+  if errors:
+    for error in errors:
+      logger.error(f"Validation error: {error}")
+    canvaslms.cli.err(1, "File validation failed")
+  return attributes, body
+@
+
 \section{The announce command function}
 
 The main function that processes the announce command. It supports three modes:
@@ -338,16 +441,16 @@ def announce_command(config, canvas, args):
 
 When [[-f]] is given, we read from the file and post directly without preview.
 This is script-friendly and does not require user interaction.
+The title can come from the file or from the command line.
+A file with an [[id]] is about an announcement that exists already, but
+[[announce]] posts a new one, which the user should know.
 <<announce from file>>=
-try:
-  attributes, message = canvaslms.cli.content.read_content_from_file(args.file)
-except FileNotFoundError:
-  canvaslms.cli.err(1, f"File not found: {args.file}")
-except Exception as e:
-  canvaslms.cli.err(1, f"Error reading file: {e}")
-title = attributes.get('title', args.title)
-if not title:
-  canvaslms.cli.err(1, "Title is required. Set it in YAML front matter or provide as argument.")
+attributes, message = read_announcement(args.file, args.title)
+title = attributes['title']
+if attributes.get('id'):
+  canvaslms.cli.warn(f"the id {attributes['id']} has no effect, this posts a "
+                     f"new announcement; to change that one, use "
+                     f"'discussions edit'")
 @
 
 \subsection{Inline message announcements}
@@ -370,49 +473,21 @@ the user's editor with a template, then shows a preview and confirmation loop.
 initial_attrs = {'title': args.title} if args.title else None
 result = canvaslms.cli.content.get_content_from_editor(
   canvaslms.cli.content.ANNOUNCEMENT_SCHEMA, initial_attrs,
-  content_attr='message')
+  content_attr='message', check=announcement_errors)
 if result is None:
   canvaslms.cli.err(1, "Editor cancelled or failed.")
 
 attributes, message = result
-title = attributes.get('title', args.title)
+title = attributes['title']
 
-<<check title and offer editor return>>
 <<show courses and confirm interactively>>
 @
 
-If the title is missing after editing, we offer to return to the editor rather
-than just failing. This gives the user a chance to fix the issue.
-<<check title and offer editor return>>=
-while not title:
-  print("Error: Title is required but not provided.", file=sys.stderr)
-  print("Options:", file=sys.stderr)
-  print("  [e] Return to editor to add title", file=sys.stderr)
-  print("  [d] Discard and cancel", file=sys.stderr)
-
-  try:
-    choice = input("Your choice (e/d): ").strip().lower()
-  except (EOFError, KeyboardInterrupt):
-    print("\nCancelled.", file=sys.stderr)
-    sys.exit(0)
-
-  if choice in ['e', 'edit']:
-    # Pass message in attributes for re-editing
-    edit_attrs = attributes.copy()
-    edit_attrs['message'] = message
-    result = canvaslms.cli.content.get_content_from_editor(
-      canvaslms.cli.content.ANNOUNCEMENT_SCHEMA, edit_attrs,
-      content_attr='message')
-    if result is None:
-      canvaslms.cli.err(1, "Editor cancelled or failed.")
-    attributes, message = result
-    title = attributes.get('title')
-  elif choice in ['d', 'discard', 'cancel']:
-    print("Cancelled.", file=sys.stderr)
-    sys.exit(0)
-  else:
-    print(f"Invalid choice '{choice}'. Please enter 'e' or 'd'.", file=sys.stderr)
-@
+A missing title is one of the mistakes that [[announcement_errors]] finds.
+The editor then opens again on the text as it was saved.
+This command once had a loop of its own for the title, which converted the
+text from HTML a second time, although it was Markdown already, and so ran
+headings and lists together.
 
 In interactive mode, we show which courses will receive the announcement and
 enter the preview/confirmation loop before posting.
@@ -424,7 +499,7 @@ for course in course_list:
 result = canvaslms.cli.content.interactive_confirm_and_edit(
   title, message, attributes,
   canvaslms.cli.content.ANNOUNCEMENT_SCHEMA, "Announcement",
-  content_attr='message')
+  content_attr='message', check=announcement_errors)
 if result is None:
   print("Cancelled.", file=sys.stderr)
   sys.exit(0)
@@ -486,21 +561,7 @@ is in the YAML, we fall back to title-based matching.
 We read the file using the content module's infrastructure and validate the
 attributes.
 <<read and validate announcement content from file>>=
-try:
-  attributes, body_content = canvaslms.cli.content.read_content_from_file(args.file)
-except FileNotFoundError:
-  logger.error(f"File not found: {args.file}")
-  print(f"Error: File not found: {args.file}", file=sys.stderr)
-  return
-except Exception as e:
-  logger.error(f"Error reading file: {e}")
-  print(f"Error reading file: {e}", file=sys.stderr)
-  return
-
-# Validate that at least title is provided (required for announcements)
-if not attributes.get('title'):
-  print("Error: Title is required in YAML front matter", file=sys.stderr)
-  return
+attributes, body_content = read_announcement(args.file)
 @
 
 \subsection{Updating announcements with new content}
@@ -796,7 +857,7 @@ result = canvaslms.cli.content.get_content_from_editor(
     canvaslms.cli.content.ANNOUNCEMENT_SCHEMA,
     current_attrs,
     content_attr='message',
-    html_mode=args.html)
+    html_mode=args.html, check=announcement_errors)
 if result is None:
   print("Editor cancelled. Skipping this announcement.", file=sys.stderr)
   skipped_count += 1
@@ -811,7 +872,7 @@ title = edited_attrs.get('title', announcement.title)
 result = canvaslms.cli.content.interactive_confirm_and_edit(
     title, body_content, edited_attrs,
     canvaslms.cli.content.ANNOUNCEMENT_SCHEMA, "Announcement",
-    content_attr='message')
+    content_attr='message', check=announcement_errors)
 
 if result is None:
   print("Discarded changes.", file=sys.stderr)
@@ -1204,6 +1265,7 @@ Both [[delayed_post_at]] and [[lock_at]] need the same date parsing logic.
 We extract this to a helper function to avoid repetition.
 The [[format_canvas_time()]] function is provided by the [[utils]] module and
 handles conversion of various date formats to Canvas-compatible UTC ISO format.
+A date that cannot be read is an error here too, not a date left out.
 <<functions>>=
 def parse_date_attribute(attributes, attr_name):
   """Parse a date attribute using utils module's format_canvas_time
@@ -1213,19 +1275,78 @@ def parse_date_attribute(attributes, attr_name):
     attr_name: Name of the date attribute to parse
 
   Returns:
-    Canvas-formatted date string, or None if not present or invalid
-  """
-  if attr_name not in attributes:
-    return None
+    Canvas-formatted date string, or None if there is no date
 
-  date_value = attributes[attr_name]
-  if date_value and date_value != 'null':
-    try:
-      return canvaslms.cli.utils.format_canvas_time(date_value)
-    except Exception as e:
-      logger.warning(f"Failed to parse {attr_name} '{date_value}': {e}")
-      return None
-  return None
+  Raises:
+    ValueError: If the date cannot be read
+  """
+  return canvaslms.cli.utils.format_canvas_time(attributes.get(attr_name))
+@
+
+Let's verify that no way to write an announcement takes a file with a
+mistake in it.
+A date that cannot be read is the worst of them, since the announcement was
+then posted at once.
+In the editor the same mistakes can be corrected.
+<<test functions>>=
+MISTAKES = ["delayed_post_at: 1st of Janury", "lock_at: soon",
+            "delayed_post: 2027-01-01", "specific_sections: '12'",
+            "published: flase", "message: Hello"]
+
+@responses.activate
+@pytest.mark.parametrize("arguments", [
+    ["announce"], ["announce", "Exam"], ["edit"]])
+@pytest.mark.parametrize("mistake", MISTAKES)
+def test_a_file_with_a_mistake_writes_nothing(tmp_path, caplog, arguments,
+                                              mistake):
+  file = text_file(tmp_path, f"title: Exam\n{mistake}")
+  with pytest.raises(SystemExit) as exit_info:
+    run(courses_named("SBX1", "SBX2"), *arguments, "-f", file)
+  assert exit_info.value.code == 1
+  assert mistake.split(":")[0] in caplog.text
+  assert len(responses.calls) == 0
+
+@responses.activate
+@pytest.mark.parametrize("mistake", MISTAKES)
+def test_a_mistake_when_announcing_can_be_corrected(monkeypatch, mistake):
+  posted = responses.post(f"{API}/courses/1/discussion_topics", json=topic())
+  wrong = f"---\ntitle: Exam\n{mistake}\n---\nText\n"
+  shown = run(courses_named("SBX1"), "announce", monkeypatch=monkeypatch,
+              texts=[wrong, "---\ntitle: Exam\n---\nText\n"],
+              answers=["e", "a"])
+  assert shown[1] == wrong
+  assert posted.call_count == 1
+
+@responses.activate
+def test_a_forgotten_title_can_be_added_to_the_same_text(monkeypatch):
+  posted = responses.post(f"{API}/courses/1/discussion_topics", json=topic())
+  body = "# Heading\n\n- one\n- two\n\nSome *text* and [a link](/a)\n"
+  shown = run(courses_named("SBX1"), "announce", monkeypatch=monkeypatch,
+              texts=[f"---\ntitle: ''\n---\n{body}",
+                     lambda text: text.replace("title: ''", "title: Exam")],
+              answers=["e", "a"])
+  assert shown[1].endswith(body)
+  assert "<li>one</li>" in form_of(posted.calls[0])["message"]
+
+@responses.activate
+def test_a_readable_date_is_sent_to_every_course(tmp_path, caplog):
+  posted = [responses.post(f"{API}/courses/{number}/discussion_topics",
+                           json=topic()) for number in (1, 2)]
+  run(courses_named("SBX1", "SBX2"), "announce", "-f", text_file(
+      tmp_path, "title: Exam\ndelayed_post_at: 2027-01-01T08:00:00Z\n"
+                "lock_at: null"))
+  for post in posted:
+    form = form_of(post.calls[0])
+    assert form["delayed_post_at"] == "2027-01-01T08:00:00Z"
+    assert "lock_at" not in form
+  assert caplog.records == []
+
+@responses.activate
+def test_an_id_does_not_make_announce_edit(tmp_path, caplog):
+  responses.post(f"{API}/courses/1/discussion_topics", json=topic())
+  run(courses_named("SBX1"), "announce", "-f",
+      text_file(tmp_path, "title: Exam\nid: 5"))
+  assert "discussions edit" in caplog.text
 @
 
 \subsection{Building the announcement parameters}

@@ -78,6 +78,10 @@ We do not add this schema to [[content.nw]] because it is specific to this
 command and unlikely to be reused. The announcement, assignment, and page
 schemas in [[content.nw]] are shared across multiple commands; the syllabus
 schema is not.
+
+The front matter is checked as that of the other files.
+A [[title]] or [[modules]] key in the file of a syllabus does nothing, and
+the user should hear that.
 <<syllabus schema>>=
 SYLLABUS_SCHEMA = {
     'course': {
@@ -87,6 +91,11 @@ SYLLABUS_SCHEMA = {
         'description': 'Course code (informational, for identification)'
     },
 }
+<<functions>>=
+def syllabus_errors(attributes):
+  """Return what is wrong with the front matter of a syllabus."""
+  return canvaslms.cli.content.attribute_errors(
+      attributes, SYLLABUS_SCHEMA, 'syllabus_body', 'courses.html')
 @
 
 
@@ -317,6 +326,11 @@ except FileNotFoundError:
   canvaslms.cli.err(1, f"File not found: {args.file}")
 except Exception as e:
   canvaslms.cli.err(1, f"Error reading file: {e}")
+errors = syllabus_errors(attributes)
+if errors:
+  for error in errors:
+    logger.error(f"Validation error: {error}")
+  canvaslms.cli.err(1, "File validation failed")
 @
 
 Converting to HTML is the one step that depends on [[pandoc]], an optional
@@ -378,7 +392,7 @@ result = canvaslms.cli.content.get_content_from_editor(
     current_attrs,
     content_attr='syllabus_body',
     extra_attributes={'course': full_course.course_code},
-    html_mode=args.html)
+    html_mode=args.html, check=syllabus_errors)
 if result is None:
   print("Editor cancelled.", file=sys.stderr)
   return
@@ -394,7 +408,8 @@ result = canvaslms.cli.content.interactive_confirm_and_edit(
     f"Syllabus: {full_course.course_code}",
     body_content, attributes,
     SYLLABUS_SCHEMA, "Syllabus",
-    content_attr='syllabus_body', require_content=False)
+    content_attr='syllabus_body', require_content=False,
+    check=syllabus_errors)
 
 if result is None:
   print("Discarded changes.", file=sys.stderr)
@@ -463,4 +478,66 @@ def test_a_syllabus_can_be_emptied(monkeypatch, texts, answers):
 
   sent = parse_qs(updated.calls[0].request.body, keep_blank_values=True)
   assert sent["course[syllabus_body]"][0].strip() == ""
+@
+
+Let's verify the check of the front matter, on the same footing.
+A misspelt key writes nothing, a key without effect is named, and the file
+that [[syllabus view]] writes gives neither.
+<<test [[syllabus.py]]>>=
+
+def syllabus_json(course_id=1, code="SBX101"):
+  """Return a course with its syllabus, as Canvas sends it."""
+  return {"id": course_id, "course_code": code, "name": code,
+          "syllabus_body": "<p>Old</p>"}
+
+def run(command, *course_jsons, **options):
+  """Run a syllabus `command` when -c matches the courses given."""
+  canvas = Canvas(SERVER, "token")
+  courses = []
+  for course in course_jsons:
+    responses.get(f"{API}/courses/{course['id']}", json=course)
+    courses.append(canvas.get_course(course["id"]))
+  args = argparse.Namespace(**{
+      "file": None, "html": False, "no_link_translation": True,
+      "allow_unresolved_links": False, **options})
+  with patch("canvaslms.cli.courses.process_course_option",
+             return_value=courses):
+    command({}, canvas, args)
+
+@pytest.fixture(autouse=True)
+def nothing_is_warned_yet():
+  canvaslms.cli.content.WARNED.clear()
+
+def text_file(tmp_path, text):
+  """Return the path of a file with `text`."""
+  path = tmp_path / "syllabus.md"
+  path.write_text(text)
+  return str(path)
+
+@responses.activate
+def test_a_misspelt_key_writes_nothing(tmp_path, caplog):
+  with pytest.raises(SystemExit):
+    run(syllabus_edit_command, syllabus_json(),
+        file=text_file(tmp_path, "---\ncuorse: SBX101\n---\nNew\n"))
+  assert "did you mean 'course'" in caplog.text
+
+@responses.activate
+def test_a_key_without_effect_is_named(tmp_path, caplog):
+  updated = responses.put(f"{API}/courses/1", json=syllabus_json())
+  run(syllabus_edit_command, syllabus_json(),
+      file=text_file(tmp_path, "---\nmodules: []\n---\nNew\n"))
+  assert "'modules'" in caplog.text
+  assert updated.call_count == 1
+
+@responses.activate
+@pytest.mark.parametrize("html", [False, True])
+def test_an_exported_syllabus_can_be_pushed_back(tmp_path, capsys, caplog,
+                                                 html):
+  run(syllabus_view_command, syllabus_json(), html=html)
+  updated = responses.put(f"{API}/courses/1", json=syllabus_json())
+  run(syllabus_edit_command, syllabus_json(), html=html,
+      file=text_file(tmp_path, capsys.readouterr().out))
+  assert caplog.records == []
+  sent = parse_qs(updated.calls[0].request.body)
+  assert sent["course[syllabus_body]"][0].strip() == "<p>Old</p>"
 @
