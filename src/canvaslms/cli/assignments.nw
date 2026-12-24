@@ -32,7 +32,7 @@ import canvaslms.cli.content
 import canvaslms.cli.courses as courses
 import canvaslms.cli.links
 import canvaslms.cli.modules as modules
-from canvaslms.hacks.canvasapi import refresh_after_miss
+from canvaslms.hacks.canvasapi import refresh_after_miss, retry_after_miss
 import canvaslms.cli.rubrics as rubrics
 import canvaslms.cli.submissions as submissions
 import canvaslms.cli.utils
@@ -1054,6 +1054,13 @@ The export goes the other way: from the [[assignment_group_id]] of an
 assignment or quiz to the spec a file carries.
 An ID that names no group of the course (a group deleted since) gives no spec
 rather than an error, because a view should still show the rest of the item.
+It gives a warning too, or else the file would seem to say that the item has
+no group.
+Pushing such a file leaves the group as it is
+(\cref{sec:assignment-attributes-to-params}), which the warning says, so that
+the user knows what the [[null]] means.
+Before we say that the course lacks a group we look at Canvas once more, as
+above.
 We compare the IDs as strings, because the two APIs disagree on their type:
 the Assignments and Classic Quizzes APIs give [[assignment_group_id]] as a
 number, but the New Quizzes API gives it as a string ([["37658"]]), and a
@@ -1071,14 +1078,29 @@ def named_item_spec(items, item_id, name_attr='name'):
       return '^' + re.escape(getattr(item, name_attr, None) or '') + '$'
   return None
 
+def warn_unlisted(course, key, item_type, item_id):
+  """Warn that `key` of a file is null, although Canvas has `item_id`."""
+  canvaslms.cli.content.warn_once(
+      f"{key}: {course.course_code} does not list the {item_type} with ID "
+      f"{item_id}, so the file says null. Pushing the file leaves the "
+      f"{item_type} as it is")
+
 def assignment_group_spec(course, group_id):
   """Return an anchored regex naming assignment group `group_id`.
 
-  Returns None when `group_id` is None or names no group of `course`.
+  Returns None when `group_id` is None and, after a warning, when it names
+  no group of `course`.
   """
   if group_id is None:
     return None
-  return named_item_spec(course.get_assignment_groups(), group_id)
+  def found():
+    spec = named_item_spec(course.get_assignment_groups(), group_id)
+    return [] if spec is None else [spec]
+  for spec in retry_after_miss(found, [(course, "assignment_group")],
+                               pattern=str(group_id)):
+    return spec
+  warn_unlisted(course, 'assignment_group', 'assignment group', group_id)
+  return None
 @
 
 Let's verify both directions on real [[AssignmentGroup]] objects.
@@ -1134,10 +1156,14 @@ class TestAssignmentGroupSpec:
     course = course_with_groups((31, "Labs"), (32, "Surveys"))
     assert assignment_group_spec(course, "32") == "^Surveys$"
 
-  def test_unknown_group_has_no_spec(self):
+  def test_unknown_group_has_no_spec_but_a_warning(self, caplog):
     course = course_with_groups((31, "Labs"))
-    assert assignment_group_spec(course, 99) is None
+    course.course_code = "CODE"
     assert assignment_group_spec(course, None) is None
+    assert caplog.records == []
+    assert assignment_group_spec(course, 99) is None
+    (record,) = caplog.records
+    assert "99" in record.getMessage() and "CODE" in record.getMessage()
 @
 
 The stand-in course above has no cache, so let's verify the refresh with a
@@ -1197,6 +1223,14 @@ def test_only_no_match_makes_the_file_lookup_ask_canvas(spec, message):
   with pytest.raises(ValueError, match=message):
     resolve_assignment_group(course, spec)
   assert listing.call_count == 0
+
+@responses.activate
+def test_an_export_names_a_group_canvas_has_got_since(caplog):
+  course, listing = course_with_a_group_since()
+
+  assert assignment_group_spec(course, 32) == "^Exams$"
+  assert listing.call_count == 1
+  assert caplog.records == []
 
 @responses.activate
 def test_a_failed_refresh_leaves_the_answer_of_the_cache(caplog):
@@ -1371,6 +1405,8 @@ halfway through a list of files.
 An export warns and writes no spec, so that a view or a quiz export still
 shows the rest of the item; pushing that file back then leaves the scheme
 alone.
+It does the same for a scheme that the course does not list, which the
+assignment can still use.
 <<functions>>=
 def course_grading_standards(course):
   """Return the grading standards of `course` as a list.
@@ -1399,8 +1435,8 @@ def resolve_grading_standard(course, spec, current=None):
 def grading_standard_spec(course, standard_id):
   """Return an anchored regex naming grading standard `standard_id`.
 
-  Returns None when `standard_id` is None or names no standard of `course`,
-  and, after a warning, when the standards cannot be listed.
+  Returns None when `standard_id` is None and, after a warning, when it names
+  no standard of `course` or the standards cannot be listed.
   """
   if standard_id is None:
     return None
@@ -1409,7 +1445,10 @@ def grading_standard_spec(course, standard_id):
   except ValueError as e:
     canvaslms.cli.warn(str(e))
     return None
-  return named_item_spec(standards, standard_id, name_attr='title')
+  spec = named_item_spec(standards, standard_id, name_attr='title')
+  if spec is None:
+    warn_unlisted(course, 'grading_standard', 'grading standard', standard_id)
+  return spec
 @
 
 Let's verify both directions on real [[GradingStandard]] objects, through a
@@ -1456,12 +1495,18 @@ class TestGradingStandardSpec:
     assert spec == r"^P/F/Fx\ \(lab\)$"
     assert resolve_grading_standard(course, spec) == 101
 
-  def test_no_standard_has_no_spec_and_costs_no_request(self):
+  def test_no_standard_has_no_spec_and_costs_no_request(self, caplog):
     course = course_with_standards((101, "P/F"))
-    assert grading_standard_spec(course, 99) is None
-    course.get_grading_standards.reset_mock()
     assert grading_standard_spec(course, None) is None
     course.get_grading_standards.assert_not_called()
+    assert caplog.records == []
+
+  def test_an_unlisted_standard_has_no_spec_but_a_warning(self, caplog):
+    course = course_with_standards((101, "P/F"))
+    course.course_code = "CODE"
+    assert grading_standard_spec(course, 99) is None
+    (record,) = caplog.records
+    assert "99" in record.getMessage() and "CODE" in record.getMessage()
 
   def test_refused_listing_fails_a_write_and_warns_an_export(self, caplog):
     from canvasapi.exceptions import Unauthorized
@@ -2990,12 +3035,11 @@ def test_creating_leaves_empty_dates_out():
 def test_empty_points_possible_is_left_out():
   assert assignment_attributes_to_params({'points_possible': None}) == {}
 
-def test_empty_grading_standard_leaves_the_scheme_alone():
+@pytest.mark.parametrize("key", ["grading_standard", "assignment_group"])
+@pytest.mark.parametrize("empty", ["", None])
+def test_an_empty_scheme_or_group_leaves_it_alone(key, empty):
   course = course_with_standards((101, "P/F"))
-  assert assignment_attributes_to_params(
-      {'grading_standard': ''}, course) == {}
-  assert assignment_attributes_to_params(
-      {'grading_standard': None}, course) == {}
+  assert assignment_attributes_to_params({key: empty}, course) == {}
 
 def test_grading_settings_are_sent_as_the_api_names_them():
   params = assignment_attributes_to_params(
