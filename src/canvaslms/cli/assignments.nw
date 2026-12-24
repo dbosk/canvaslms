@@ -26,6 +26,7 @@ We outline the module:
 <<[[assignments.py]]>>=
 import argparse
 import canvasapi
+import canvasapi.assignment
 from canvasapi.exceptions import CanvasException
 import canvaslms.cli
 import canvaslms.cli.content
@@ -37,6 +38,7 @@ import canvaslms.cli.rubrics as rubrics
 import canvaslms.cli.submissions as submissions
 import canvaslms.cli.utils
 import canvaslms.hacks.canvasapi
+import copy
 import csv
 from datetime import datetime
 import json
@@ -1524,6 +1526,112 @@ class TestGradingStandardSpec:
 @
 
 
+\section{The dates of the whole class}
+\label{sec:base-dates}
+
+A teacher can give one student, group or section other dates, with an
+\emph{override}.
+Canvas then does something unexpected: when a teacher asks for the assignment,
+the fields [[due_at]], [[unlock_at]] and [[lock_at]] have the dates of the
+override, not those of the class (sandbox, December 2026).
+Writing the same fields sets the dates of the class.
+So one student with a longer deadline was enough for an unchanged round trip,
+[[assignments view]] and then [[assignments edit -f]], to move the deadline of
+everyone.
+
+With [[override_assignment_dates]] set to false, Canvas answers with the dates
+of the class.
+We could always ask that way, but the listing of the assignments is cached and
+shared by all commands, and arguments like this one bypass the cache
+(\cref{sec:refresh-on-miss}).
+Canvas marks the few assignments that are concerned with [[has_overrides]], so
+we ask again only for them.
+
+Whatever writes the dates to a file, shows them for editing or computes a new
+date from the old one must use [[base_dates]].
+It takes an ID too, for a quiz, which only knows the ID of its assignment.
+<<functions>>=
+def base_dates(course, assignment):
+  """Return the dates that `assignment` has for the whole class.
+
+  Args:
+    course: The course of the assignment
+    assignment: An Assignment object or the ID of one
+
+  Returns:
+    Dict with due_at, unlock_at and lock_at, as Canvas gives them
+
+  Raises:
+    canvasapi.exceptions.CanvasException: If Canvas does not answer
+  """
+  if not isinstance(assignment, canvasapi.assignment.Assignment):
+    assignment = canvaslms.cli.utils.ensure_assignment_attrs(
+        course.get_assignment(assignment))
+  if assignment.has_overrides:
+    assignment = canvaslms.cli.utils.ensure_assignment_attrs(
+        course.get_assignment(assignment.id, override_assignment_dates=False))
+  return {field: getattr(assignment, field)
+          for field in ASSIGNMENT_DATE_ATTRIBUTES}
+
+def with_base_dates(assignment):
+  """Return `assignment` with the dates of the whole class.
+
+  Warns if it has overrides, since they are not shown. The object given may
+  be the cached one, so it is not changed: the result is then a copy.
+  """
+  if not assignment.has_overrides:
+    return assignment
+  dates = base_dates(assignment.course, assignment)
+  canvaslms.cli.content.warn_once(
+      f"'{assignment.name}' in {assignment.course.course_code} has other "
+      f"dates for some students or sections. Only the dates of the whole "
+      f"class are shown here, the others are in the web interface: "
+      f"{assignment.html_url}")
+  assignment = copy.copy(assignment)
+  for field, value in dates.items():
+    setattr(assignment, field, value)
+  return assignment
+@
+
+Let's verify that the cached object keeps what Canvas said, that an
+assignment without overrides costs no request, and that an ID does as well as
+the object.
+<<test functions>>=
+CLASS_DATES = {"unlock_at": "2026-12-01T07:00:00Z",
+               "due_at": "2026-12-10T22:59:00Z",
+               "lock_at": "2026-12-20T22:59:00Z"}
+
+def lab_with_override(server):
+  """Add an assignment that one student may hand in later; return its ID."""
+  number = server.add_assignment("Lab", published=True, **CLASS_DATES)
+  server.overrides[number] = {"due_at": "2027-01-15T22:59:00Z",
+                              "lock_at": None}
+  return number
+
+def test_the_dates_of_the_class_are_not_those_of_an_override(
+    rubric_server, caplog):
+  number = lab_with_override(rubric_server)
+  course = rubric_server.course
+  (listed,) = list_assignments([course])
+  assert listed.due_at == "2027-01-15T22:59:00Z"
+  for assignment in (listed, number):
+    assert base_dates(course, assignment) == CLASS_DATES
+  shown = with_base_dates(listed)
+  assert {field: getattr(shown, field) for field in CLASS_DATES} == CLASS_DATES
+  assert listed.due_at == "2027-01-15T22:59:00Z"
+  assert "other dates for some students" in caplog.text
+
+def test_an_assignment_without_overrides_is_not_fetched_again(
+    rubric_server, caplog):
+  rubric_server.add_assignment("Lab", **CLASS_DATES)
+  (listed,) = list_assignments([rubric_server.course])
+  rubric_server.assignments.clear()
+  assert base_dates(rubric_server.course, listed) == CLASS_DATES
+  assert with_base_dates(listed) is listed
+  assert caplog.records == []
+@
+
+
 \section{The [[assignments view]] subcommand and its options}
 
 The [[assignments view]] subcommand (previously the [[assignment]] command) 
@@ -1542,6 +1650,7 @@ def assignments_view_command(config, canvas, args):
   assignment_list = process_assignment_option(canvas, args)
   canvaslms.cli.content.warn_several_items(assignment_list, "assignments")
   for assignment in assignment_list:
+    <<show the dates of the whole class>>
     if sys.stdout.isatty():
       if args.html:
         <<output assignment html in tty>>
@@ -1560,6 +1669,16 @@ def assignments_view_command(config, canvas, args):
         <<output assignment in editable format>>
 @ Note that we use the theme [[manni]] for the code, as this works in both dark
 and light terminals.
+
+All these forms show the dates of the whole class (\cref{sec:base-dates}).
+If Canvas doesn't give us those, we stop: a file with other dates would change
+the deadline when it is pushed.
+<<show the dates of the whole class>>=
+try:
+  assignment = with_base_dates(assignment)
+except CanvasException as e:
+  canvaslms.cli.err(1, f"Cannot get the dates of '{assignment.name}': {e}")
+@
 
 \subsection{Check if we should use styles}
 
@@ -2516,6 +2635,39 @@ def test_a_mistake_in_the_editor_can_be_corrected(rubric_server,
   monkeypatch.setattr("builtins.input", lambda *_: next(answers))
   run_edit(rubric_server, "-a", "^Lab$")
   assert rubric_server.assignments[number]["name"] == "Exam"
+
+def exported(server, capsys, *arguments):
+  """Return what `assignments view` writes to a file."""
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  args = parser.parse_args(["assignments", "view", "-c", "SBX101",
+                            "--no-link-translation", *arguments])
+  with patch("canvaslms.cli.assignments.courses.process_course_option",
+             return_value=[server.course]):
+    assignments_view_command({}, MagicMock(), args)
+  return capsys.readouterr().out
+
+@pytest.mark.parametrize("html", [[], ["--html"]])
+def test_a_round_trip_keeps_the_dates_of_the_class(rubric_server, tmp_path,
+                                                   capsys, html):
+  number = lab_with_override(rubric_server)
+  path = tmp_path / "lab.md"
+  path.write_text(exported(rubric_server, capsys, "-a", "^Lab$", *html))
+  run_edit(rubric_server, "-f", str(path), *html)
+  assert len(rubric_server.writes) == 1
+  lab = rubric_server.assignments[number]
+  assert {field: lab[field] for field in CLASS_DATES} == CLASS_DATES
+
+def test_an_unchanged_edit_keeps_the_dates_of_the_class(rubric_server,
+                                                        monkeypatch):
+  number = lab_with_override(rubric_server)
+  monkeypatch.setenv("EDITOR", "true")
+  answers = iter(["y", "a"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert len(rubric_server.writes) == 1
+  lab = rubric_server.assignments[number]
+  assert {field: lab[field] for field in CLASS_DATES} == CLASS_DATES
 
 @pytest.mark.parametrize("html", [False, True])
 def test_an_exported_assignment_has_no_mistake(capsys, caplog, html):
@@ -3537,17 +3689,20 @@ the web interface since.
 The user leaves the rubric as it is shown, but what is shown is written: a
 rubric that differs from the one in Canvas would undo that change.
 So we get the rubric from Canvas before we show it.
+The dates are written as they are shown too, so we show those of the whole
+class (\cref{sec:base-dates}).
 An assignment that has been deleted since cannot be read, which must not stop
 the user from editing the others.
 <<render current assignment content>>=
 try:
   rubrics.refresh_rubric(assignment.course, assignment)
+  shown = with_base_dates(assignment)
 except (ValueError, CanvasException) as e:
   print(f"Cannot read assignment '{assignment.name}': {e}", file=sys.stderr)
   skipped_count += 1
   continue
 current_attrs = canvaslms.cli.content.extract_attributes_from_object(
-    assignment, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
+    shown, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
 current_attrs['description'] = getattr(
     assignment, 'description', '') or ''
 <<get current modules for assignment>>
