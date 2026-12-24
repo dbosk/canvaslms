@@ -103,6 +103,7 @@ from canvaslms.cli.submissions import (
     add_grading_options,
     check_grade,
     convert_to_md,
+    current_rubric_entries,
     extract_submission_text,
     filter_view_submissions,
     format_rubric,
@@ -1386,7 +1387,10 @@ def add_grading_options(parser):
          "'submissions view --json'. Applied before any -R.")
   grade_options.add_argument("-i", "--interactive", action="store_true",
     help="Show each submission like 'submissions view', then edit its "
-         "grade, rubric assessment and a new comment in $EDITOR.")
+         "grade, rubric assessment and a new comment in $EDITOR. If the "
+         "rubric is used for grading, the grade follows every change of the "
+         "assessment, also when a criterion is cleared (null), unless you "
+         "change the grade too.")
   add_view_options(parser.add_argument_group(
     "arguments for showing submissions with --interactive"))
 @
@@ -5544,14 +5548,14 @@ def format_rubric(submission, json_format=False):
   rubric = submission.assignment.rubric or []
   names = dict(zip([criterion["id"] for criterion in rubric],
                    rubric_entry_keys(rubric)))
-  for crit_id, rating_data in submission.rubric_assessment.items():
-    points = rating_data.get("points")
-    comments = rating_data.get("comments") or ""
+  for crit_id, fields in current_assessment(submission).items():
+    points = fields.get("points")
+    comments = fields.get("comments", "")
     criterion = get_criterion(crit_id, rubric)
     if criterion is None:
       <<handle missing criterion>>
       continue
-    rating = get_rating(rating_data.get("rating_id"), criterion)
+    rating = get_rating(fields.get("rating_id"), criterion)
 
     <<add [[criterion]], [[rating]] and [[comments]] to [[result]]>>
 
@@ -5693,6 +5697,46 @@ def get_rating(rating_id, criterion):
   return None
 @
 
+\subsection{A criterion without points}\label{sec:rubric-no-points}
+
+Canvas stores a rating that nobody chose.
+When a criterion arrives without points, say because the grader only wrote a
+comment on it, Canvas reads the missing points as 0 and selects the rating
+worth 0, without giving the points: we saw this in the sandbox course in
+December 2026, for [[{"comments": "good"}]] and for [[{"points": ""}]] alike.
+Shown as it stands, a student whose report has a comment looks failed on it.
+And exported with [[--json]] and read back with [[--rubric-file]], the rating
+brings its points along and the student really is: 0 points instead of none.
+
+So when we read an assessment, a rating without points is no rating.
+(\Cref{sec:rubric-merge} makes sure that we store no such rating ourselves.)
+The exception is a rubric whose points are hidden.
+We have not seen how Canvas's own interface stores an assessment there, but if
+it leaves out the points that nobody is to see, the rating is all there is, and
+dropping it would lose the assessment.
+
+This is also the place to read an empty [[rating_id]], which Canvas gives
+after an assessment was cleared, as no rating, and empty comments as none.
+Every reader of an assessment, for the output, for the grading file and for
+the merge, starts from this function, so that they agree on what it says.
+<<functions>>=
+def current_assessment(submission):
+  """Return the rubric assessment of `submission`, only what is really set.
+
+  The result maps criterion IDs to those of the fields `rating_id`, `points`
+  and `comments` that have a value.
+  """
+  settings = getattr(submission.assignment, "rubric_settings", None) or {}
+  assessment = {}
+  for criterion_id, fields in (submission.rubric_assessment or {}).items():
+    fields = {name: value for name, value in fields.items()
+              if value not in (None, "")}
+    if "points" not in fields and not settings.get("hide_points"):
+      fields.pop("rating_id", None)
+    assessment[criterion_id] = fields
+  return assessment
+@
+
 \subsection{Verifying rubric output in both formats}
 
 Let's verify that a rubric-graded submission survives both output formats.
@@ -5831,6 +5875,29 @@ def test_exported_assessment_imports_unchanged(self):
     assert without_blanks(merge_rubric_assessment(
         submission.rubric_assessment, update)) \
         == without_blanks(self.UNEVEN_ASSESSMENT)
+
+def test_a_rating_without_points_is_none(self):
+    """Canvas picks the rating worth 0 for a criterion without points"""
+    submission = self.make_submission()
+    entries = []
+    for rating_id in ("_7836", "", None):
+        submission.rubric_assessment = {
+            "_7957": {"rating_id": rating_id, "points": None,
+                      "comments": "Hm"}}
+        assert "- Correctness: -\n" in format_rubric(submission)
+        entries += [format_rubric(submission, json_format=True),
+                    current_rubric_entries(submission)]
+    assert all(entry == {"Correctness": {
+        "rating": None, "points": None, "comments": "Hm"}}
+        for entry in entries)
+
+def test_a_rubric_that_hides_points_has_ratings_without_them(self):
+    submission = self.make_submission()
+    submission.assignment.rubric_settings = {"hide_points": True}
+    submission.rubric_assessment = {
+        "_7957": {"rating_id": "_7836", "points": None}}
+
+    assert "- Correctness: Remark" in format_rubric(submission)
 
 def test_removed_criterion_keeps_its_comment(self):
     """What the grader wrote outlives the criterion it was about"""
@@ -6827,6 +6894,7 @@ Sending the points alone would not even be possible, since Canvas would select
 the rating again.
 So clearing one clears both, unless the specification gives the other a new
 value.
+How the two reach Canvas as cleared, \cref{sec:rubric-merge} explains.
 
 Later specifications for the same criterion update the fields of earlier
 ones, rather than replacing them.
@@ -6998,10 +7066,11 @@ Were we to send only the criteria the grader mentioned, [[-R Style 2]] would
 silently wipe every other criterion.
 We therefore start from the submission's current assessment and overlay the
 updates, field by field, so that a comment survives a change of rating.
-A field set to [[None]] is dropped in the process; that serves the
-\enquote{remove this rating} of the translation, and it also avoids echoing
-back the [[None]] comments Canvas reports, which would reach Canvas as the
-string \enquote{None}.
+A field set to [[None]] is dropped in the process, which serves the
+\enquote{remove this rating} of the translation.
+The [[None]] comments that Canvas reports, which would reach it as the string
+\enquote{None} if we echoed them, are gone already
+(\cref{sec:rubric-no-points}).
 <<functions>>=
 def merge_rubric_assessment(current, updates):
   """Return the complete assessment to send: `current` with `updates` applied.
@@ -7022,6 +7091,8 @@ Let us verify that untouched criteria and untouched fields survive, and that a
 removed rating is really removed.
 
 <<test functions>>=
+<<a Canvas that stores rubric assessments>>
+
 class TestMergeRubricAssessment:
     """Canvas replaces assessments, so we must send the whole of it"""
 
@@ -7043,10 +7114,38 @@ class TestMergeRubricAssessment:
             self.CURRENT, {"_b": {"rating_id": None, "points": 0.5}})
         assert merged["_b"] == {"points": 0.5, "comments": "Hm"}
 
+
+
     def test_new_criteria_are_added(self):
         assert merge_rubric_assessment(None, {"_c": {"points": 2.0}}) == {
             "_c": {"points": 2.0}}
 @
+
+What is sent is one thing, what Canvas makes of it another, and it was the
+latter that surprised us.
+So the tests that write an assessment have a stand-in that stores what it is
+sent as Canvas does, following the method [[assess]] in Canvas's source
+([[app/models/rubric_association.rb]]) and what we saw in the sandbox.
+<<a Canvas that stores rubric assessments>>=
+def store_assessment(rubric, sent):
+    """Return what Canvas stores of the assessment `sent`, by criterion"""
+    stored = {}
+    for criterion in rubric:
+        data = sent.get(criterion["id"])
+        if not data:
+            continue
+        points = (None if data.get("points") in (None, "")
+                  else float(data["points"]))
+        rating_id = data.get("rating_id")
+        if rating_id is None:
+            rating_id = next(
+                (rating["id"] for rating in criterion["ratings"]
+                 if rating["points"] == (points or 0)), None)
+        stored[criterion["id"]] = {"rating_id": rating_id, "points": points,
+                                   "comments": data.get("comments")}
+    return stored
+@
+
 
 The merge is only as good as the assessment it starts from.
 The submission cache never refetches a submission with a final grade, so its
@@ -7084,25 +7183,38 @@ if hasattr(submission, "refresh"):
   canvaslms.cli.utils.ensure_submission_attrs(submission)
 @
 
-A criterion that lost all its fields we leave out, since the assessment Canvas
-receives replaces the one it has: what is not sent is gone.
-When that leaves nothing at all, however, the request would be empty and
-change nothing, because [[canvasapi]] sends no parameter for an empty
-dictionary.
-Then we send each criterion with empty points instead.
+A criterion can end up without points: the grader cleared it, or only wrote a
+comment on it.
+Sent as it is, it would get the rating worth 0 (\cref{sec:rubric-no-points}),
+so clearing a \enquote{Full} would record a \enquote{None}.
+But Canvas only fills in a rating that is missing, not one that is empty.
+Sending the rating and the points as empty strings leaves both unset and keeps
+the comment, whether or not the rubric is used for grading; that, too, we
+tried in the sandbox.
+A cleared criterion is thus sent like any other.
+Leaving it out would clear it as well, but not when it is the only one: then
+nothing is sent, and Canvas changes nothing.
+<<functions>>=
+def assessment_to_send(assessment):
+  """Return `assessment` as Canvas must receive it to store just that.
 
-After the write, we store what we sent as the submission's assessment.
+  A criterion without points gets the empty fields that keep Canvas from
+  selecting a rating for it.
+  """
+  return {criterion_id: fields if "points" in fields
+          else {"rating_id": "", "points": "", **fields}
+          for criterion_id, fields in assessment.items()}
+@
+
+After the write, we store the merged assessment as the submission's own.
 That keeps the cached copy in step with Canvas for the commands that follow,
 without spending yet another request on reading it back.
 <<set the rubric assessment of [[submission]]>>=
 if rubric_update:
   <<make sure [[submission]] holds Canvas's current assessment>>
-  merged = merge_rubric_assessment(
-    submission.rubric_assessment, rubric_update)
-  assessment = {criterion_id: fields
-                for criterion_id, fields in merged.items() if fields}
-  submission.edit(rubric_assessment=assessment or {
-    criterion_id: {"points": ""} for criterion_id in merged})
+  assessment = merge_rubric_assessment(
+    current_assessment(submission), rubric_update)
+  submission.edit(rubric_assessment=assessment_to_send(assessment))
   submission.rubric_assessment = assessment
 @
 
@@ -7149,6 +7261,9 @@ class TestGradeWithRubric:
                 if "submission" in kwargs:
                     submission.set_attributes({"entered_grade":
                         kwargs["submission"]["posted_grade"] or None})
+                if "rubric_assessment" in kwargs:
+                    self.stored = store_assessment(
+                        self.RUBRIC, kwargs["rubric_assessment"])
                 return submission
             stub_canvas_method(submission, "edit").side_effect = edit
 
@@ -7240,6 +7355,26 @@ class TestGradeWithRubric:
         submission.edit.assert_not_called()
 
     <<empty option value test methods>>
+    <<comment without points test methods>>
+@
+
+A comment on a criterion that is not assessed must leave it so, and the
+assessments around it as they are.
+Here we look at what our stand-in for Canvas has stored after the command.
+In the second case the criterion had a comment already, and with it the rating
+that nobody chose.
+<<comment without points test methods>>=
+@pytest.mark.parametrize("current", [
+    {}, {"_c": {"rating_id": "_re", "points": None, "comments": "Old"}}])
+def test_a_comment_alone_gives_no_rating(self, monkeypatch, current):
+    submission = self.make_submission(
+        {"_f": {"points": 4.0, "comments": "Nice"}, **current})
+
+    self.grade(monkeypatch, submission, rubric=[["Corr", "", "Hm"]])
+
+    assert self.stored == {
+        "_f": {"rating_id": None, "points": 4.0, "comments": "Nice"},
+        "_c": {"rating_id": "", "points": None, "comments": "Hm"}}
 @
 
 The same harness lets us check what the empty values do: an empty grade is
@@ -7423,15 +7558,15 @@ whole rubric and only has to fill in values.
 def current_rubric_entries(submission):
   """Return the rubric assessment of `submission` as a grading file shows it"""
   rubric = submission.assignment.rubric or []
-  assessment = submission.rubric_assessment or {}
+  assessment = current_assessment(submission)
   entries = {}
   for key, criterion in zip(rubric_entry_keys(rubric), rubric):
-    fields = assessment.get(criterion["id"]) or {}
+    fields = assessment.get(criterion["id"], {})
     rating = get_rating(fields.get("rating_id"), criterion)
     entries[key] = {
       "rating": rating["description"].strip() if rating else None,
       "points": fields.get("points"),
-      "comments": fields.get("comments") or None,
+      "comments": fields.get("comments"),
     }
   return entries
 @
@@ -7629,6 +7764,13 @@ The one difference is [[null]].
 In a file it stands for what was never there, but here it is a change, and we
 used to drop it as in a file: the grader cleared a rating, saved, and the old
 rating stayed.
+When the rubric is used for grading, the grade follows what is left of the
+assessment, as it does for every change of the rubric
+(\cref{sec:rubric-grade-order}).
+In the sandbox, a grade of 7 became 0 when one criterion was cleared, and
+empty when all of them were.
+The help of [[-i]] says so, since a grader who takes back one rating may not
+expect the grade to change.
 <<resolve the changed rubric entries into [[rubric_update]]>>=
 rubric_update = None
 changes = changed_rubric_entries(current["rubric"], data.get("rubric") or {})
@@ -7717,22 +7859,28 @@ class TestGradingFile:
                              current) == ({}, {"_c": update})
 
     def test_clearing_reaches_canvas(self):
-        """A cleared criterion is left out, the last one sent as empty"""
+        """A cleared criterion has no rating, one after the other"""
         submission = self.make_submission(assessment={
             "_c": {"rating_id": "_ok", "points": 1.0},
             "_s": {"points": 1.0, "comments": "Good"}})
-        stub_canvas_method(submission, "edit")
+        stored = []
+        stub_canvas_method(submission, "edit").side_effect = \
+            lambda rubric_assessment: stored.append(
+                store_assessment(self.RUBRIC, rubric_assessment))
         cleared = {"rating_id": None, "points": None}
+        blank = {"rating_id": "", "points": None, "comments": None}
 
         grade_submission(submission, {}, {"_c": cleared})
         grade_submission(submission, {}, {"_s": {**cleared,
                                                  "comments": None}})
 
-        assert [call.kwargs["rubric_assessment"]
-                for call in submission.edit.call_args_list] == [
-            {"_s": {"points": 1.0, "comments": "Good"}},
-            {"_s": {"points": ""}}]
-        assert submission.rubric_assessment == {}
+        assert stored == [
+            {"_c": blank, "_s": {"rating_id": "_sok", "points": 1.0,
+                                 "comments": "Good"}},
+            {"_c": blank, "_s": blank}]
+        assert grading_template(submission)[1]["rubric"] == dict.fromkeys(
+            ["Correctness", "Style: naming"],
+            {"rating": None, "points": None, "comments": None})
 
     def test_grade_and_comment(self):
         submission = self.make_submission()
