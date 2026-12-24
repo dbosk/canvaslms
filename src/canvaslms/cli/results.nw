@@ -30,6 +30,7 @@ from canvaslms.cli import assignments, courses, modules, submissions, users
 import canvaslms.cli.utils
 import canvaslms.grades
 from canvaslms.grades.gradealiases import FAILING_ALIASES, PASSING_ALIASES
+from canvaslms.grades.surveys import is_survey
 import canvaslms.hacks.canvasapi
 
 import argparse
@@ -60,6 +61,8 @@ functionality it verifies.
 """Tests for the canvaslms.cli.results module."""
 import argparse
 import datetime as dt
+import functools
+import itertools
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -151,10 +154,19 @@ The reason describes why the assignment is still missing, for example
 ``no submission exists'', ``not submitted'', ``not done'',
 ``submitted on ... but not graded'', or ``not a passing grade (...)''.
 
+An assignment that a student is excused from in Canvas does not count for
+that student, neither as a pass nor as a fail. With -A and -M, the grade is
+the one that the student's other assignments give. It is a P, not a letter,
+if the student is excused from the only assignment graded A--F and has passed
+the rest. A student who is excused from everything that the grade rests on,
+for instance from all but the surveys, has no result. With -a, there is no
+row for the excused student, and --missing does not list the assignment.
+
 Passing grades (A, P, P+, complete) are kept in the cache without expiry,
 since a student's work cannot change them. A grade corrected afterwards in
-Canvas is therefore not seen until all submissions of the assignment are
-fetched again; to see it now, run `canvaslms --refresh-cache results ...`.
+Canvas, or an excuse given after a passing grade, is therefore not seen until
+all submissions of the assignment are fetched again; to see it now, run
+`canvaslms --refresh-cache results ...`.
 @ We will cover the option for and loading of the custom summary module later,
 in \cref{custom-summary-modules}.
 
@@ -179,6 +191,22 @@ def test_the_help_says_how_to_see_a_corrected_final_grade(capsys):
   help_text = " ".join(capsys.readouterr().out.split())
   assert "Passing grades (A, P, P+, complete) are kept" in help_text
   assert "canvaslms --refresh-cache results" in help_text
+@
+
+It also says what becomes of an excused student (\cref{sec:excused-results}),
+since a student who is not in the output is otherwise hard to explain.
+The help of [[--missing]] says so by itself, for whoever reads only that.
+<<test functions>>=
+def test_the_help_says_what_excused_means():
+  parser = argparse.ArgumentParser()
+  subp = parser.add_subparsers()
+  results_module.add_command(subp)
+
+  help_text = " ".join(subp.choices["results"].format_help().split())
+
+  assert "excused from in Canvas does not count for that student" in help_text
+  assert "Assignments that a student is excused from are not listed" \
+         in help_text
 @
 
 We will also cover the [[format_grading_modules_help]] function, which
@@ -1543,6 +1571,9 @@ yield from summary_rows(summary, course, assignment_group,
 An assignment group and a module are both a name and some assignments here, so
 the rows are made in one place.
 We will cover the [[summarize_group]] function in the [[summary]] module below.
+We do not call it directly but through [[summarize_students]], which sees to it
+that an assignment does not count for a student who is excused from it
+(\cref{sec:excused-results}).
 <<functions>>=
 def summary_rows(summary, course, group, assignments_list, users_list, args):
   """
@@ -1550,8 +1581,8 @@ def summary_rows(summary, course, group, assignments_list, users_list, args):
   module, whose assignments are `assignments_list`, as the module `summary`
   summarizes them.
   """
-  for user, grade, grade_date, *graders in summary.summarize_group(
-    assignments_list, users_list):
+  for user, grade, grade_date, *graders in summarize_students(
+    summary, assignments_list, users_list):
       <<check if we should skip based on [[grade]]>>
       yield [
         course.course_code,
@@ -1677,6 +1708,34 @@ Nothing is said of a student who has only such assignments, or only a fail
 that the filter would have left out in any case, or whom the module leaves out
 for a reason of its own.
 <<test functions>>=
+def summarize_labs(monkeypatch, summarizer, labs, students, **options):
+  """
+  The rows that `summarizer` gives for the assignments `labs`, which are both
+  the assignment group and the module Labs of the course XX1000.
+  """
+  course = SimpleNamespace(id=1, course_code="XX1000")
+  for lab in labs:
+    lab.course.course_code = "XX1000"
+  for owner, name, result in [
+      (results_module.courses, "process_course_option", [course]),
+      (results_module.assignments, "process_assignment_option", labs),
+      (results_module.users, "process_user_or_group_option", students),
+      (results_module.assignments, "filter_assignment_groups",
+       [SimpleNamespace(name="Labs")]),
+      (results_module.modules, "filter_modules",
+       [SimpleNamespace(name="Labs")]),
+      (results_module.assignments, "filter_assignments_by_group", labs),
+      (results_module.modules, "filter_assignments_by_module", labs),
+      (results_module, "filter_users_by_course", students),
+      (results_module, "prefetch_submissions", None)]:
+    monkeypatch.setattr(owner, name, lambda *_, result=result: result)
+  return list(getattr(results_module, summarizer)(None, argparse.Namespace(**{
+    "missing": False, "identifier": "id",
+    "assignment_group": "Labs", "module": "Labs",
+    "summary_module": "canvaslms.grades.conjunctavg",
+    "optional_assignments": None,
+    "filter_grades": results_module.PASSING_REGEX, **options})))
+
 @pytest.mark.parametrize("summarizer", ["summarize_assignment_groups",
                                         "summarize_modules"])
 @pytest.mark.parametrize("module, grades, warnings", [
@@ -1694,38 +1753,504 @@ for a reason of its own.
 def test_a_grade_without_any_date_is_not_left_out_silently(
     monkeypatch, caplog, grading_objects, summarizer, module, grades,
     warnings):
-  course = SimpleNamespace(id=1, course_code="XX1000")
-  student = MissingPathUser(1, "stud1")
+  student = grading_objects.user(login_id="stud1")
   labs = [grading_objects.graded(
             grading_objects.submission(*(grade if isinstance(grade, tuple)
                                          else (grade,))),
             name=f"Lab {number}")
           for number, grade in enumerate(grades, 1)]
-  for owner, name, result in [
-      (results_module.courses, "process_course_option", [course]),
-      (results_module.assignments, "process_assignment_option", labs),
-      (results_module.users, "process_user_or_group_option", [student]),
-      (results_module.assignments, "filter_assignment_groups",
-       [SimpleNamespace(name="Labs")]),
-      (results_module.modules, "filter_modules",
-       [SimpleNamespace(name="Labs")]),
-      (results_module.assignments, "filter_assignments_by_group", labs),
-      (results_module.modules, "filter_assignments_by_module", labs),
-      (results_module, "filter_users_by_course", [student]),
-      (results_module, "prefetch_submissions", None)]:
-    monkeypatch.setattr(owner, name, lambda *_, result=result: result)
   if module:
     monkeypatch.setattr(results_module, "load_module",
                         lambda _: SimpleNamespace(summarize_group=module))
 
-  rows = list(getattr(results_module, summarizer)(None, argparse.Namespace(
-    missing=False, identifier=None, assignment_group="Labs", module="Labs",
-    summary_module="canvaslms.grades.conjunctavg",
-    filter_grades=results_module.PASSING_REGEX)))
+  rows = summarize_labs(monkeypatch, summarizer, labs, [student])
 
   assert rows == []
   assert [record.getMessage().split(": ", 1)[1]
           for record in caplog.records] == warnings
+@
+
+\subsection{Excused students}\label{sec:excused-results}
+
+A teacher can excuse a student from an assignment in Canvas, which means that
+the assignment does not count for that student.
+Canvas then has no grade for the submission and [[excused]] set to true.
+A summary module sees only the missing grade, and a missing grade on a
+mandatory assignment is a fail (\cref{gradealiases}).
+So the very student whom the teacher had let off one lab got an F for all of
+them and was reminded of the lab by [[--missing]].
+
+What excused means is the same for every way of computing a grade: the result
+is what the other assignments give, as if the excused one were not in the
+group for that student.
+It therefore belongs here and not in the summary modules.
+A module cannot forget the rule, and one that a teacher has written before
+we had it follows it without a change.
+
+\paragraph{Whether a student is excused}
+We ask only for what has been read.
+The summary module has just read the student's submissions and decided from
+them, and it is that decision we are to correct.
+A submission is therefore in the cache, or Canvas had none for the student.
+In the latter case asking again would only give the same 404 again, for every
+such student and assignment, so we look in the cache and do not ask Canvas for
+what is not there (\cref{sec:one-cached-submission}).
+(There is a third possibility, that the module did not need the submission to
+decide.
+We come back to that below.)
+A cached submission is refreshed when it is old, by the same rules as for the
+grade (\cref{sec:lazy-submission-class}).
+An excuse that was given or withdrawn since the last run is thus noticed when
+a new grade would be, and a grade set after the excuse, which withdraws it in
+Canvas, counts.
+<<functions>>=
+def is_excused(user, assignment):
+  """
+  Returns True if user is excused from assignment, according to the
+  submission that has been read. A submission not read is no excuse.
+  """
+  submission = assignment.cached_submission(user.id)
+  if submission is None:
+    return False
+  return bool(
+    canvaslms.cli.utils.ensure_submission_attrs(submission).excused)
+@
+
+\paragraph{The summary without the excused assignments}
+We let the module summarize the whole class first and then, for each student
+who turns out to be excused from something, once more with only that student
+and the assignments that count.
+We could have sorted out the excused students first.
+But when the students are few and their submissions are not in the cache, it is
+the module that reads them, and there is nothing to look at until it has.
+Neither would we want to call the module for one student at a time, since a
+module may well do something once for each class.
+
+We make few assumptions about the module, since a teacher's own can be written
+in any way that gives the right rows.
+We look for excuses among all the students and not only among the rows, for a
+module may give no row to a student who has not passed everything.
+We wait for the module to finish before we look, for it may give a row before it
+has read all that the student has done.
+And if it gives several rows for each student, the new ones replace them all.
+It gets lists of its own, for we need ours afterwards.
+
+Looking for excuses refreshes the old submissions that the module did not
+read, one request for each.
+That only concerns a module that stops early, and only the submissions that
+were not fetched together before.
+
+The rows keep the order in which the module gives them, with a student's new
+rows where the first of the old ones was.
+A student who had none has no such place and comes after all the others.
+<<functions>>=
+def summarize_students(summary, assignments_list, users_list):
+  """
+  Yields the rows of `summary.summarize_group`, where an assignment that a
+  student is excused from does not count for that student. There is no row
+  for a student who is excused from all that the grade rests on.
+  """
+  assignments_list = list(assignments_list)
+  users_list = list(users_list)
+  rows = list(summary.summarize_group(list(assignments_list),
+                                      list(users_list)))
+  new_rows = {
+    user.id: summarize_excused_student(summary, assignments_list, user)
+    for user in users_list
+    if any(is_excused(user, assignment) for assignment in assignments_list)}
+
+  for row in rows:
+    user = row[0]
+    if user.id not in new_rows:
+      yield row
+    else:
+      yield from new_rows[user.id]
+      new_rows[user.id] = []
+  for rows_without_place in new_rows.values():
+    yield from rows_without_place
+@
+
+One such summary may not be enough.
+A module that looks for a fail can stop reading at the first missing grade.
+If the student is excused there, the next summary goes on past it, and may
+stop at another excuse, which nobody had read before.
+So we go on until a summary has turned up no new excuse.
+Each round leaves out at least one more assignment, so there is an end to it,
+and with the modules of this package, which read everything, one round is
+enough.
+
+What the module warns about, such as a grade it cannot read, it may say again
+in each round.
+We let it, since only the module knows what it said the first time.
+<<functions>>=
+def summarize_excused_student(summary, assignments_list, user):
+  """
+  Returns the rows of `summary.summarize_group` for `user` with only the
+  assignments that user is not excused from, or no rows if they are not
+  enough for a grade.
+  """
+  rows = []
+  summarized = assignments_list
+  while True:
+    counted = [assignment for assignment in summarized
+               if not is_excused(user, assignment)]
+    if len(counted) == len(summarized):
+      return rows
+    if not is_enough_for_a_grade(summary, counted, assignments_list):
+      return []
+    rows = list(summary.summarize_group(list(counted), [user]))
+    summarized = counted
+@
+
+\paragraph{When too little remains}
+A student who is excused from everything has no result, just as a student who
+has not done anything.
+We must not leave that to the modules: \enquote{all assignments passed} is
+true of no assignments at all.
+
+The same goes for a student who is excused from the exam and has answered the
+course evaluation.
+To a conjunctive module, the remaining group of one completed survey is a
+pass.
+That is right in a group that has nothing but surveys, but here it would turn
+the excuse into a passed exam.
+So at least one of the assignments that carry the grade must remain.
+
+Which those are depends on the module.
+In most of them, it is every assignment that is not a survey, which is what
+we assume of a module that says nothing.
+A module that knows better has a function [[carries_grade]]: the exam modules
+say that it is the exams (\cref{exam,datorprov}), [[tilkryLAB1]] that it is
+the mandatory assignments, and the modules that recognize surveys in their own
+way (\cref{conjunctavgsurvey,maxgradesurvey}) ask in that way.
+
+A group may have none of those that the module names.
+An exam module can be used for a group of labs, and its rule then says nothing
+about what the grade rests on.
+That must not mean that anything will do, or a student who is excused from the
+labs would pass on the course evaluation after all.
+So we then ask our own question, whether it is anything but a survey, and only
+if the whole group is surveys can the grade rest on them.
+The question is asked only when a student is excused, so the lookup of a quiz
+that [[is_survey]] may need costs nothing otherwise, and is one that the
+modules with surveys have made already.
+<<functions>>=
+def carries_grade(assignment):
+  """
+  Returns True if a grade can rest on assignment alone, which is so unless it
+  is a survey. A summary module can have its own function of this name.
+  """
+  return not is_survey(assignment)
+
+def is_enough_for_a_grade(summary, counted, assignments_list):
+  """
+  Returns True if the assignments in `counted`, those of `assignments_list`
+  that a student is not excused from, are enough for `summary` to give a
+  grade: one of those that carry the grade must remain. Which ones do is up
+  to `summary`, or else they are those that are not surveys, or else all.
+  """
+  for carries in getattr(summary, "carries_grade", carries_grade), \
+                 carries_grade:
+    if any(map(carries, assignments_list)):
+      return any(map(carries, counted))
+  return bool(counted)
+@
+
+\paragraph{Verifying the summaries}
+Now let's verify this for assignment groups and modules alike, with the
+default module.
+The student is excused from the second lab, with or without a date for the
+grading, since Canvas dates an excuse too.
+The first lab decides: a pass is a pass, a fail remains a fail, and a student
+who has done nothing else has no result.
+We show the failing grades too, as [[-F]] does, so that an F cannot hide.
+<<test functions>>=
+def excused_submission(grading_objects, graded_at="2026-10-02T10:00:00Z"):
+  """The submission of a student who is excused: no grade, but maybe a date"""
+  submission = grading_objects.submission(None, graded_at=graded_at)
+  submission.excused = True
+  return submission
+
+@pytest.mark.parametrize("summarizer", ["summarize_assignment_groups",
+                                        "summarize_modules"])
+@pytest.mark.parametrize("excused_at", [None, "2026-10-02T10:00:00Z"])
+@pytest.mark.parametrize("grade, graded_at, result", [
+  ("P", "2026-09-01T10:00:00Z", [("P", dt.date(2026, 9, 1))]),
+  ("B", "2026-09-01T10:00:00Z", [("B", dt.date(2026, 9, 1))]),
+  ("F", "2026-09-01T10:00:00Z", [("F", dt.date(2026, 9, 1))]),
+  (None, None, []),
+])
+def test_an_excused_assignment_does_not_count(
+    monkeypatch, caplog, grading_objects, summarizer, excused_at, grade,
+    graded_at, result):
+  labs = [grading_objects.graded(
+            grading_objects.submission(grade, graded_at=graded_at)),
+          grading_objects.graded(
+            excused_submission(grading_objects, excused_at))]
+
+  rows = summarize_labs(monkeypatch, summarizer, labs,
+                        [grading_objects.user()],
+                        filter_grades=results_module.ALL_GRADES_REGEX)
+
+  assert [(row[3], row[4]) for row in rows] == result
+  assert not caplog.records
+@
+
+Every module that the package offers must give the student what it gives one
+who never had the excused assignments, as long as enough remains.
+What can go wrong depends on which kinds of assignments are in the group
+together, so we try them all.
+For each kind we say how to make one, and which grade is good and which is
+bad; for a survey the bad one is not answered.
+<<test functions>>=
+def points_assignment(name, points_possible):
+  return lambda objects, submission: objects.assignment({
+    "name": name, "grading_type": "points",
+    "points_possible": points_possible,
+    "submission_types": ["external_tool"]}, submission)
+
+def lab_graded(grading_type):
+  return lambda objects, submission: objects.graded(
+    submission, grading_type=grading_type)
+
+KINDS = {
+  "lab": (lab_graded("letter_grade"), "P", "F"),
+  "essay": (lab_graded("letter_grade"), "B", "F"),
+  "pass/fail lab": (lab_graded("pass_fail"), "complete", "incomplete"),
+  "optional": (points_assignment("Optional: side channels", 2.5), "2.5", "0"),
+  "datorprov": (points_assignment("Datorprov", 3333333.0),
+                "3333333", "1333333"),
+  "exam": (points_assignment("Tenta", 3434.0), "3434", "1434"),
+  "survey": (lambda objects, submission: objects.survey(submission),
+             "100", None),
+  "new survey": (lambda objects, submission: objects.new_quiz(submission),
+                 "100", None),
+  "pass/fail survey": (lambda objects, submission: objects.survey(
+                         submission, grading_type="pass_fail"),
+                       "complete", None),
+}
+SURVEYS = {"survey", "new survey", "pass/fail survey"}
+@
+
+For each module we then say what the grade rests on, in order: first the kinds
+that the grade is about, then those it can rest on in a group without the
+first, and so on.
+A student has a result if one of the first of these that are in the group
+remains.
+The table is written out by hand, so that it is a second opinion on what the
+modules say with [[carries_grade]], and it must name every module, so that
+whoever adds one has to consider the question.
+
+Two entries need a word.
+[[conjunctavgsurvey]] reads \enquote{complete} and \enquote{incomplete} as the
+grades they are, although it takes every other assignment without letters for a
+survey, so it gets a classic survey graded that way too.
+[[maxgradesurvey]] does not, and never passes anyone on them.
+Both have New Quizzes surveys before the classic ones, since in a group with no
+graded work the shared rule decides, and it cannot see that a New Quiz is a
+survey.
+<<test functions>>=
+GRADING_MODULES = [name for name, _ in results_module.list_grading_modules()]
+
+GRADE_RESTS_ON = {
+  "conjunctavg": [{"lab", "essay", "pass/fail lab"}, {"survey"}],
+  "conjunctavgsurvey": [{"lab", "essay", "pass/fail lab"}, {"new survey"},
+                        {"survey", "pass/fail survey"}],
+  "disjunctmax": [{"lab", "essay", "pass/fail lab"}, {"survey"}],
+  "maxgradesurvey": [{"lab", "essay"}, {"pass/fail lab", "new survey"},
+                     {"survey"}],
+  "participation": [{"pass/fail lab"}, {"survey"}],
+  "tilkryLAB1": [{"lab"}, {"optional"}],
+  "datorprov": [{"datorprov"}, {"lab", "essay", "pass/fail lab"}, {"survey"}],
+  "exam": [{"exam"}, {"lab", "essay", "pass/fail lab"}, {"survey"}],
+}
+
+def test_the_table_of_what_the_grade_rests_on_is_complete():
+  assert sorted(GRADE_RESTS_ON) == GRADING_MODULES
+@
+
+Now we make every group of up to three assignments of these kinds, each one
+done well, badly or excused.
+The student's result must be the module's for the assignments that remain, and
+none if the grade has nothing to rest on.
+We also state the worst mistake by itself, a pass that rests on surveys alone
+although there was other work in the group, since the table above could be
+wrong about it.
+There are up to a thousand groups for a module, so they share their
+assignments, one for each place in the group, kind and outcome.
+<<test functions>>=
+def groups_with_excuses(grading_objects, name):
+  """
+  Yields all groups of up to three assignments of the kinds that the module
+  `name` handles, where at least one is excused: the kinds, the assignments,
+  and the same two for those that are not excused.
+  """
+  @functools.cache
+  def assignment(place, kind, state):
+    make, good, bad = KINDS[kind]
+    if state == "excused":
+      return make(grading_objects, excused_submission(grading_objects))
+    grade = good if state == "good" else bad
+    return make(grading_objects, grading_objects.submission(
+      grade, graded_at=grade and "2026-09-01T10:00:00Z"))
+
+  kinds = sorted(set().union(*GRADE_RESTS_ON[name]))
+  for size in 1, 2, 3:
+    for group in itertools.combinations_with_replacement(kinds, size):
+      for states in itertools.product(["good", "bad", "excused"], repeat=size):
+        if "excused" not in states:
+          continue
+        assignments = list(map(assignment, range(size), group, states))
+        counted = [state != "excused" for state in states]
+        yield (group, assignments,
+               list(itertools.compress(group, counted)),
+               list(itertools.compress(assignments, counted)))
+
+@pytest.mark.parametrize("name", GRADING_MODULES)
+def test_every_grading_module_leaves_out_excused_assignments(
+    grading_objects, name):
+  module = results_module.load_module(f"canvaslms.grades.{name}")
+  user = grading_objects.user()
+
+  for kinds, group, counted_kinds, counted in groups_with_excuses(
+      grading_objects, name):
+    rests_on = next(rank for rank in GRADE_RESTS_ON[name]
+                    if rank & set(kinds))
+    expected = (list(module.summarize_group(counted, [user]))
+                if rests_on & set(counted_kinds) else [])
+
+    rows = list(results_module.summarize_students(module, group, [user]))
+
+    assert rows == expected, (kinds, counted_kinds)
+    passed = any(row[1] not in ("F", None) for row in rows)
+    assert not (passed and set(counted_kinds) <= SURVEYS
+                and not set(kinds) <= SURVEYS), (kinds, counted_kinds)
+@
+
+A teacher's own module needs no change, and we cannot know how it is written.
+So let's try some ways that differ from the example in \cref{summary-modules}.
+They must all handle this class of four, given as a generator.
+The two in the middle are excused, one from the second lab and one from both.
+<<test functions>>=
+@pytest.fixture
+def labs_and_students(grading_objects):
+  """Three labs and four students with P or an excuse in each, the
+  submissions not in the cache"""
+  students = [grading_objects.user(login_id=login) for login in
+              ("first", "excused", "everything", "last")]
+  excuses = {"Lab 1": {"everything"}, "Lab 2": {"excused", "everything"},
+             "Lab 3": {"everything"}}
+
+  def lab(name):
+    assignment = grading_objects.graded(name=name)
+
+    def answer(method, url, **kwargs):
+      [student] = [student for student in students
+                   if student.id == int(url.rsplit("/", 1)[1])]
+      excused = student.login_id in excuses[name]
+      return SimpleNamespace(json=lambda: {
+        "id": student.id, "user_id": student.id,
+        "grade": None if excused else "P", "excused": excused})
+
+    assignment._requester.request = answer
+    return assignment
+
+  return [lab(name) for name in excuses], students
+
+def own_module_rows(summarize_group, labs, students):
+  """The login and grade of each row that such a module gives"""
+  return [(row[0].login_id, row[1])
+          for row in results_module.summarize_students(
+            SimpleNamespace(summarize_group=summarize_group), labs,
+            (student for student in students))]
+@
+
+The first module passes whoever has no fail, which gives a P for no
+assignments at all, so it must not be asked about the student who is excused
+from everything.
+It must see the rest of the class as one class, though, and the rows must stay
+in its order, with the excused student in the middle.
+<<test functions>>=
+def test_a_module_sees_the_class_and_then_the_excused(labs_and_students):
+  labs, students = labs_and_students
+  calls = []
+
+  def summarize_group(assignments, users):
+    users = list(users)
+    calls.append(([lab.name for lab in assignments],
+                  [user.login_id for user in users]))
+    for user in users:
+      grades = [lab.get_submission(user).grade for lab in assignments]
+      yield [user, "P" if all(grades) else "F", None]
+
+  assert own_module_rows(summarize_group, labs, students) == [
+    ("first", "P"), ("excused", "P"), ("last", "P")]
+  assert calls == [
+    (["Lab 1", "Lab 2", "Lab 3"], ["first", "excused", "everything", "last"]),
+    (["Lab 1", "Lab 3"], ["excused"])]
+@
+
+The next one has no row for a student who has not passed everything, so that
+there is no first row to replace.
+The excused student has passed what counts and comes last.
+<<test functions>>=
+def test_a_module_that_leaves_out_who_has_not_passed(labs_and_students):
+  def summarize_group(assignments, users):
+    for user in users:
+      if all([lab.get_submission(user).grade for lab in assignments]):
+        yield [user, "P", None]
+
+  assert own_module_rows(summarize_group, *labs_and_students) == [
+    ("first", "P"), ("last", "P"), ("excused", "P")]
+@
+
+One that stops at the first lab without a grade does not read the labs after
+it.
+Then the first round tells only of the first excuse, and the student who is
+excused from everything must have that found out one lab at a time.
+<<test functions>>=
+def test_a_module_that_stops_at_the_first_missing_grade(labs_and_students):
+  def summarize_group(assignments, users):
+    for user in users:
+      yield [user, "P" if all(lab.get_submission(user).grade
+                              for lab in assignments) else "F", None]
+
+  assert own_module_rows(summarize_group, *labs_and_students) == [
+    ("first", "P"), ("excused", "P"), ("last", "P")]
+@
+
+The next one uses its lists up, which no other caller of it would notice.
+The labs are given as a generator here, as a script of the teacher's may do.
+<<test functions>>=
+def test_a_module_may_use_up_its_lists(labs_and_students):
+  labs, students = labs_and_students
+
+  def summarize_group(assignments, users):
+    labs_left = [assignments.pop(0) for _ in list(assignments)]
+    while users:
+      user = users.pop(0)
+      grades = [lab.get_submission(user).grade for lab in labs_left]
+      yield [user, "P" if all(grades) else "F", None]
+
+  assert own_module_rows(
+    summarize_group, (lab for lab in labs), students) == [
+      ("first", "P"), ("excused", "P"), ("last", "P")]
+@
+
+The last one gives a row for each lab, and gives the first before it has read
+the others.
+A student excused from the second lab has two rows, once.
+<<test functions>>=
+def test_a_module_with_several_rows_for_each_student(labs_and_students):
+  def summarize_group(assignments, users):
+    for user in users:
+      for lab in assignments:
+        yield [user, f"{lab.get_submission(user).grade} {lab.name}", None]
+
+  assert own_module_rows(summarize_group, *labs_and_students) == [
+    ("first", "P Lab 1"), ("first", "P Lab 2"), ("first", "P Lab 3"),
+    ("excused", "P Lab 1"), ("excused", "P Lab 3"),
+    ("last", "P Lab 1"), ("last", "P Lab 2"), ("last", "P Lab 3")]
 @
 
 \subsection{When the summary module refuses a grade}
@@ -2190,6 +2715,7 @@ results_parser.add_argument("--missing",
        <<missing module behaviour>>
        "What counts as a passing grade is decided by the summary module, "
        "not by -F/--filter-grades, which only filters grade output. "
+       "Assignments that a student is excused from are not listed. "
        "Works with -a (single assignments), -A (assignment groups), and "
        "-M (modules).")
 @
@@ -2573,11 +3099,14 @@ The shared engine's signature change is the loud kind: a module that
 now raises [[TypeError]] instead of quietly producing a wrong report, and
 a module that forwards a passing predicate to the engine is precisely the
 caller this change requires someone to look at.
+
+Whatever the module answers, an assignment that the student is excused from is
+not missing, so we take those away (\cref{sec:excused-missing}).
 <<let [[missing_results]] be the result of [[missing.missing_assignments]]>>=
-missing_results = missing.missing_assignments(
+missing_results = without_excused(missing.missing_assignments(
   assignments_list, users_list,
   optional_assignments=args.optional_assignments
-)
+))
 @
 
 The two regexes differ precisely on the grade that decides this report,
@@ -2637,17 +3166,13 @@ command line.
 The student failed the only assignment, so the report must name it.
 
 <<test functions>>=
-def test_missing_report_ignores_the_display_filter(monkeypatch):
-  course = SimpleNamespace(id=5, course_code="DD1301")
-  user = MissingPathUser(1, "student1")
-  assignment = SimpleNamespace(name="Homework 1", course=course)
-  assignment.get_submission = Mock(
-    return_value=SimpleNamespace(
-      grade="F",
-      submitted_at=None,
-      graded_at="2026-01-10T10:00:00Z",
-    )
-  )
+def test_missing_report_ignores_the_display_filter(
+    monkeypatch, grading_objects):
+  user = grading_objects.user(login_id="student1")
+  assignment = grading_objects.graded(
+    grading_objects.submission("F", graded_at="2026-01-10T10:00:00Z"),
+    name="Homework 1")
+  assignment.course = SimpleNamespace(id=5, course_code="DD1301")
 
   # A -S module that provides no missing_assignments(), so the shared
   # implementation in this module runs.
@@ -2664,6 +3189,11 @@ def test_missing_report_ignores_the_display_filter(monkeypatch):
 And now the compatibility claim: a module written against the documented
 [[passing_regex=None]] protocol is still called, and receives its own
 default rather than anything from [[-F]].
+The module here only records its arguments, which shows what the engine
+passed.
+We also name an optional assignment, since that option must still arrive.
+The signature names these two options and nothing else, so an argument that
+older modules do not know would stop the test with a [[TypeError]].
 
 <<test functions>>=
 def test_missing_report_calls_a_legacy_module_signature(monkeypatch):
@@ -2688,6 +3218,219 @@ def test_missing_report_calls_a_legacy_module_signature(monkeypatch):
   assert list(results_module.summarize_assignments(None, args)) == []
   assert recorded == {"passing_regex": None,
                       "optional_assignments": ["^Optional:"]}
+@
+
+\subsubsection{Excused students are not missing anything}
+\label{sec:excused-missing}
+
+A student who is excused from an assignment is done with it, so a reminder
+would be wrong.
+The missing modules cannot tell, for the same reason as the summaries: they
+see a submission without a grade (\cref{sec:excused-results}).
+Here it is simpler to set right, since the report is one row for each
+assignment.
+We take away the rows of those that the student is excused from, whichever
+module reported them.
+What remains is right for the disjunctive modules too, which report every
+attempt when none has passed: an excuse is no pass, so the other attempts are
+still asked for.
+(As for the summaries, we go by what has been read.
+A module of a teacher's own that reports an assignment without having read the
+student's submission can therefore still have it listed, unless the submission
+was in the cache already.)
+<<functions>>=
+def without_excused(missing_results):
+  """
+  Yields the tuples (user, assignment, reason) of missing_results, except
+  for the assignments that the user is excused from.
+  """
+  for user, assignment, reason in missing_results:
+    if not is_excused(user, assignment):
+      yield user, assignment, reason
+@
+
+Let's verify it on all three paths, with the default missing module and with
+one of the grading modules' own.
+The student is excused from the second lab and has not done the first.
+<<test functions>>=
+@pytest.mark.parametrize("summarizer", ["summarize_assignments",
+                                        "summarize_assignment_groups",
+                                        "summarize_modules"])
+@pytest.mark.parametrize("module", [None, "canvaslms.grades.disjunctmax"])
+def test_an_excused_assignment_is_not_missing(
+    monkeypatch, grading_objects, summarizer, module):
+  labs = [grading_objects.graded(submission, name=name)
+          for name, submission in [
+            ("Lab 1", grading_objects.submission(None)),
+            ("Lab 2", excused_submission(grading_objects))]]
+  if module is None:
+    monkeypatch.setattr(results_module, "load_module",
+                        lambda _: SimpleNamespace())
+
+  rows = summarize_labs(monkeypatch, summarizer, labs,
+                        [grading_objects.user()], missing=True,
+                        summary_module=module)
+
+  assert [row[3] for row in rows] == ["Lab 1"]
+@
+
+No grading module may report an excused assignment, nor may the excuse change
+what it reports of the others.
+We use the groups of \cref{sec:excused-results} again: what a module reports
+must be what it reports of the assignments that remain.
+<<test functions>>=
+@pytest.mark.parametrize("name", GRADING_MODULES)
+def test_no_grading_module_misses_an_excused_assignment(
+    grading_objects, name):
+  module = results_module.load_module(f"canvaslms.grades.{name}")
+  user = grading_objects.user()
+
+  for kinds, group, counted_kinds, counted in groups_with_excuses(
+      grading_objects, name):
+    missing = list(results_module.without_excused(
+      module.missing_assignments(group, [user])))
+
+    assert missing == list(module.missing_assignments(counted, [user])), (
+      kinds, counted_kinds)
+@
+
+\subsubsection{Excuses that come and go}\label{sec:excuse-freshness}
+
+The tests so far had their submissions fresh.
+In use, most come from the cache, and an excuse is given after the first run.
+So let's run the whole command twice, against a Canvas whose answers we
+control and with the submissions grown old in between.
+Lab 1 is passed throughout, while Lab 2 changes: a failed lab is excused, or
+an excused lab is graded after all, whereby Canvas withdraws the excuse.
+We also let the first run store submissions without any attribute [[excused]],
+as another version may have done.
+Then the report and the list of what is missing must both follow.
+<<test functions>>=
+def lab_submission_json(assignment_id, grade, excused=None):
+  """Student 1's submission to a lab, `excused` only if given"""
+  submission = graded_submission_json(1, 90)
+  submission.update(assignment_id=assignment_id, id=100 + assignment_id,
+                    grade=grade)
+  if excused is not None:
+    submission["excused"] = excused
+  submission["submission_history"] = [dict(submission)]
+  return submission
+
+def labs_course(*lab_ids):
+  """A course whose group Labs has these labs, and whose only student is 1"""
+  responses.get(f"{API}/courses/1/assignments",
+                json=[{"id": lab_id, "name": f"Lab {lab_id}", "course_id": 1,
+                       "assignment_group_id": 3, "published": True,
+                       "due_at": None} for lab_id in lab_ids])
+  responses.get(f"{API}/courses/1/assignment_groups",
+                json=[{"id": 3, "name": "Labs", "position": 1,
+                       "group_weight": 0}])
+  responses.get(f"{API}/courses/1/search_users", json=[student_json(1)])
+  responses.get(f"{API}/courses/1/users/90",
+                json={"id": 90, "name": "Grader A", "login_id": "gradera"})
+  return canvasapi.course.Course(
+    Canvas(SERVER, "token")._Canvas__requester,
+    {"id": 1, "course_code": "SBX101", "name": "Sandbox"})
+
+def results_output(capsys, course, *options):
+  """The rows that `canvaslms results -c SBX101 options` prints"""
+  parser = argparse.ArgumentParser()
+  results_module.add_command(parser.add_subparsers())
+  args = parser.parse_args(["results", "-c", "SBX101", *options])
+  args.delimiter = "\t"
+  capsys.readouterr()
+  with patch("canvaslms.cli.courses.process_course_option",
+             return_value=[course]):
+    try:
+      results_module.results_command({}, None, args)
+    except canvaslms.cli.EmptyListError:
+      pass
+  return [line.split("\t") for line in capsys.readouterr().out.splitlines()]
+
+def let_submissions_grow_old(course):
+  """Make the cached submissions older than their time to live"""
+  for assignment in course.get_assignments():
+    submission = assignment.cached_submission(1)
+    object.__setattr__(submission, "_last_refresh",
+                       dt.datetime.now() - dt.timedelta(days=1))
+
+GRADED_THEN_EXCUSED = [("F", False), (None, True)]
+FAILED_BY_OLD_VERSION = [("F", None), (None, True)]
+EXCUSED_THEN_FAILED = [(None, True), ("F", False)]
+EXCUSED_THEN_PASSED = [(None, True), ("P", False)]
+
+@pytest.mark.parametrize("states, grades, missing", [
+  (GRADED_THEN_EXCUSED, ["F", "P"], [["Lab 2"], []]),
+  (FAILED_BY_OLD_VERSION, ["F", "P"], [["Lab 2"], []]),
+  (EXCUSED_THEN_FAILED, ["P", "F"], [[], ["Lab 2"]]),
+  (EXCUSED_THEN_PASSED, ["P", "P"], [[], []]),
+])
+@responses.activate
+def test_a_changed_excuse_is_noticed_when_a_changed_grade_is(
+    capsys, monkeypatch, states, grades, missing):
+  monkeypatch.setattr(results_module.users, "UNREAD_ROSTERS", set())
+  course = labs_course(1, 2)
+  listing = [responses.get(f"{API}/courses/1/students/submissions",
+                           json=[lab_submission_json(1, "P", False),
+                                 lab_submission_json(2, *state)])
+             for state in states]
+
+  for grade, missing_labs in zip(grades, missing):
+    [row] = results_output(capsys, course, "-A", "Labs", "-F")
+    assert row[3] == grade
+    rows = results_output(capsys, course, "-A", "Labs", "--missing")
+    assert [row[3] for row in rows] == missing_labs
+    let_submissions_grow_old(course)
+
+  assert [answer.call_count for answer in listing] == [1, 1]
+@
+
+The counts at the end say that the question costs no request when the
+submissions are in the cache.
+Neither may it when Canvas has no submission, which is where asking would be
+expensive.
+Lab 2 is not assigned to this student here, so Canvas leaves it out of the
+listing and answers 404 when the module asks for it.
+The module asks once, and so does the missing module, and we never do.
+(For a student who is excused from another lab the summary is computed twice,
+and the module then asks twice.
+That is the price of leaving its loop to the module; the combination is rare.)
+<<test functions>>=
+@responses.activate
+def test_the_question_of_an_excuse_costs_no_request(capsys, monkeypatch):
+  monkeypatch.setattr(results_module.users, "UNREAD_ROSTERS", set())
+  course = labs_course(1, 2)
+  responses.get(f"{API}/courses/1/students/submissions",
+                json=[lab_submission_json(1, "P", False)])
+  unassigned = responses.get(
+    f"{API}/courses/1/assignments/2/submissions/1", status=404,
+    json={"errors": [{"message": "The specified resource does not exist."}]})
+
+  [row] = results_output(capsys, course, "-A", "Labs", "-F")
+  assert row[3] == "F"
+  assert unassigned.call_count == 1
+
+  [row] = results_output(capsys, course, "-A", "Labs", "--missing")
+  assert row[4] == "no submission exists"
+  assert unassigned.call_count == 2
+@
+
+The listing of single assignments needs no rule, since it prints grades as
+they are and an excused submission has none.
+There must be no row for it, not even when [[-F]] asks for the fails, and also
+not when the student had failed before.
+<<test functions>>=
+@responses.activate
+def test_an_excused_submission_has_no_row(capsys, monkeypatch):
+  monkeypatch.setattr(results_module.users, "UNREAD_ROSTERS", set())
+  course = labs_course(1)
+  for state in GRADED_THEN_EXCUSED:
+    responses.get(f"{API}/courses/1/students/submissions",
+                  json=[lab_submission_json(1, *state)])
+
+  assert len(results_output(capsys, course, "-a", "Lab 1", "-F")) == 1
+  let_submissions_grow_old(course)
+  assert results_output(capsys, course, "-a", "Lab 1", "-F") == []
 @
 
 All that is missing now is the optional assignments argument for the parser.
