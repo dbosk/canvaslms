@@ -2164,29 +2164,75 @@ there.
 Without [[-r]], Canvas has already decided who is in a group, and we neither
 filter nor pay for the roster.
 <<return the group members matching the user regex>>=
-users = list()
-with_role = {}
-for group in process_group_options(canvas, args):
-  group_users = list(group.get_users())
-  for user in group_users:
-    canvaslms.cli.utils.ensure_user_attrs(user)
-  if getattr(args, "role_given", False):
-    <<keep the [[group_users]] who have the role in the group's course>>
-  users.extend(filter_users_by_regex(group_users, args.user))
+members = [(group, canvaslms.cli.utils.ensure_user_attrs(user))
+           for group in process_group_options(canvas, args)
+           for user in group.get_users()]
+if getattr(args, "role_given", False):
+  members = members_with_role(members, args.role,
+                              courses.miss_refresh_limit(args))
 
+users = list(filter_users_by_regex([user for _, user in members], args.user))
 if not users:
   raise canvaslms.cli.EmptyListError("No users found in the specified groups")
 return users
 @
 
-Many groups share a course, so we look up each course once.
-<<keep the [[group_users]] who have the role in the group's course>>=
-course = group_course(group)
-if course.id not in with_role:
-  with_role[course.id] = {
-    user.id for user in list_users([course], [args.role])}
-group_users = [user for user in group_users
-               if user.id in with_role[course.id]]
+The groups and the roster are cached each on its own, so a student who joined
+the course and a group yesterday can be in the one and not in the other.
+Such a member has no role that we know of, and must not be left out without a
+word: the teacher asked for the students of the group and would grade all but
+one.
+It is a miss like that of a name on the roster (\cref{sec:refresh-on-miss}),
+except that it takes only one member to be one: the roster has the others.
+So we fetch the rosters that lack someone once more, all in one call, and name
+those who are still missing.
+Who is on the roster with another role is not missing, that is what [[-r]] is
+for.
+A roster that we may not read lacks everyone; then [[list_users]] has said that
+it skipped the course, and we add nothing.
+<<functions>>=
+def members_with_role(members, role, max_listings=None):
+  """Return the `(group, user)` pairs of `members` with `role` in the course.
+
+  Refreshes the rosters that lack a member, see retry_after_miss for
+  `max_listings`, and warns about members who are on no roster.
+  """
+  members = [(group_course(group), group, user) for group, user in members]
+  course_list = list({course.id: course for course, _, _ in members}.values())
+
+  def ids_on_rosters(roles):
+    return {(user.course.id, user.id) for course in course_list
+            if course.id not in UNREAD_ROSTERS
+            for user in list_users([course], roles)}
+
+  def without_role():
+    known = ids_on_rosters([])
+    return [(course, user) for course, _, user in members
+            if (course.id, user.id) not in known
+            and course.id not in UNREAD_ROSTERS]
+
+  missing = without_role()
+  for _ in retry_after_miss(
+      lambda: [] if missing and without_role() else [True],
+      [(course, "user")
+       for course in {course.id: course for course, _ in missing}.values()],
+      max_listings):
+    missing = without_role()
+  <<warn about the [[missing]] members>>
+
+  with_role = ids_on_rosters([role])
+  return [(group, user) for course, group, user in members
+          if (course.id, user.id) in with_role]
+@
+
+A student may be in several of the groups, but is missing once.
+<<warn about the [[missing]] members>>=
+for course in {course.id: course for course, _ in missing}.values():
+  names = dict.fromkeys(str(user) for in_course, user in missing
+                        if in_course.id == course.id)
+  canvaslms.cli.warn(
+    f"{course.name}: left out {', '.join(names)}, who are in the selected "
+    f"groups but not on the course's roster, so their role is unknown")
 @
 
 Normalizing the members before matching is not optional:
@@ -2294,6 +2340,68 @@ def test_role_narrows_the_group_members(self, monkeypatch, role, name):
     result = users_module.process_user_or_group_option(None, args)
 
     assert [user.name for user in result] == [name]
+@
+
+A member whom the cached roster lacks is one we know no role of.
+We let the course have listed Tove alone an hour ago, and let Canvas answer
+with the others now, but never with Bo.
+The roster is then fetched again, once, and only if someone is missing.
+<<user or group option test methods>>=
+def roster(self, *names):
+    """Return users as Canvas lists them, Tove a TA and others students"""
+    ids = {"Tove Assistant": 100, "Alice Student": 101, "Bo Left": 102}
+    return [{"id": ids[name], "name": name, "enrollments": [
+                {"type": "TaEnrollment" if name.startswith("Tove")
+                 else "StudentEnrollment"}]} for name in names]
+
+@responses.activate
+@pytest.mark.parametrize("members, role, selected, requests, unknown", [
+    (["Tove Assistant"], "ta", ["Tove Assistant"], 0, None),
+    (["Tove Assistant", "Alice Student"], "student",
+     ["Alice Student"], 1, None),
+    (["Tove Assistant", "Alice Student", "Bo Left"], "ta",
+     ["Tove Assistant"], 1, "Bo Left"),
+])
+def test_members_missing_from_the_roster(self, monkeypatch, caplog, members,
+                                         role, selected, requests, unknown):
+    url = f"{GROUPS_API}/courses/1/search_users"
+    responses.get(url, json=self.roster("Tove Assistant"))
+    group = self.group_of(monkeypatch, *members)
+    group.course = Course(Canvas("https://canvas.example.invalid",
+                                 "token")._Canvas__requester,
+                          {"id": 1, "name": "Course", "course_code": "C1"})
+    users_module.list_users([group.course], [])
+    group.course.user_all_fetched = datetime.now() - timedelta(hours=1)
+    listing = responses.replace(responses.GET, url, json=self.roster(
+        "Tove Assistant", "Alice Student"))
+    args = self.parser().parse_args(["-G", "Group X", "-r", role])
+
+    result = users_module.process_user_or_group_option(None, args)
+
+    assert [user.name for user in result] == selected
+    assert listing.call_count == requests
+    assert [unknown] * bool(unknown) == [
+        unknown for record in caplog.records
+        if f"{unknown}" in record.getMessage()]
+    assert len(caplog.records) == bool(unknown)
+
+@responses.activate
+def test_a_roster_that_cannot_be_read_is_one_warning(self, monkeypatch,
+                                                     caplog):
+    """Then we know no role at all, and there is no use naming everyone"""
+    responses.get(f"{GROUPS_API}/courses/1/search_users", status=403, json={})
+    group = self.group_of(monkeypatch, "Tove Assistant", "Alice Student")
+    group.course = Course(Canvas("https://canvas.example.invalid",
+                                 "token")._Canvas__requester,
+                          {"id": 1, "name": "Course", "course_code": "C1"})
+    monkeypatch.setattr(users_module, "UNREAD_ROSTERS", set())
+    args = self.parser().parse_args(["-G", "Group X", "-r", "ta"])
+
+    with pytest.raises(canvaslms.cli.EmptyListError):
+        users_module.process_user_or_group_option(None, args)
+
+    assert ["skipped" in record.getMessage()
+            for record in caplog.records] == [True]
 @
 
 Finally, requiring a selection: a group alone must satisfy it, while a bare
