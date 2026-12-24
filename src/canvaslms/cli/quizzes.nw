@@ -53,6 +53,7 @@ import responses
 import yaml
 from unittest.mock import MagicMock, create_autospec, patch
 
+import contextlib
 from canvasapi.assignment import Assignment, AssignmentGroup
 from canvasapi.content_migration import ContentMigration, MigrationIssue
 from canvasapi.course import Course
@@ -7315,6 +7316,7 @@ def create_command(config, canvas, args):
 
   # Create the quiz
   requester = canvas._Canvas__requester
+  <<wait with publishing a Classic Quiz that gets questions>>
   if quiz_type == "new":
     quiz = create_new_quiz(course, requester, quiz_params)
   else:
@@ -7339,14 +7341,108 @@ def create_command(config, canvas, args):
     success, failed = add_new_quiz_items(course, quiz_id, requester, items)
     print(f"Added {success} question(s), {failed} failed")
   elif quiz_type == "classic" and items:
-    # For classic quizzes, we need to get the quiz object to add questions
-    try:
-      quiz_obj = course.get_quiz(quiz_id)
-      print(f"Adding {len(items)} question(s)...")
-      success, failed = add_classic_questions(quiz_obj, items)
-      print(f"Added {success} question(s), {failed} failed")
-    except Exception as e:
-      canvaslms.cli.warn(f"Failed to add questions: {e}")
+    <<add the questions of a Classic Quiz and publish it>>
+@
+
+\paragraph{A Classic Quiz is published last.}
+Students get the version of a Classic Quiz that Canvas stored when it was
+published.
+Questions added later are not in it: a quiz that was published first had no
+questions and no points, also when we published it once more (sandbox,
+December 2026).
+So we create the quiz unpublished, add its questions and then publish it.
+<<wait with publishing a Classic Quiz that gets questions>>=
+publish_last = (quiz_type == "classic" and quiz_data['items']
+                and quiz_params.pop('published', False))
+@
+
+If Canvas refuses a question, the quiz is not what the file says, and we leave
+it unpublished for the teacher to look at.
+<<add the questions of a Classic Quiz and publish it>>=
+try:
+  quiz_obj = course.get_quiz(quiz_id)
+  print(f"Adding {len(items)} question(s)...")
+  success, failed = add_classic_questions(quiz_obj, items)
+  print(f"Added {success} question(s), {failed} failed")
+  if publish_last and not failed:
+    quiz_obj.edit(quiz={'published': True})
+except CanvasException as e:
+  canvaslms.cli.err(1, f"Failed to add questions: {e}")
+if failed:
+  canvaslms.cli.err(1, f"{failed} question(s) could not be added" + (
+    "; the quiz is not published" if publish_last else ""))
+@
+
+The same holds for a quiz that is already published: a question that is
+added, changed or deleted stays unseen until the quiz is saved, which the web
+interface offers with a button.
+We found no way to do that through the API short of unpublishing the quiz,
+which Canvas doesn't allow once a student has started it.
+So the three functions that change questions tell the user.
+<<functions>>=
+def warn_unsaved_questions(quiz):
+  """Warn that students do not see changed questions, if `quiz` is published"""
+  if getattr(quiz, 'published', False):
+    canvaslms.cli.warn(
+      f"{quiz.title} is published: students see the changed questions first "
+      "when you open the quiz in the web interface and click Save It Now")
+@
+
+Let's verify the order of events on a Classic Quiz whose requests we answer
+ourselves: it is created unpublished, gets its questions, and is then
+published, unless a question was refused.
+<<test functions>>=
+@pytest.mark.parametrize("published, refused, expected", [
+  (True, False, ['create', 'question', 'publish']),
+  (False, False, ['create', 'question']),
+  (True, True, ['create', 'question'])])
+def test_a_classic_quiz_is_published_after_its_questions(
+    monkeypatch, tmp_path, caplog, published, refused, expected):
+  events, course = [], cached_course()
+  quiz = make_classic_quiz(course)
+  def add_question(question):
+    events.append('question')
+    if refused:
+      raise CanvasException("refused")
+  quiz.create_question.side_effect = add_question
+  quiz.edit.side_effect = lambda quiz: events.append(
+    'publish' if quiz == {'published': True} else quiz)
+  stub_canvas_method(course, "get_quiz", quiz)
+  class Sent(dict):
+    def update(self, params):
+      events.append('create')
+      super().update(params)
+  sent = Sent()
+  contents = json.dumps({
+    "quiz_type": "classic", "settings": {"title": "Q", "published": published},
+    "questions": [{"question_name": "one"}]})
+
+  with pytest.raises(SystemExit) if refused else contextlib.nullcontext():
+    create_quiz_from_file(monkeypatch, tmp_path, 'q.json', contents,
+                          course=course, sent=sent)
+
+  assert events == expected and not sent.get('published')
+  assert ('not published' in caplog.text) is (refused and published)
+
+def test_a_classic_quiz_without_questions_is_published_at_once(
+    monkeypatch, tmp_path):
+  assert create_quiz_from_file(
+    monkeypatch, tmp_path, 'q.json', '{"quiz_type": "classic", '
+    '"settings": {"title": "Q", "published": true}}')['published'] is True
+
+@pytest.mark.parametrize("published", [True, False])
+def test_changed_questions_of_a_published_quiz_must_be_saved(
+    caplog, published):
+  quiz = make_classic_quiz(published=published)
+  quiz.get_question.return_value = make_question(1)
+  for change in (
+      lambda: quizzes.add_classic_questions(quiz, [{'question_name': 'Q'}]),
+      lambda: quizzes.update_classic_question(quiz, 1, {'points_possible': 2}),
+      lambda: quizzes.delete_classic_question(quiz, 1)):
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+      change()
+    assert ('Save It Now' in caplog.text) is published
 @
 
 Without [[-f]] the structure is the one [[read_quiz_from_file]] would have
@@ -17709,7 +17805,10 @@ For range answers, use [[start]] and [[end]].  For precision answers, use
 
 \paragraph{Calculated (formula) questions}
 Calculated questions use [[calculated_question]] type.  Define variables and
-a formula; Canvas generates answer sets:
+a formula, and the answers: each gives values for the variables and the
+result, and a student gets one of them.
+Only the web interface computes answers, and a question sent without them has
+none (sandbox, December 2026):
 \begin{verbatim}
 {
   "question_name": "Formula",
@@ -17719,7 +17818,13 @@ a formula; Canvas generates answer sets:
   "formulas": [{"formula": "2*x + 1"}],
   "variables": [{"name": "x", "min": 1, "max": 10, "scale": 0}],
   "formula_decimal_places": 0,
-  "answer_tolerance": 0
+  "answer_tolerance": 0,
+  "answers": [
+    {"variables": [{"name": "x", "value": 2}], "answer": 5,
+     "answer_weight": 100},
+    {"variables": [{"name": "x", "value": 7}], "answer": 15,
+     "answer_weight": 100}
+  ]
 }
 \end{verbatim}
 
@@ -19054,6 +19159,8 @@ def add_classic_questions(quiz, questions):
               file=sys.stderr)
         failed += 1
 
+  if success:
+    warn_unsaved_questions(quiz)
   return success, failed
 @
 
@@ -19612,6 +19719,7 @@ def update_classic_question(quiz, question_id, update_data):
     question_type = update_data.get('question_type', question.question_type)
     question.edit(question=classic_question_for_create(update_data,
                                                        question_type))
+    warn_unsaved_questions(quiz)
     return True
   except Exception as e:
     canvaslms.cli.warn(f"Failed to update Classic Quiz question: {e}")
@@ -19661,9 +19769,11 @@ def test_update_classic_question_leaves_other_edits_unchanged():
   to_text = {'question_type': 'short_answer_question',
              'answers': [{'text': 'exact', 'weight': 100, 'exact': 1}]}
   rename_only = {'question_name': 'Renamed'}
-  for update_data in [to_text, rename_only]:
+  for update_data, expected in [
+      (to_text, {**to_text, 'answers': {'0': to_text['answers'][0]}}),
+      (rename_only, rename_only)]:
     assert quizzes.update_classic_question(quiz, 1, update_data)
-    assert question.edit.call_args.kwargs['question'] == update_data
+    assert question.edit.call_args.kwargs['question'] == expected
 @
 
 
@@ -19890,6 +20000,7 @@ def delete_classic_question(quiz, question_id):
   try:
     question = quiz.get_question(question_id)
     question.delete()
+    warn_unsaved_questions(quiz)
     return True
   except Exception as e:
     canvaslms.cli.warn(f"Failed to delete Classic Quiz question: {e}")
@@ -21129,13 +21240,15 @@ def test_a_group_is_exported_at_its_own_position():
   assert folded_order(listing, {7: 3}) == ['q3', 'q1', 'G7', 'match', 'q2']
   assert folded_order([('h', 8)] + listing, {7: 3, 8: 6}) == [
     'q3', 'q1', 'G7', 'match', 'q2', 'G8']
+  assert folded_order([('gA', 7), ('gC', 8), ('q1', None), ('q2', None)],
+                      {7: 2, 8: 3}) == ['q1', 'G7', 'G8', 'q2']
   assert folded_order(listing, {7: None}) == [
     'q3', 'G7', 'q1', 'match', 'q2']
 
 def test_export_says_that_canvas_counts_more_questions(caplog):
   questions = [make_question(1),
                make_question(2, question_type='text_only_question')]
-  for count, warned in ((1, False), (3, True)):
+  for count, warned in ((1, False), (2, True)):
     caplog.clear()
     quiz = make_classic_quiz(question_count=count)
     quiz.get_questions.return_value = questions
