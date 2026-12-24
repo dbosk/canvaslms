@@ -9733,7 +9733,8 @@ def read_quiz_from_file(filepath):
         Dictionary with:
             'format': 'json'|'yaml'|'frontmatter'
             'settings': dict of quiz settings
-            'instructions': str, the quiz body (empty if the file has none)
+            'instructions': str, the quiz body, or None if a JSON or YAML
+                file does not state one
             'items': list or None (questions, for json/yaml)
             'quiz_type': 'new'|'classic' or None
 
@@ -10247,16 +10248,27 @@ in the output says so; the quiz simply loses its instructions.
 
 Reading whichever key the file uses restores the invariant.  We put that
 choice in one function, so that every site deriving a body from a settings
-dictionary derives it the same way:
+dictionary derives it the same way.
+
+A file need not state the body at all.  Someone who wants to move a deadline
+writes a file with a title and a [[due_at]], and that file says nothing about
+the instructions, which is not the same as saying that there are none.
+Answering the empty string for both made such a file erase the instructions of
+the quiz.  The function therefore answers [[None]] when the settings state
+neither key, and [[apply_quiz_edit]] leaves the text on Canvas alone then.  A
+key that is there but empty or [[null]] still clears the text: whoever wrote
+it said so.
 
 <<functions>>=
 def quiz_body_from_settings(settings):
   """Return the body carried by a quiz settings dictionary
 
   New Quiz exports store the body under 'instructions', Classic Quiz
-  exports under 'description'.  Returns the empty string if the settings
-  carry neither.
+  exports under 'description'.  Returns the empty string if the key is
+  there but empty, and None if the settings carry neither key.
   """
+  if 'instructions' not in settings and 'description' not in settings:
+    return None
   return settings.get('instructions') or settings.get('description') or ''
 @
 
@@ -10291,7 +10303,11 @@ def test_quiz_body_from_settings_reads_either_key():
 
   assert quizzes.quiz_body_from_settings({'description': body}) == body
   assert quizzes.quiz_body_from_settings({'instructions': body}) == body
-  assert quizzes.quiz_body_from_settings({'title': 'Exam'}) == ''
+
+def test_quiz_body_from_settings_tells_empty_from_absent():
+  assert quizzes.quiz_body_from_settings({'title': 'Exam'}) is None
+  assert quizzes.quiz_body_from_settings({'instructions': ''}) == ''
+  assert quizzes.quiz_body_from_settings({'description': None}) == ''
 @
 
 The formats also disagree about the unit of [[time_limit]], and the
@@ -10301,8 +10317,17 @@ convert inside the loop, where the quiz type is known, and leave the JSON and
 YAML settings alone because they already carry Canvas's units
 (\cref{sec:front-matter-time-limit}).
 
+The formats differ in the language of the body as well.  Front matter is
+followed by Markdown, but the [[instructions]] of a JSON or YAML file are the
+HTML that Canvas gave [[quizzes export]].  Converting that HTML as if it were
+Markdown changes it: \enquote{[[<p>Use 2*x*3.</p>]]} loses its asterisks to
+emphasis.  So the body is HTML for those two formats, whether or not the user
+gives [[--html]], just as [[quizzes create]] reads it
+(\cref{sec:quizzes-create}).
+
 <<apply settings from file>>=
 body = quiz_data['instructions']
+body_is_html = args.html or quiz_data['format'] in ('json', 'yaml')
 
 for quiz in quiz_list:
   if quiz_data['format'] in ('json', 'yaml'):
@@ -10310,13 +10335,103 @@ for quiz in quiz_list:
   else:
     api_settings = convert_front_matter_units(settings, is_new_quiz(quiz))
 
-  success = apply_quiz_edit(quiz, api_settings, body, requester, args.html,
-                            args=args)
+  success = apply_quiz_edit(quiz, api_settings, body, requester,
+                            body_is_html, args=args)
   if success:
     print(f"Updated quiz: {quiz.title}")
     <<update quiz module membership from file>>
   else:
     canvaslms.cli.warn(f"Failed to update quiz: {quiz.title}")
+@
+
+Let's verify both on the way from a real file to the request that reaches
+Canvas.  The quiz, its course and their requester are real; [[responses]]
+stands in for Canvas, which a test must not write to.  The helper returns the
+fields the quiz was sent, whichever encoding its API uses.
+<<test functions>>=
+def quiz_on_canvas(kind, title="Exam"):
+  """A real quiz of `kind`, 'new' or 'classic', and Canvas's answer to edits
+
+  Returns the quiz and the registered answer, whose calls are the edits.
+  """
+  course = wrapped_course()
+  if kind == "new":
+    quiz = NewQuiz(course._requester,
+                   {"id": "7", "course_id": 1, "title": title})
+    write = responses.patch(f"{NEW_QUIZZES_API}/courses/1/quizzes/7",
+                            json={"id": "7", "title": title})
+  else:
+    quiz = Quiz(course._requester,
+                {"id": 5, "course_id": 1, "title": title})
+    write = responses.put(f"{CACHE_API}/courses/1/quizzes/5",
+                          json={"id": 5, "title": title})
+  quiz.course = course
+  return quiz, write
+
+def fields_sent(write):
+  """The quiz fields of the only request `write` answered"""
+  [call] = write.calls
+  body = call.request.body
+  if isinstance(body, bytes) or body.startswith('{'):
+    return json.loads(body)['quiz']
+  pairs = urllib.parse.parse_qsl(body, keep_blank_values=True)
+  return {key.removeprefix('quiz[').removesuffix(']'): value
+          for key, value in pairs}
+
+def run_edit_from_file(monkeypatch, tmp_path, quiz, name, contents,
+                       replace_items=False):
+  """Run quizzes edit -f on a file with `contents` for the one `quiz`"""
+  path = tmp_path / name
+  path.write_text(contents, encoding='utf-8')
+  monkeypatch.setattr(quizzes.courses, "process_course_option",
+                      lambda canvas, args: [quiz.course])
+  monkeypatch.setattr(quizzes, "selected_quizzes",
+                      lambda course_list, args: [quiz])
+  canvas = Canvas("https://canvas.example.invalid", "token")
+  args = argparse.Namespace(file=str(path), assignment="Exam", course="SBX",
+                            replace_items=replace_items, html=False)
+  quizzes.edit_command({}, canvas, args)
+
+HTML_WITH_STARS = '<p>Use 2*x*3 and a_b_c.</p>'
+
+@responses.activate
+@pytest.mark.parametrize("kind,key", [("new", "instructions"),
+                                      ("classic", "description")])
+@pytest.mark.parametrize("name", ["quiz.json", "quiz.yaml"])
+def test_edit_sends_the_html_of_a_json_or_yaml_file_as_it_is(
+    monkeypatch, tmp_path, kind, key, name):
+  quiz, write = quiz_on_canvas(kind)
+  settings = {'settings': {'title': 'Exam', key: HTML_WITH_STARS}}
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, name,
+                     json.dumps(settings) if name.endswith('json')
+                     else yaml.safe_dump(settings))
+
+  assert fields_sent(write)[key] == HTML_WITH_STARS
+@
+
+A file that does not mention the body must leave it alone, an empty body must
+clear it, and front matter, whose body cannot be absent, goes on clearing it.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind,key", [("new", "instructions"),
+                                      ("classic", "description")])
+@pytest.mark.parametrize("name,contents,body", [
+  ("quiz.json", '{"title": "Exam"}', None),
+  ("quiz.yaml", 'settings:\n  title: Exam\n', None),
+  ("quiz.json", '{"title": "Exam", "KEY": ""}', ''),
+  ("quiz.yaml", 'title: Exam\nKEY:\n', ''),
+  ("quiz.md", '---\ntitle: Exam\n---\n', ''),
+])
+def test_edit_clears_the_instructions_only_when_the_file_says_so(
+    monkeypatch, tmp_path, kind, key, name, contents, body):
+  quiz, write = quiz_on_canvas(kind)
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, name,
+                     contents.replace("KEY", key))
+
+  assert fields_sent(write).get(key) == body
+  assert fields_sent(write)['title'] == 'Exam'
 @
 
 In interactive mode, we process each quiz one at a time, opening the editor
@@ -11538,7 +11653,8 @@ def apply_quiz_edit(quiz, attributes, body, requester, html_mode=False,
   Args:
     quiz: Quiz object to update
     attributes: Dictionary of attributes from YAML front matter
-    body: Instructions/description content
+    body: Instructions/description content; empty clears the text on
+      Canvas, None leaves it alone
     requester: Canvas API requester
     html_mode: If True, body is already HTML
     args: Command-line arguments; when given, symbolic links in the
@@ -11547,9 +11663,9 @@ def apply_quiz_edit(quiz, attributes, body, requester, html_mode=False,
   Returns:
     True on success, False on failure
   """
-  if html_mode:
+  if html_mode or body is None:
     html_body = body
-  elif body and body.strip():
+  elif body.strip():
     html_body = content.markdown_to_html(body)
   else:
     html_body = ''
@@ -11773,7 +11889,9 @@ body becomes the caller's job---which is what
 [[quiz_body_from_settings]] discharges.
 
 We still send an empty body rather than omitting the key, so that clearing
-the Markdown body in the editor clears the description on Canvas.
+the Markdown body in the editor clears the description on Canvas.  Only
+[[None]], which is how a JSON or YAML file that states no body arrives, sends
+nothing.
 
 Three keys in a settings mapping are ours rather than Canvas's: [[id]] and
 [[regex]] identify the quiz for round trips (\cref{sec:quizzes-create} and
@@ -11866,7 +11984,7 @@ def quiz_attributes_to_api_params(attributes, is_new, html_body):
   Args:
     attributes: Dictionary of attributes from YAML
     is_new: True if this is a New Quiz
-    html_body: HTML content for instructions/description
+    html_body: HTML content for instructions/description, None to send none
 
   Returns:
     Dictionary suitable for Canvas API (nested for New Quizzes)
@@ -11904,8 +12022,8 @@ def quiz_attributes_to_api_params(attributes, is_new, html_body):
 
     params[key] = value
 
-  # Add body with appropriate field name (include even if empty to allow clearing)
-  params['instructions' if is_new else 'description'] = html_body
+  if html_body is not None:
+    params['instructions' if is_new else 'description'] = html_body
 
   return params
 @
