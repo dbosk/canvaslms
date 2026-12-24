@@ -6138,14 +6138,21 @@ The JSON output writes [[null]] for a rating it could not find, so we treat
 And we reject keys we do not know: a misspelt [[comment:]] would otherwise
 silently drop the comment, which a grader would only notice when a student
 asks where it went.
+
+Interactive grading reads the same format, but what it reads are changes
+(\cref{sec:grading-file-read}): there a [[null]] is something the grader put
+in place of a value, to take it away.
+With [[null_clears]] we therefore keep the [[None]] in the specification,
+which the translation turns into the removal of the field.
 <<constants>>=
-RUBRIC_SPEC_KEYS = ("rating", "points", "comments")
+RUBRIC_SPEC_KEYS = {"rating": str, "points": float, "comments": str}
 <<functions>>=
-def rubric_specs_from_data(data):
+def rubric_specs_from_data(data, null_clears=False):
   """Return the `(pattern, spec)` pairs of a loaded rubric file.
 
   `data` maps criteria to either a value, read like a command-line VALUE,
   or a mapping with any of the keys `rating`, `points` and `comments`.
+  A None is left out, or kept, to clear that field, if `null_clears`.
   Raises `ValueError` for anything else.
   """
   if not isinstance(data, dict):
@@ -6154,7 +6161,7 @@ def rubric_specs_from_data(data):
   specs = []
   for pattern, assessment in data.items():
     if assessment is None:
-      spec = {}
+      spec = dict.fromkeys(RUBRIC_SPEC_KEYS) if null_clears else {}
     elif isinstance(assessment, dict):
       <<check and copy the fields of [[assessment]] into [[spec]]>>
     else:
@@ -6172,14 +6179,12 @@ if unknown:
   raise ValueError(f"unknown keys for criterion '{pattern}': "
                    f"{', '.join(sorted(map(str, unknown)))}; "
                    f"expected {', '.join(RUBRIC_SPEC_KEYS)}")
-spec = {key: assessment[key] for key in RUBRIC_SPEC_KEYS
-        if assessment.get(key) is not None}
-if "points" in spec:
-  spec["points"] = float(spec["points"])
-if "rating" in spec:
-  spec["rating"] = str(spec["rating"])
-if "comments" in spec:
-  spec["comments"] = str(spec["comments"])
+spec = {}
+for key, convert in RUBRIC_SPEC_KEYS.items():
+  if assessment.get(key) is not None:
+    spec[key] = convert(assessment[key])
+  elif key in assessment and null_clears:
+    spec[key] = None
 @
 
 Reading the file is kept apart from interpreting it, so that the
@@ -6467,6 +6472,16 @@ def rating_with_points(points, criterion):
   return matches[0] if len(matches) == 1 else None
 @
 
+A specification can also ask to clear the rating or the points, with
+[[None]].
+As the rating and the points say the same thing, one cannot go without the
+other: a grader who clears the rating and leaves the points as they were wants
+no assessment, just as one who changes the rating wants its points.
+Sending the points alone would not even be possible, since Canvas would select
+the rating again.
+So clearing one clears both, unless the specification gives the other a new
+value.
+
 Later specifications for the same criterion update the fields of earlier
 ones, rather than replacing them.
 A file may thus set the rating and the comment, and a later [[-R]] adjust the
@@ -6476,7 +6491,7 @@ def resolve_rubric_specs(specs, rubric):
   """Translate `(pattern, spec)` pairs into assessment fields for `rubric`.
 
   Returns a dictionary mapping criterion IDs to the fields (`rating_id`,
-  `points`, `comments`) to set; a `rating_id` of None means to remove it.
+  `points`, `comments`) to set; a field of None means to remove it.
   """
   if not rubric:
     raise canvaslms.cli.EmptyListError("there is no rubric to assess")
@@ -6490,10 +6505,12 @@ def resolve_rubric_specs(specs, rubric):
 @
 
 <<translate [[spec]] for [[criterion]] into [[update]]>>=
-if "rating" in spec:
+if spec.get("rating") is not None:
   rating = match_rubric_item(spec["rating"],
                              criterion.get("ratings") or [], "rating")
-  points = spec.get("points", rating["points"])
+  points = spec.get("points")
+  if points is None:
+    points = rating["points"]
   if not points_fit_rating(points, rating, criterion):
     raise ValueError(
       f"rating '{rating['description']}' of '{criterion['description']}' "
@@ -6501,9 +6518,11 @@ if "rating" in spec:
       f"give only the rating or only the points")
   update["rating_id"] = rating["id"]
   update["points"] = points
-elif "points" in spec:
+elif spec.get("points") is not None:
   update["points"] = spec["points"]
   update["rating_id"] = rating_with_points(spec["points"], criterion)
+elif "rating" in spec or "points" in spec:
+  update["rating_id"] = update["points"] = None
 if "comments" in spec:
   update["comments"] = spec["comments"]
 @
@@ -6719,15 +6738,25 @@ if hasattr(submission, "refresh"):
   canvaslms.cli.utils.ensure_submission_attrs(submission)
 @
 
+A criterion that lost all its fields we leave out, since the assessment Canvas
+receives replaces the one it has: what is not sent is gone.
+When that leaves nothing at all, however, the request would be empty and
+change nothing, because [[canvasapi]] sends no parameter for an empty
+dictionary.
+Then we send each criterion with empty points instead.
+
 After the write, we store what we sent as the submission's assessment.
 That keeps the cached copy in step with Canvas for the commands that follow,
 without spending yet another request on reading it back.
 <<set the rubric assessment of [[submission]]>>=
 if rubric_update:
   <<make sure [[submission]] holds Canvas's current assessment>>
-  assessment = merge_rubric_assessment(
+  merged = merge_rubric_assessment(
     submission.rubric_assessment, rubric_update)
-  submission.edit(rubric_assessment=assessment)
+  assessment = {criterion_id: fields
+                for criterion_id, fields in merged.items() if fields}
+  submission.edit(rubric_assessment=assessment or {
+    criterion_id: {"points": ""} for criterion_id in merged})
   submission.rubric_assessment = assessment
 @
 
@@ -6924,7 +6953,7 @@ writing a message rather than filling in a form:
 \begin{minted}{yaml}
 ---
 # Grading Lab 1 (DD1310) for Alice Anderson.
-# Save to grade: only what you change is sent to Canvas.
+# Save to grade: only what you change is sent to Canvas, null clears.
 # Text after the closing --- is sent as a new comment to the student.
 # Empty the file to skip this submission, press Ctrl-C to stop.
 # Grading type: pass_fail, 1.0 points possible.
@@ -7101,7 +7130,8 @@ The grading type and the points possible tell what a valid grade looks like.
 lines += [
   f"# Grading {assignment.name} ({assignment.course.course_code}) "
   f"for {submission.user.name}.",
-  "# Save to grade: only what you change is sent to Canvas.",
+  "# Save to grade: only what you change is sent to Canvas, "
+  "null clears.",
   "# Text after the closing --- is sent as a new comment to the student.",
   "# Empty the file to skip this submission, press Ctrl-C to stop.",
   f"# Grading type: {assignment.grading_type}, "
@@ -7139,7 +7169,8 @@ assessed while this file was open keeps the colleague's assessment.
 We therefore compare the edited entries with the ones the file started with,
 field by field.
 An empty string and [[null]] count as equal, so that a grader who writes
-[[comments: '']] has not changed an absent comment.
+[[comments: '']] has not changed an absent comment, and one who writes it in
+place of a comment has removed it.
 An entry the grader rewrote into another shape, say [[Correctness: OK]], is
 taken as changed as a whole.
 <<functions>>=
@@ -7159,7 +7190,7 @@ def changed_rubric_entries(current, edited):
   for key, entry in edited.items():
     before = current.get(key)
     if isinstance(entry, dict) and isinstance(before, dict):
-      fields = {name: field for name, field in entry.items()
+      fields = {name: value(field) for name, field in entry.items()
                 if value(field) != value(before.get(name))}
       if fields:
         changes[key] = fields
@@ -7235,12 +7266,17 @@ if comment:
 
 The changed rubric entries have the shape of a rubric file, so the
 [[--rubric-file]] machinery takes over from here.
+The one difference is [[null]].
+In a file it stands for what was never there, but here it is a change, and we
+used to drop it as in a file: the grader cleared a rating, saved, and the old
+rating stayed.
 <<resolve the changed rubric entries into [[rubric_update]]>>=
 rubric_update = None
 changes = changed_rubric_entries(current["rubric"], data.get("rubric") or {})
 if changes:
-  rubric_update = resolve_rubric_specs(rubric_specs_from_data(changes),
-                                       submission.assignment.rubric)
+  rubric_update = resolve_rubric_specs(
+    rubric_specs_from_data(changes, null_clears=True),
+    submission.assignment.rubric)
 @
 
 Let us verify the round trip first---a file saved unchanged asks for
@@ -7300,6 +7336,44 @@ class TestGradingFile:
                          "rating: Remark, points: 1.0")
         assert parse_grading(text, submission, current) == (
             {}, {"_c": {"rating_id": "_re", "points": 0.0}})
+
+    @pytest.mark.parametrize("old, new, update", [
+        ("rating: OK, points: 1.0", "rating: null, points: null",
+         {"rating_id": None, "points": None}),
+        ("rating: OK", "rating: null", {"rating_id": None, "points": None}),
+        ("points: 1.0", "points: ''", {"rating_id": None, "points": None}),
+        ("rating: OK, points: 1.0", "rating: null, points: 0",
+         {"rating_id": "_re", "points": 0.0}),
+        ("comments: Good", "comments: null", {"comments": None}),
+        ("{rating: OK, points: 1.0, comments: Good}", "null",
+         {"rating_id": None, "points": None, "comments": None}),
+    ])
+    def test_null_clears(self, old, new, update):
+        """What the grader takes away is removed, not kept"""
+        submission = self.make_submission(assessment={
+            "_c": {"rating_id": "_ok", "points": 1.0, "comments": "Good"}})
+        text, current = grading_template(submission)
+
+        assert parse_grading(self.edit(text, old, new), submission,
+                             current) == ({}, {"_c": update})
+
+    def test_clearing_reaches_canvas(self):
+        """A cleared criterion is left out, the last one sent as empty"""
+        submission = self.make_submission(assessment={
+            "_c": {"rating_id": "_ok", "points": 1.0},
+            "_s": {"points": 1.0, "comments": "Good"}})
+        stub_canvas_method(submission, "edit")
+        cleared = {"rating_id": None, "points": None}
+
+        grade_submission(submission, {}, {"_c": cleared})
+        grade_submission(submission, {}, {"_s": {**cleared,
+                                                 "comments": None}})
+
+        assert [call.kwargs["rubric_assessment"]
+                for call in submission.edit.call_args_list] == [
+            {"_s": {"points": 1.0, "comments": "Good"}},
+            {"_s": {"points": ""}}]
+        assert submission.rubric_assessment == {}
 
     def test_grade_and_comment(self):
         submission = self.make_submission()
