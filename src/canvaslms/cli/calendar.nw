@@ -78,8 +78,9 @@ def add_calendar_list_command(subp):
     description="Lists calendar events. Output, CSV-format: "
       "<title> <start-time> <end-time> <participants> "
       "[<context-code> <context-name>] (add with --show-context). "
-      "With -b/--bookings, output is one line per booked student and one line "
-      "for free slots.")
+      "With -b/--bookings, output is one line per booked student or group and "
+      "one line for free slots. Assignments are left out unless asked for "
+      "with --type assignment.")
   calendar_list_parser.set_defaults(func=calendar_list_command)
   courses.add_course_option(calendar_list_parser, default=None)
   <<add calendar list arguments>>
@@ -104,7 +105,7 @@ We add options to filter events.
 <<add calendar list arguments>>=
 calendar_list_parser.add_argument("--type",
   choices=["event", "assignment"],
-  help="Filter by event type")
+  help="What to list: calendar events or assignments (default: event)")
 
 calendar_list_parser.add_argument("--show-context",
   action="store_true", default=False,
@@ -242,10 +243,11 @@ Since [[-c/--course]] is a regex, it may match more than 10 courses.
 In that case Canvas would silently ignore additional context codes, so we
 instead fail fast and ask the user to narrow the regex.
 
-The \texttt{args.type} parameter is optional and may be \texttt{None} by default.
-When \texttt{None}, the Canvas API includes all event types (both 
-\enquote{event} and \enquote{assignment}).
-When specified, it filters to only the requested type.
+The [[args.type]] parameter is optional and is [[None]] by default.
+Canvas then lists the events only: its [[type]] parameter \enquote{defaults
+to \enquote{event}}, and there is no value for both.
+Whoever looks for deadlines in the list must therefore ask for
+[[--type assignment]], which the help texts say.
 <<functions>>=
 def event_in_any_context(event, context_set):
   """Returns True if the event belongs to any of the contexts in context_set.
@@ -330,14 +332,14 @@ We output the calendar event data in a structured format.
 There are two ways to output the data:
 \begin{enumerate}
 \item Just the events.
-\item For each event, we output one line per booked student.
+\item For each event, we output one line per booked student or group.
   And one line for any free slots.
 \end{enumerate}
 We'll add an option to choose between these two modes.
 <<add calendar list arguments>>=
 calendar_list_parser.add_argument("--bookings", "-b",
   action="store_true", default=False,
-  help="Output one line per booked student and one line for free slots "
+  help="Output one line per booked student or group and one line for free slots "
        "(only for appointment group events)")
 @
 
@@ -368,6 +370,36 @@ def get_appointment_booking_data(event):
     'participants_per_appointment': participants_per_appointment,
     'child_events': child_events or [],
   }
+@
+
+Each reservation in [[child_events]] says who made it.
+The documentation\footnote{%
+  \url{https://developerdocs.instructure.com/services/canvas/resources/calendar_events}.
+} describes two cases: a \enquote{user-level reservation} has the participant
+under [[user]] and a \enquote{group-level reservation} has the group under
+[[group]].
+Which of them it is follows from the appointment group, where the teacher
+chose whether students sign up one by one or in groups.
+We used to look for the first kind only and skip the rest, so the bookings of
+an appointment group for groups were missing from the output, although the
+slot was counted as taken.
+
+A group is shown by its name, and its members when Canvas lists them, since
+the examiner wants to know who will be there.
+No booking is skipped: a student whose [[login_id]] is not in the answer is
+shown by name, and a booking that names nobody is shown as such.
+<<functions>>=
+def booking_participant(slot):
+  """Returns who made the reservation `slot`, a child event of a time slot"""
+  user = slot.get('user')
+  if user:
+    login = user.get('login_id')
+    return f"{user['name']} ({login})" if login else user['name']
+  group = slot.get('group')
+  if group:
+    members = ", ".join(member['name'] for member in group.get('users') or [])
+    return f"{group['name']} ({members})" if members else group['name']
+  return "unknown participant"
 @
 
 <<output calendar event data>>=
@@ -402,16 +434,11 @@ if args.bookings:
         ])
       output.writerow(row)
     for slot in booking_data['child_events']:
-      try:
-        user_name = slot['user']['name']
-        user_uname = slot['user']['login_id']
-      except (TypeError, KeyError):
-        continue
       row = [
         slot['title'],
         canvaslms.cli.utils.format_local_time(slot['start_at']),
         canvaslms.cli.utils.format_local_time(slot['end_at']),
-        f"{user_name} ({user_uname})"
+        booking_participant(slot)
       ]
       if args.show_context:
         row.extend([
@@ -435,6 +462,55 @@ else:
 @
 
 
+Let's verify that a group's booking is there, in both commands, beside the
+bookings of students.
+We make the event a real [[CalendarEvent]], as [[canvasapi]] would from the
+answer.
+The answer itself is written by hand from the documentation and from the
+code in Canvas that writes it, as we have no recording of a group booking.
+<<test helper functions>>=
+def booked_slot():
+    """Build a time slot with every kind of reservation"""
+    def reservation(**who):
+        return {"title": "Oral exam", "start_at": "2026-03-09T09:00:00Z",
+                "end_at": "2026-03-09T09:30:00Z", **who}
+    return CalendarEvent(None, {
+        "id": 1, "title": "Oral exam",
+        "start_at": "2026-03-09T09:00:00Z", "end_at": "2026-03-09T09:30:00Z",
+        "appointment_group_id": 3,
+        "participants_per_appointment": 6, "available_slots": 1,
+        "child_events": [
+            reservation(user={"name": "Ada Test", "login_id": "ada"}),
+            reservation(user={"name": "Bo Test"}),
+            reservation(group={"name": "Group 4"}),
+            reservation(group={"name": "Group 5",
+                               "users": [{"name": "Cy Test"},
+                                         {"name": "Di Test"}]}),
+            reservation(),
+        ]})
+
+@
+
+<<test functions>>=
+BOOKED_BY = ["Ada Test (ada)", "Bo Test", "Group 4",
+             "Group 5 (Cy Test, Di Test)", "unknown participant"]
+
+def test_list_bookings_shows_every_reservation(mock_canvas, capsys):
+    mock_canvas.get_calendar_events.return_value = [booked_slot()]
+    calendar.calendar_list_command({}, mock_canvas, list_args(bookings=True))
+    rows = [line.split("\t") for line in
+            capsys.readouterr().out.splitlines()]
+    assert [row[3] for row in rows] == ["1 free slots", *BOOKED_BY]
+
+def test_view_shows_every_reservation(mock_canvas, capsys):
+    mock_canvas.get_calendar_events.return_value = [booked_slot()]
+    calendar.calendar_view_command({}, mock_canvas, view_args())
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.strip() for line in lines if line.startswith("  ")] \
+        == BOOKED_BY
+
+@
+
 \section{The \texttt{calendar view} subcommand}
 
 The \texttt{calendar view} subcommand shows details of one or more calendar events matched by a regex and/or date filters. By default, it shows the first upcoming event in the next week. Use --count to print more than one match.
@@ -445,7 +521,8 @@ def add_calendar_view_command(subp):
     help="Shows details of upcoming calendar events by regex/date",
     description="Shows details of one or more calendar events matched "
                 "by regex and/or dates. Defaults to the first event in "
-                "the coming week.")
+                "the coming week. Assignments are not shown; "
+                "'calendar list --type assignment' lists them.")
   calendar_view_parser.set_defaults(func=calendar_view_command)
   <<add calendar view arguments>>
 
@@ -679,12 +756,7 @@ def print_event_details(event):
 
   if booking_data:
     for slot in booking_data['child_events']:
-      try:
-        user_name = slot['user']['name']
-        user_uname = slot['user']['login_id']
-      except (TypeError, KeyError):
-        continue
-      print(f"  {user_name} ({user_uname})")
+      print(f"  {booking_participant(slot)}")
   
   print(f"URL:      {getattr(event, 'html_url', 'N/A')}")
 @
@@ -1262,6 +1334,7 @@ import time
 
 import arrow
 import pytest
+from canvasapi.calendar_event import CalendarEvent
 
 import canvaslms.cli.calendar as calendar
 
