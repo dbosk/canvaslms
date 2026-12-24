@@ -1790,8 +1790,11 @@ The summary module has just read the student's submissions and decided from
 them, and it is that decision we are to correct.
 A submission is therefore in the cache, or Canvas had none for the student.
 In the latter case asking again would only give the same 404 again, for every
-such student and assignment, so we look in the cache and ask Canvas nothing
-(\cref{sec:one-cached-submission}).
+such student and assignment, so we look in the cache and do not ask Canvas for
+what is not there (\cref{sec:one-cached-submission}).
+(There is a third possibility, that the module did not need the submission to
+decide.
+We come back to that below.)
 A cached submission is refreshed when it is old, by the same rules as for the
 grade (\cref{sec:lazy-submission-class}).
 An excuse that was given or withdrawn since the last run is thus noticed when
@@ -1819,6 +1822,18 @@ But when the students are few and their submissions are not in the cache, it is
 the module that reads them, and there is nothing to look at until it has.
 Neither would we want to call the module for one student at a time, since a
 module may well do something once for each class.
+
+We make few assumptions about the module, since a teacher's own can be written
+in any way that gives the right rows.
+We look for excuses among all the students and not only among the rows, for a
+module may give no row to a student who has not passed everything.
+We wait for the module to finish before we look, for it may give a row before it
+has read all that the student has done.
+And if it gives several rows for each student, the new ones replace them all.
+
+The rows keep the order in which the module gives them, with a student's new
+rows where the first of the old ones was.
+A student who had none has no such place and comes after all the others.
 <<functions>>=
 def summarize_students(summary, assignments_list, users_list):
   """
@@ -1826,14 +1841,54 @@ def summarize_students(summary, assignments_list, users_list):
   student is excused from does not count for that student. There is no row
   for a student who is excused from all that the grade rests on.
   """
-  for row in summary.summarize_group(assignments_list, users_list):
+  users_list = list(users_list)
+  rows = list(summary.summarize_group(assignments_list, users_list))
+  new_rows = {
+    user.id: summarize_excused_student(summary, assignments_list, user)
+    for user in users_list
+    if any(is_excused(user, assignment) for assignment in assignments_list)}
+
+  for row in rows:
     user = row[0]
-    counted = [assignment for assignment in assignments_list
-               if not is_excused(user, assignment)]
-    if len(counted) == len(assignments_list):
+    if user.id not in new_rows:
       yield row
-    elif is_enough_for_a_grade(summary, counted, assignments_list):
-      yield from summary.summarize_group(counted, [user])
+    else:
+      yield from new_rows[user.id]
+      new_rows[user.id] = []
+  for rows_without_place in new_rows.values():
+    yield from rows_without_place
+@
+
+One such summary may not be enough.
+A module that looks for a fail can stop reading at the first missing grade.
+If the student is excused there, the next summary goes on past it, and may
+stop at another excuse, which nobody had read before.
+So we go on until a summary has turned up no new excuse.
+Each round leaves out at least one more assignment, so there is an end to it,
+and with the modules of this package, which read everything, one round is
+enough.
+
+What the module warns about, such as a grade it cannot read, it may say again
+in each round.
+We let it, since only the module knows what it said the first time.
+<<functions>>=
+def summarize_excused_student(summary, assignments_list, user):
+  """
+  Returns the rows of `summary.summarize_group` for `user` with only the
+  assignments that user is not excused from, or no rows if they are not
+  enough for a grade.
+  """
+  rows = []
+  summarized = assignments_list
+  while True:
+    counted = [assignment for assignment in summarized
+               if not is_excused(user, assignment)]
+    if len(counted) == len(summarized):
+      return rows
+    if not is_enough_for_a_grade(summary, counted, assignments_list):
+      return []
+    rows = list(summary.summarize_group(counted, [user]))
+    summarized = counted
 @
 
 \paragraph{When too little remains}
@@ -2019,40 +2074,112 @@ def test_surveys_carry_the_grade_of_a_group_of_surveys(grading_objects):
   assert grades(excused, excused) == []
 @
 
-A teacher's own module needs no change.
-Here is one that knows nothing of excuses and passes whoever has no fail,
-which gives a P for no assignments at all, so it must not be asked about the
-student who is excused from everything.
-It must see the rest of the class as one class, though, and the rows must stay
-in its order.
+A teacher's own module needs no change, and we cannot know how it is written.
+So let's try some ways that differ from the example in \cref{summary-modules}.
+They must all handle this class of four, given as a generator.
+The two in the middle are excused, one from the second lab and one from both.
 <<test functions>>=
-def test_a_module_that_knows_nothing_of_excuses(grading_objects):
-  students = [grading_objects.user() for _ in range(3)]
-  passed, excused, everything = students
-  calls = []
+@pytest.fixture
+def labs_and_students(grading_objects):
+  """Three labs and four students with P or an excuse in each, the
+  submissions not in the cache"""
+  students = [grading_objects.user(login_id=login) for login in
+              ("first", "excused", "everything", "last")]
+  excuses = {"Lab 1": {"everything"}, "Lab 2": {"excused", "everything"},
+             "Lab 3": {"everything"}}
 
-  def lab(name, *excused_students):
+  def lab(name):
     assignment = grading_objects.graded(name=name)
-    for student in students:
-      submission = (excused_submission(grading_objects)
-                    if student in excused_students
-                    else grading_objects.submission("P"))
-      submission.user_id = student.id
-      assignment.remember_submission(submission, [])
+
+    def answer(method, url, **kwargs):
+      [student] = [student for student in students
+                   if student.id == int(url.rsplit("/", 1)[1])]
+      excused = student.login_id in excuses[name]
+      return SimpleNamespace(json=lambda: {
+        "id": student.id, "user_id": student.id,
+        "grade": None if excused else "P", "excused": excused})
+
+    assignment._requester.request = answer
     return assignment
 
+  return [lab(name) for name in excuses], students
+
+def own_module_rows(summarize_group, labs, students):
+  """The login and grade of each row that such a module gives"""
+  return [(row[0].login_id, row[1])
+          for row in results_module.summarize_students(
+            SimpleNamespace(summarize_group=summarize_group), labs,
+            (student for student in students))]
+@
+
+The first module passes whoever has no fail, which gives a P for no
+assignments at all, so it must not be asked about the student who is excused
+from everything.
+It must see the rest of the class as one class, though, and the rows must stay
+in its order, with the excused student in the middle.
+<<test functions>>=
+def test_a_module_sees_the_class_and_then_the_excused(labs_and_students):
+  labs, students = labs_and_students
+  calls = []
+
   def summarize_group(assignments, users):
-    calls.append(([lab.name for lab in assignments], users))
+    users = list(users)
+    calls.append(([lab.name for lab in assignments],
+                  [user.login_id for user in users]))
     for user in users:
       grades = [lab.get_submission(user).grade for lab in assignments]
       yield [user, "P" if all(grades) else "F", None]
 
-  rows = list(results_module.summarize_students(
-    SimpleNamespace(summarize_group=summarize_group),
-    [lab("Lab 1", everything), lab("Lab 2", excused, everything)], students))
+  assert own_module_rows(summarize_group, labs, students) == [
+    ("first", "P"), ("excused", "P"), ("last", "P")]
+  assert calls == [
+    (["Lab 1", "Lab 2", "Lab 3"], ["first", "excused", "everything", "last"]),
+    (["Lab 1", "Lab 3"], ["excused"])]
+@
 
-  assert [(row[0], row[1]) for row in rows] == [(passed, "P"), (excused, "P")]
-  assert calls == [(["Lab 1", "Lab 2"], students), (["Lab 1"], [excused])]
+The next one has no row for a student who has not passed everything, so that
+there is no first row to replace.
+The excused student has passed what counts and comes last.
+<<test functions>>=
+def test_a_module_that_leaves_out_who_has_not_passed(labs_and_students):
+  def summarize_group(assignments, users):
+    for user in users:
+      if all([lab.get_submission(user).grade for lab in assignments]):
+        yield [user, "P", None]
+
+  assert own_module_rows(summarize_group, *labs_and_students) == [
+    ("first", "P"), ("last", "P"), ("excused", "P")]
+@
+
+One that stops at the first lab without a grade does not read the labs after
+it.
+Then the first round tells only of the first excuse, and the student who is
+excused from everything must have that found out one lab at a time.
+<<test functions>>=
+def test_a_module_that_stops_at_the_first_missing_grade(labs_and_students):
+  def summarize_group(assignments, users):
+    for user in users:
+      yield [user, "P" if all(lab.get_submission(user).grade
+                              for lab in assignments) else "F", None]
+
+  assert own_module_rows(summarize_group, *labs_and_students) == [
+    ("first", "P"), ("excused", "P"), ("last", "P")]
+@
+
+The last one gives a row for each lab, and gives the first before it has read
+the others.
+A student excused from the second lab has two rows, once.
+<<test functions>>=
+def test_a_module_with_several_rows_for_each_student(labs_and_students):
+  def summarize_group(assignments, users):
+    for user in users:
+      for lab in assignments:
+        yield [user, f"{lab.get_submission(user).grade} {lab.name}", None]
+
+  assert own_module_rows(summarize_group, *labs_and_students) == [
+    ("first", "P Lab 1"), ("first", "P Lab 2"), ("first", "P Lab 3"),
+    ("excused", "P Lab 1"), ("excused", "P Lab 3"),
+    ("last", "P Lab 1"), ("last", "P Lab 2"), ("last", "P Lab 3")]
 @
 
 \subsection{When the summary module refuses a grade}
@@ -3031,6 +3158,10 @@ module reported them.
 What remains is right for the disjunctive modules too, which report every
 attempt when none has passed: an excuse is no pass, so the other attempts are
 still asked for.
+(As for the summaries, we go by what has been read.
+A module of a teacher's own that reports an assignment without having read the
+student's submission can therefore still have it listed, unless the submission
+was in the cache already.)
 <<functions>>=
 def without_excused(missing_results):
   """
