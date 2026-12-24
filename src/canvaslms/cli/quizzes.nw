@@ -10578,7 +10578,9 @@ def read_quiz_from_file(filepath):
 
     else:  # frontmatter
         attributes, body = content.parse_yaml_front_matter(file_content)
-        check_front_matter_keys(attributes)
+        errors = quiz_front_matter_errors(attributes)
+        if errors:
+            raise ValueError("; ".join(errors))
         <<take the quiz system out of the front matter>>
         return {
             'format': 'frontmatter',
@@ -10623,19 +10625,37 @@ NOT_IN_FRONT_MATTER = {
   'questions': "use a JSON or YAML file for the questions",
   'settings': "write the settings directly in the front matter",
 }
+@
+
+The front matter of the other content types goes through
+[[content.attribute_errors]], but only half of
+what it does fits a quiz.
+It refuses a key that resembles a known one, whereas we send such a key with a
+warning, since Canvas knows settings that it does not document
+(\cref{sec:unknown-quiz-settings}).
+It has no notion of settings inside [[quiz_settings]], or of keys that one of
+the two quiz systems lacks.
+It wants every required key, whereas a file that edits a quiz need not repeat
+the title.
+And it counts [[only_visible_to_overrides]] among the fields that we never
+write, but a Classic Quiz has it.
+So the keys have a check of their own here, in the same form: it returns a list
+of errors, which is what the editor functions of [[content]] take.
+The [[modules]] list is in it for the reason given for pages: it is
+used last, when it is too late to refuse.
 <<functions>>=
-def check_front_matter_keys(attributes):
-    """Raise ValueError if quiz front matter holds what belongs elsewhere"""
-    misplaced = [f"{key}: {NOT_IN_FRONT_MATTER[key]}"
-                 for key in attributes if key in NOT_IN_FRONT_MATTER]
-    if misplaced:
-        raise ValueError("not possible in front matter: "
-                         + "; ".join(misplaced))
+def quiz_front_matter_errors(attributes):
+  """Return what is wrong with the front matter of a quiz"""
+  errors = [f"{key}: not possible in front matter, {NOT_IN_FRONT_MATTER[key]}"
+            for key in attributes if key in NOT_IN_FRONT_MATTER]
+  if 'modules' in attributes:
+    errors += modules.validate_module_specs(attributes['modules'])
+  return errors
 @
 
 The editor of [[quizzes edit]] shows the same format, so it makes the same
-check before applying anything (\cref{sec:quiz-edit-processing}).  Let's verify
-the refusal for a file; nothing may be sent.
+check (\cref{sec:quiz-edit-processing}).  Let's verify the refusal for a file;
+nothing may be sent.
 <<test functions>>=
 @responses.activate
 @pytest.mark.parametrize("key", list(quizzes.NOT_IN_FRONT_MATTER))
@@ -10647,7 +10667,8 @@ def test_edit_refuses_front_matter_that_holds_the_text(
     run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.md',
                        f'---\ntitle: Exam\n{key}: Read this.\n---\n')
 
-  assert f"{key}: {quizzes.NOT_IN_FRONT_MATTER[key]}" in caplog.text
+  assert f"{key}: not possible in front matter" in caplog.text
+  assert quizzes.NOT_IN_FRONT_MATTER[key] in caplog.text
   assert write.call_count == 0
 @
 
@@ -11512,6 +11533,11 @@ make one last stop at [[convert_front_matter_units]]
 unconverted [[final_attrs]] for the module update below, which is interested
 in [[modules]] rather than in time.
 
+A mistake in the front matter must not cost the user the text below it.  We
+used to find it when the edit was accepted, and then it was too late to correct
+it.  So both rounds of the editor get [[quiz_front_matter_errors]] as their
+[[check]], and offer to open the editor again on what was saved.
+
 <<functions>>=
 def edit_quiz_interactive(quiz, requester, html_mode=False):
   """Edit a single quiz interactively
@@ -11532,7 +11558,8 @@ def edit_quiz_interactive(quiz, requester, html_mode=False):
     schema=quiz_schema(quiz),
     initial_attributes=current_attrs,
     content_attr='instructions',
-    html_mode=html_mode
+    html_mode=html_mode,
+    check=quiz_front_matter_errors
   )
 
   if result is None:
@@ -11551,7 +11578,8 @@ def edit_quiz_interactive(quiz, requester, html_mode=False):
     schema=quiz_schema(quiz),
     content_type="Quiz",
     content_attr='instructions',
-    require_content=False
+    require_content=False,
+    check=quiz_front_matter_errors
   )
 
   if result is None:
@@ -11559,9 +11587,6 @@ def edit_quiz_interactive(quiz, requester, html_mode=False):
     return 'skipped'
 
   final_attrs, final_body = result
-
-  <<reject front matter that holds what belongs elsewhere>>
-  <<reject invalid module specs before editing quiz>>
 
   # Apply the changes
   api_attrs = convert_front_matter_units(
@@ -11659,42 +11684,37 @@ def test_edit_again_takes_a_quiz_without_instructions(monkeypatch,
   assert sent["quiz[description]"] == ""
 @
 
-What the user wrote in the editor is front matter as well, and a body or
-questions written into it would be lost like those of a file.
-<<reject front matter that holds what belongs elsewhere>>=
-try:
-  check_front_matter_keys(final_attrs)
-except ValueError as e:
-  canvaslms.cli.warn(f"{quiz.title}: {e}")
-  return 'error'
-@
-
+Let's verify that the editor opens again on the very text with the mistake, in
+the first round and when the user edits again, and that only the corrected
+version reaches Canvas.
 <<test functions>>=
-def test_editor_refuses_instructions_in_the_front_matter(monkeypatch, caplog):
-  quiz, requester = classic_quiz_in_course([])
-  monkeypatch.setattr(
-    quizzes.canvaslms.cli.utils, "edit_text",
-    lambda text, suffix=".txt":
-      "---\ntitle: Exam\ninstructions: Read this.\n---\n")
-  monkeypatch.setattr("builtins.input", lambda prompt="": "a")
+@responses.activate
+@pytest.mark.parametrize("round_with_mistake", [0, 1])
+@pytest.mark.parametrize("mistake,said", [
+  ("instructions: Read this.", "write the text below the front matter"),
+  ("modules:\n- position: 1", "module")])
+def test_a_mistake_in_the_front_matter_can_be_corrected(
+    monkeypatch, capsys, round_with_mistake, mistake, said):
+  quiz, write = quiz_on_canvas("classic")
+  leave_out_the_surroundings(monkeypatch)
+  good = "---\ntitle: Final exam\n---\nRead carefully.\n"
+  bad = f"---\ntitle: Exam\n{mistake}\n---\nRead carefully.\n"
+  shown, texts = [], iter([good, bad, good][1 - round_with_mistake:])
+  def editor(text, suffix=".txt"):
+    shown.append(text)
+    return next(texts)
+  monkeypatch.setattr(quizzes.canvaslms.cli.utils, "edit_text", editor)
+  answers = iter(['e', 'e', 'a'][1 - round_with_mistake:])
+  monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
 
-  assert quizzes.edit_quiz_interactive(quiz, requester) == 'error'
+  result = quizzes.edit_quiz_interactive(quiz, quiz.course._requester)
 
-  assert "write the text below the front matter" in caplog.text
-  assert {call.args[0] for call in requester.request.call_args_list} == {
-    'GET'}
-@
-
-The editor validates the schema attributes but knows nothing about module
-specs, so, as in the file-based path, we check the [[modules]] list before
-applying anything, and report an error without touching the quiz.
-<<reject invalid module specs before editing quiz>>=
-if 'modules' in final_attrs:
-  spec_errors = modules.validate_module_specs(final_attrs['modules'])
-  if spec_errors:
-    for error in spec_errors:
-      print(f"Invalid modules: {error}", file=sys.stderr)
-    return 'error'
+  assert result == 'updated'
+  assert said in capsys.readouterr().err
+  assert shown[-1] == bad
+  sent = fields_sent(write)
+  assert sent['title'] == 'Final exam'
+  assert 'Read carefully.' in sent['description']
 @
 
 
