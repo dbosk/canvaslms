@@ -43,9 +43,11 @@ import dataclasses
 import io
 import json
 import logging
+import re
 import sys
 import urllib.parse
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 import requests
@@ -53,6 +55,7 @@ import responses
 import yaml
 from unittest.mock import MagicMock, create_autospec, patch
 
+import contextlib
 from canvasapi.assignment import Assignment, AssignmentGroup
 from canvasapi.content_migration import ContentMigration, MigrationIssue
 from canvasapi.course import Course
@@ -7242,9 +7245,10 @@ questions.
 
 The questions are added after the quiz is created, through the API that
 matches the quiz type.  Which spelling the file used no longer selects the
-API: [[--type]] does, or the file's [[quiz_type]] failing that.  A New Quiz
-export offered to [[--type classic]] therefore reports each question Canvas
-refuses instead of creating an empty quiz in silence.
+API: [[--type]] does, or the file's [[quiz_type]] failing that.  A file whose
+questions that API cannot create, such as a New Quiz export offered to
+[[--type classic]] or one with a reference to an item bank, is refused before
+there is a quiz (\cref{sec:replacing-questions}).
 
 \paragraph{Front matter states a New Quiz time limit in minutes.}
 The one thing the unified structure cannot settle is the unit of
@@ -7317,6 +7321,10 @@ def create_command(config, canvas, args):
 
   if 'title' not in quiz_params:
     canvaslms.cli.err(1, "Quiz title is required (use --title or include in JSON)")
+  try:
+    check_creatable(quiz_data['items'] or [], quiz_type == "new")
+  except ValueError as e:
+    canvaslms.cli.err(1, f"{args.file}: {e}")
 
   # Create the quiz
   requester = canvas._Canvas__requester
@@ -10460,7 +10468,10 @@ edit_parser.add_argument("--replace-items",
     action="store_true",
     help="Replace existing questions with items from file. "
          "Default: ignore items to preserve student attempts. "
-         "Will prompt for confirmation if quiz has submissions.")
+         "Will prompt for confirmation if quiz has submissions. "
+         "Refused if an item cannot be created through Canvas's API, such as "
+         "a reference to an item bank. Saves the old questions to a file, "
+         "whose path is printed; use it with -f to restore them.")
 @
 
 
@@ -10470,6 +10481,13 @@ edit_parser.add_argument("--replace-items",
 The edit command has two modes: interactive (default) and file-based.
 In interactive mode, we open the editor for each matching quiz.
 In file mode, we read the content from the specified file.
+
+A quiz that was not updated as asked does not stop the command, since the
+others can still be updated, but the command then ends with an error.  Both
+modes therefore collect such quizzes in [[not_updated]].  Finally,
+[[--replace-items]] says nothing without a file or [[--full-json]], since the
+front matter that the editor otherwise shows has no questions, so we refuse
+that combination instead of ignoring the option.
 
 Both modes end by forgetting the cached listings, because an edit changes
 precisely the fields the listing is searched by---a renamed quiz is matched
@@ -10482,16 +10500,22 @@ before reaching it, which is right, since an abort changed nothing.
 def edit_command(config, canvas, args):
   """Edits quiz settings and instructions"""
   requester = canvas._Canvas__requester
+  not_updated = []
 
   if args.file:
     <<edit quiz from file>>
   else:
     if not getattr(args, 'assignment', None):
       canvaslms.cli.err(1, "-a/--assignment is required unless -f/--file is used")
+    if args.replace_items and not args.full_json:
+      canvaslms.cli.err(1, "--replace-items needs a file with the questions "
+                           "(-f) or --full-json")
     quiz_list = process_quiz_option(canvas, args)
     <<edit quiz interactively>>
 
   <<forget the cached quiz listings of the edited courses>>
+  if not_updated:
+    canvaslms.cli.err(1, "Not updated as asked: " + ", ".join(not_updated))
 @
 
 A selection can span several courses, and usually spans several quizzes of
@@ -10560,8 +10584,8 @@ except ValueError as e:
   canvaslms.cli.err(1, f"Invalid file format: {e}")
 
 <<identify target quiz from file data>>
-<<handle item replacement if requested>>
-<<apply settings from file>>
+<<check the questions of the file>>
+<<apply the file to each quiz>>
 @
 
 We can identify the target quiz in two ways:
@@ -10742,9 +10766,30 @@ def test_edit_from_a_file_in_all_courses_keeps_to_their_limit(
   assert requests_of(listings) == {"quiz": 0, "new_quiz": 0}
 @
 
-If [[--replace-items]] is specified and the file contains items, we replace
-the quiz questions.  But first we check for student submissions and ask for
-confirmation if any exist.
+With [[--replace-items]] the questions of the file replace those of the quiz
+(\cref{sec:replacing-questions}).  That deletes the old questions, so we must
+know that it can be done before we write anything at all, to any of the
+quizzes.  A file without questions, or with an empty list of them, is refused
+too: it used to do nothing, in silence, and emptying a quiz is not something
+to do on a guess.  Symbolic links in the questions are resolved here for the
+same reason, since a link that names nothing stops the command.
+<<check the questions of the file>>=
+items = quiz_data.get('items')
+replacements = [None] * len(quiz_list)
+if args.replace_items:
+  if not items:
+    canvaslms.cli.err(1, f"{args.file} has no questions to replace the old "
+                         "ones with; nothing was changed")
+  for index, quiz in enumerate(quiz_list):
+    try:
+      check_item_replacement(quiz, items, requester)
+    except ValueError as e:
+      canvaslms.cli.err(1, f"{quiz.title}: {e}; nothing was changed")
+    replacements[index] = content.resolve_tree_for(items, quiz.course, args)
+elif items:
+  print(f"Note: Ignoring {len(items)} items in file (use --replace-items to update)",
+        file=sys.stderr)
+@
 
 If the file contains a [[modules]] key (front matter, YAML, or JSON), we also
 update the quiz's module membership after a successful edit. We interpret this
@@ -10756,16 +10801,6 @@ field the same way as in [[assignments edit]]:
   the position and with the completion requirement a spec gives
   (\cref{sec:module-positions,sec:completion-requirements})
 \end{description}
-
-<<handle item replacement if requested>>=
-items = quiz_data.get('items')
-if args.replace_items and items:
-  for quiz in quiz_list:
-    <<check submissions and replace items>>
-elif items:
-  print(f"Note: Ignoring {len(items)} items in file (use --replace-items to update)",
-        file=sys.stderr)
-@
 
 The settings are applied using [[apply_quiz_edit]], to which we hand the body
 [[read_quiz_from_file]] has already derived.  What that function had to be
@@ -10869,23 +10904,71 @@ emphasis.  So the body is HTML for those two formats, whether or not the user
 gives [[--html]], just as [[quizzes create]] reads it
 (\cref{sec:quizzes-create}).
 
-<<apply settings from file>>=
+<<apply the file to each quiz>>=
 body = quiz_data['instructions']
 body_is_html = args.html or quiz_data['format'] in ('json', 'yaml')
 
-for quiz in quiz_list:
+for quiz, questions in zip(quiz_list, replacements):
   if quiz_data['format'] in ('json', 'yaml'):
     api_settings = settings
   else:
     api_settings = convert_front_matter_units(settings, is_new_quiz(quiz))
 
-  success = apply_quiz_edit(quiz, api_settings, body, requester,
-                            body_is_html, args=args)
-  if success:
+  if apply_quiz_changes(quiz, api_settings, body, requester, body_is_html,
+                        questions, args):
     print(f"Updated quiz: {quiz.title}")
-    <<update quiz module membership from file>>
   else:
+    not_updated.append(quiz.title)
+@
+
+\paragraph{The questions first, the settings last.}
+Everything an edit can change is written by one function, whether it comes from
+a file or from the editor of [[--full-json]].  The order is important when the
+settings publish the quiz.  Students get the version of a Classic Quiz that
+Canvas stored when it was published, so a quiz that is published before its
+questions are replaced has the old ones (sandbox, December 2026).  The editor
+used to do just that.  And if a question could not be added, the quiz is not
+the one the user wants to publish, so then we leave [[published]] out, say so,
+and apply the rest.
+<<functions>>=
+def apply_quiz_changes(quiz, settings, body, requester, html_mode=False,
+                       questions=None, args=None):
+  """Write everything an edit changes in a quiz
+
+  Args:
+    quiz: Quiz object to update
+    settings: The settings, which may include 'modules'
+    body: Instructions/description content, None to leave it alone
+    requester: Canvas API requester
+    html_mode: If True, body is already HTML
+    questions: Questions to replace those of the quiz with, None to
+      leave them alone
+    args: Command-line arguments, see apply_quiz_edit
+
+  Returns:
+    True if all of it was written, False if not, after a warning
+  """
+  replaced = True
+  if questions is not None:
+    try:
+      replaced = replace_quiz_items(quiz, questions, requester)
+    except ValueError as e:
+      canvaslms.cli.warn(f"{quiz.title}: {e}; nothing was changed")
+      return False
+  if not replaced and settings.get('published'):
+    settings = {key: value for key, value in settings.items()
+                if key != 'published'}
+    if not getattr(quiz, 'published', False):
+      canvaslms.cli.warn(f"{quiz.title} is not published, since its "
+                         "questions were not replaced")
+
+  if not apply_quiz_edit(quiz, settings, body, requester, html_mode,
+                         args=args):
     canvaslms.cli.warn(f"Failed to update quiz: {quiz.title}")
+    return False
+  if 'modules' in settings:
+    update_quiz_module_membership(quiz, settings['modules'])
+  return replaced
 @
 
 Let's verify both on the way from a real file to the request that reaches
@@ -10901,12 +10984,14 @@ def quiz_on_canvas(kind, title="Exam"):
   course = wrapped_course()
   if kind == "new":
     quiz = NewQuiz(course._requester,
-                   {"id": "7", "course_id": 1, "title": title})
+                   {"id": "7", "course_id": 1, "title": title,
+                    "instructions": ""})
     write = responses.patch(f"{NEW_QUIZZES_API}/courses/1/quizzes/7",
                             json={"id": "7", "title": title})
   else:
     quiz = Quiz(course._requester,
-                {"id": 5, "course_id": 1, "title": title})
+                {"id": 5, "course_id": 1, "title": title,
+                 "description": "", "quiz_type": "assignment"})
     write = responses.put(f"{CACHE_API}/courses/1/quizzes/5",
                           json={"id": 5, "title": title})
   quiz.course = course
@@ -10923,14 +11008,14 @@ def fields_sent(write):
           for key, value in pairs}
 
 def run_edit_from_file(monkeypatch, tmp_path, quiz, name, contents,
-                       replace_items=False):
-  """Run quizzes edit -f on a file with `contents` for the one `quiz`"""
+                       replace_items=False, others=()):
+  """Run quizzes edit -f on a file with `contents` for `quiz` and `others`"""
   path = tmp_path / name
   path.write_text(contents, encoding='utf-8')
   monkeypatch.setattr(quizzes.courses, "process_course_option",
                       lambda canvas, args: [quiz.course])
   monkeypatch.setattr(quizzes, "selected_quizzes",
-                      lambda course_list, args: [quiz])
+                      lambda course_list, args: [quiz, *others])
   canvas = Canvas("https://canvas.example.invalid", "token")
   args = argparse.Namespace(file=str(path), assignment="Exam", course="SBX",
                             replace_items=replace_items, html=False)
@@ -11016,8 +11101,11 @@ for quiz in quiz_list:
     updated_count += 1
   elif result == 'skipped':
     skipped_count += 1
+  else:
+    not_updated.append(quiz.title)
 
-print(f"\nSummary: {updated_count} updated, {skipped_count} skipped")
+print(f"\nSummary: {updated_count} updated, {skipped_count} skipped"
+      + (f", {len(not_updated)} failed" if not_updated else ""))
 @
 
 
@@ -11231,13 +11319,53 @@ The workflow is:
 \item Export the quiz to JSON (same format as [[quizzes export -I]])
 \item Open the JSON in the user's editor
 \item Show a diff of the changes and ask for confirmation
+\item Check that the changes can be applied, or else offer to edit again
 \item Apply the changes (settings only, unless [[--replace-items]])
 \end{enumerate}
 
 With [[--replace-items]], the export is all the user sees of the quiz's
 questions, and whatever they save replaces them.  If Canvas cannot be read,
 we must therefore stop before the editor opens, rather than show an export
-without questions (\cref{sec:export-or-exit}).
+without questions (\cref{sec:export-or-exit}).  The same goes for a quiz with
+questions that cannot be created again (\cref{sec:replacing-questions}).  And
+the questions must be those that Canvas has now.  The export may take them
+from the cache of the last few minutes (\cref{quiz-items-cache}), which is
+fine for reading, but here it would delete a question that somebody added in
+the web interface meanwhile, without the user having seen it.
+<<forget the cached questions that are to be replaced>>=
+if replace_items:
+  invalidate_quiz_items_cache(quiz)
+<<refuse to edit questions that cannot be replaced>>=
+if replace_items:
+  try:
+    check_replaceable(original_data)
+  except ValueError as e:
+    canvaslms.cli.warn(f"{quiz.title}: {e}; nothing was changed")
+    return 'error'
+@
+
+What the user writes may be JSON and still not something we can apply.  It
+would be a pity to lose the text over a misspelt module, so such an edit is
+treated like broken JSON: we say what is wrong and offer to edit again.
+Settings that were null in the editor and that the user left alone are not
+sent (\cref{sec:quiz-null-attributes}), and neither is a [[modules]] list that
+is as it was.
+<<check that the edited quiz can be applied>>=
+try:
+  settings, questions = quiz_changes_from_dict(quiz, edited_data, requester,
+                                               replace_items)
+except ValueError as e:
+  canvaslms.cli.warn(f"{quiz.title}: {e}")
+  response = input("Edit again? [Y/n] ").strip().lower()
+  if response == 'n':
+    return 'skipped'
+  continue
+original = original_data['settings']
+settings = without_untouched_nulls(settings, original)
+if settings.get('modules') == original['modules']:
+  settings.pop('modules', None)
+edited_data = {'settings': settings, 'items': questions}
+@
 
 <<update quiz module membership interactively>>=
 if 'modules' in final_attrs:
@@ -11260,6 +11388,7 @@ def edit_quiz_interactive_json(quiz, requester, html_mode=False,
   """
   import tempfile
 
+  <<forget the cached questions that are to be replaced>>
   # Export current quiz state to JSON
   if is_new_quiz(quiz):
     original_data = export_quiz_or_exit(
@@ -11268,6 +11397,7 @@ def edit_quiz_interactive_json(quiz, requester, html_mode=False,
   else:
     original_data = export_quiz_or_exit(
       export_full_classic_quiz, quiz, importable=not replace_items)
+  <<refuse to edit questions that cannot be replaced>>
 
   # If not replacing items, remove items from the export to simplify editing
   if not replace_items:
@@ -11306,6 +11436,7 @@ def edit_quiz_interactive_json(quiz, requester, html_mode=False,
       )
 
       if result == 'accept':
+        <<check that the edited quiz can be applied>>
         break
       elif result == 'edit':
         # Update temp file with edited content for next iteration
@@ -11396,8 +11527,35 @@ The settings are taken out of the edited JSON by
 function the file reader uses, so that the two paths cannot disagree about
 which keys of an export are settings.  We ask for no identifier hoisting: the
 dictionary is the export we just handed the editor, not a file someone wrote
-by hand.  If [[replace_items]] is True and items are present, we also update
-questions.
+by hand.
+
+The [[modules]] are checked before anything is written, as for a file.  If
+[[replace_items]] is True, there must be questions, unless the quiz has none
+either.  Deleting them all from the JSON used to leave them all in the quiz,
+without a word.
+<<functions>>=
+def quiz_changes_from_dict(quiz, data, requester, replace_items=False):
+  """Return the settings and the new questions of an edited quiz export
+
+  The questions are None if those of the quiz are to be left alone.
+  Raises ValueError if the changes cannot be applied to `quiz`.
+  """
+  if not isinstance(data, dict):
+    raise ValueError("expected a mapping with the settings of the quiz")
+  settings = quiz_settings_from_dict(data)
+  if 'modules' in settings:
+    errors = modules.validate_module_specs(settings['modules'])
+    if errors:
+      raise ValueError("invalid modules: " + "; ".join(errors))
+  if not replace_items:
+    return settings, None
+
+  questions = quiz_questions_from_dict(data)
+  old = check_item_replacement(quiz, questions or [], requester)
+  if not questions and exported_questions(old):
+    raise ValueError("there are no questions to replace the old ones with")
+  return settings, questions
+@
 
 The dictionary reaching this function is a quiz export the user has just
 edited, so the body arrives under whichever key the export used and we read
@@ -11420,27 +11578,14 @@ def apply_quiz_from_dict(quiz, data, requester, replace_items=False):
     True on success, False on failure
   """
   try:
-    settings = quiz_settings_from_dict(data)
-    items = quiz_questions_from_dict(data)
+    settings, questions = quiz_changes_from_dict(quiz, data, requester,
+                                                 replace_items)
   except ValueError as e:
     canvaslms.cli.warn(f"{quiz.title}: {e}")
     return False
-  body = quiz_body_from_settings(settings)
-
-  # Apply settings
-  success = apply_quiz_edit(quiz, settings, body, requester, html_mode=True)
-
-  if not success:
-    return False
-
-  # Handle items if requested
-  if replace_items and items:
-    item_success = replace_quiz_items(quiz, items, requester)
-    if not item_success:
-      canvaslms.cli.warn("Settings updated but failed to replace items")
-      return False
-
-  return True
+  return apply_quiz_changes(
+    quiz, settings, quiz_body_from_settings(settings), requester,
+    html_mode=True, questions=questions)
 @
 
 Let's verify the invariant end to end on the path where it matters most.  We
@@ -11472,6 +11617,113 @@ def test_apply_quiz_from_dict_keeps_classic_description():
 
 
 \subsection{Submission checking and item replacement}
+\label{sec:replacing-questions}
+
+A replacement deletes the old questions and then creates the new ones, and
+Canvas offers no way to do both or neither.  If the new questions cannot be
+created, the quiz is left empty.  So everything that can be known to fail is
+found out before the deletion, and what Canvas refuses afterwards must be
+possible to undo.
+
+\subsubsection{Questions that cannot be created}
+
+The New Quiz Items API creates questions only.  A quiz can also hold a
+stimulus, which is a text that several questions share, and references to item
+banks, and [[quizzes export]] writes those too.  Such an item has no
+[[interaction_type_slug]], which is what says how a question is answered.  A
+single question from a bank comes with its content, so it can be created, as a
+question of the quiz's own.
+
+A question of the other quiz system cannot be created either.  Sending one
+would give an error for each question from a New Quiz, and blank questions in a
+Classic Quiz.  The fields tell them apart: a question of a New Quiz is in its
+[[entry]], and a Classic one, or a group of them, never has that key.
+<<functions>>=
+def uncreatable_questions(questions, is_new):
+  """Describe the questions that the API of a quiz system cannot create"""
+  described = []
+  for index, question in enumerate(questions, 1):
+    if not isinstance(question, dict):
+      described.append(f"{index}: {question!r}")
+      continue
+    entry = question.get('entry')
+    entry = entry if isinstance(entry, dict) else {}
+    if is_new and not entry.get('interaction_type_slug'):
+      bank = question.get('bank_reference') or {}
+      title = entry.get('title') or bank.get('title') or 'without a title'
+      described.append(f"{question.get('position') or index}: "
+                       f"{question.get('entry_type') or 'item'} '{title}'")
+  return described
+
+def check_creatable(questions, is_new):
+  """Raise ValueError if a file's questions cannot be created in a quiz
+
+  `is_new` tells whether the quiz is a New Quiz.
+  """
+  mappings = [question for question in questions
+              if isinstance(question, dict)]
+  if is_new and any('entry' not in question and (
+      'group' in question or 'question_text' in question
+      or 'question_type' in question) for question in mappings):
+    raise ValueError("the file has the questions of a Classic Quiz, "
+                     "but the quiz is a New Quiz")
+  if not is_new and any('entry' in question for question in mappings):
+    raise ValueError("the file has the items of a New Quiz, "
+                     "but the quiz is a Classic Quiz")
+  uncreatable = uncreatable_questions(questions, is_new)
+  if uncreatable:
+    raise ValueError(
+      "Canvas's API cannot create these items, which have no "
+      f"interaction_type_slug or are no questions: {'; '.join(uncreatable)}. "
+      "Remove them from the file and add them in the web interface")
+@
+
+\subsubsection{Questions that cannot be replaced}
+
+The quiz itself can hold a stimulus or a bank reference.  Deleting it is easy,
+but nothing we have can bring it back, neither the file nor a backup.  We
+refuse, and leave it to the user to delete it in the web interface first.
+
+To know, we must read the questions, and we need them for the backup anyway,
+so [[check_item_replacement]] returns them.  They must be read from Canvas and
+not from the cache.  A quiz that cannot be read is not replaced.
+<<functions>>=
+def exported_questions(export):
+  """Return the list of questions in an export of either kind of quiz"""
+  return export.get('items') or export.get('questions') or []
+
+def check_replaceable(export):
+  """Raise ValueError if a quiz has items that cannot be created again
+
+  `export` is an export of the quiz, of the questions or all of it.
+  """
+  lost = uncreatable_questions(exported_questions(export), 'items' in export)
+  if lost:
+    raise ValueError(
+      "the quiz has items that Canvas's API cannot create again: "
+      f"{'; '.join(lost)}. Delete them in the web interface first if "
+      "they are to be replaced")
+
+def check_item_replacement(quiz, questions, requester):
+  """Return an export of the quiz's questions if they can be replaced
+
+  Raises ValueError if `questions` cannot replace them, or if Canvas
+  could not be read.
+  """
+  check_creatable(questions, is_new_quiz(quiz))
+  try:
+    if is_new_quiz(quiz):
+      invalidate_quiz_items_cache(quiz)
+      old = export_new_quiz_items(quiz, requester)
+    else:
+      old = clean_for_import(export_classic_questions(quiz), 'classic')
+  except CanvasException as e:
+    raise ValueError(f"could not read the questions it has: {e}") from e
+  check_replaceable(old)
+  return old
+@
+
+\subsubsection{Asking about submissions}
 
 Before replacing quiz items, we should check if students have already started
 the quiz.  Replacing items after students have submitted could invalidate their
@@ -11515,22 +11767,50 @@ def get_quiz_submission_count(quiz, requester):
   except Exception as e:
     canvaslms.cli.warn(f"Could not check submissions: {e}")
     return -1
+
+def confirm_item_replacement(quiz, requester):
+  """Return whether to replace questions, asking if students have answered"""
+  submission_count = get_quiz_submission_count(quiz, requester)
+  if submission_count == 0:
+    return True
+  if submission_count > 0:
+    print(f"\nWarning: This quiz has {submission_count} student "
+          "submission(s).\nReplacing items will invalidate existing "
+          "responses!", file=sys.stderr)
+  else:
+    print("\nWarning: Could not determine submission count.", file=sys.stderr)
+  return canvaslms.cli.utils.confirm("Continue anyway?")
+@
+
+\subsubsection{Replacing the questions}
+
+Before the first deletion we save the old questions to a file, with the
+function that writes the backup of a QTI replacement (\cref{sec:qti-receipts}).
+Like that one it is private and goes to the user's data directory, and we
+always print its path, since a replacement that succeeds can also have been a
+mistake.  It holds the questions but no settings, in the format of
+[[quizzes items export]], so restoring it changes nothing else in the quiz.
+<<functions>>=
+def back_up_questions(quiz, export):
+  """Save an export of a quiz's questions, return the path of the file"""
+  stamp = f'{datetime.now():%Y%m%dT%H%M%S%f}'
+  path = canvas_data_dir(quiz.course, 'quiz-backups') / \
+      f'{quiz.course.id}-{quiz.id}-{stamp}.json'
+  qti_write_record(path, export)
+  return path
 @
 
 The [[replace_quiz_items]] function handles the complete process of replacing
-quiz items.  It first checks for submissions, then deletes existing items,
-and finally creates the new items.
+quiz items: it checks that it can be done, asks if there are submissions, saves
+the old questions, deletes them and creates the new ones.  If that fails
+halfway, the warning says how many questions are missing and how to get the old
+ones back.  The questions in the cache are wrong from the first deletion on.
 
 Both [[add_new_quiz_items]] and [[add_classic_questions]] report their result
 as a [[(success, failed)]] tuple of counts rather than a boolean.  We must
 unpack the tuple and test the failure count: a tuple is always truthy in
 Python, so testing the tuple itself would report success even when every
 single question failed to be created.
-
-<<update quiz module membership from file>>=
-if 'modules' in settings:
-  update_quiz_module_membership(quiz, settings['modules'])
-@
 
 <<functions>>=
 def replace_quiz_items(quiz, items, requester):
@@ -11542,44 +11822,44 @@ def replace_quiz_items(quiz, items, requester):
     requester: Canvas API requester
 
   Returns:
-    True on success, False on failure
+    True on success, False on failure or if the user declined
+
+  Raises:
+    ValueError: if the questions cannot be replaced; nothing is changed
   """
-  # Check for submissions first
-  submission_count = get_quiz_submission_count(quiz, requester)
-
-  if submission_count > 0:
-    print(f"\nWarning: This quiz has {submission_count} student submission(s).",
-          file=sys.stderr)
-    print("Replacing items will invalidate existing responses!", file=sys.stderr)
-    response = input("Continue anyway? [y/N] ").strip().lower()
-    if response != 'y':
-      print("Item replacement cancelled.")
-      return False
-  elif submission_count < 0:
-    print("\nWarning: Could not determine submission count.", file=sys.stderr)
-    response = input("Continue with item replacement? [y/N] ").strip().lower()
-    if response != 'y':
-      print("Item replacement cancelled.")
-      return False
-
-  # Delete existing items
-  if is_new_quiz(quiz):
-    delete_success = delete_all_new_quiz_items(quiz, requester)
-  else:
-    delete_success = delete_all_classic_quiz_questions(quiz)
-
-  if not delete_success:
-    canvaslms.cli.warn("Failed to delete existing items")
+  old = check_item_replacement(quiz, items, requester)
+  if not confirm_item_replacement(quiz, requester):
+    print("Item replacement cancelled.")
     return False
 
-  # Create new items
-  if is_new_quiz(quiz):
-    _, create_failed = add_new_quiz_items(quiz.course, quiz.id,
-                                          requester, items)
-  else:
-    _, create_failed = add_classic_questions(quiz, items)
+  restore = ""
+  if exported_questions(old):
+    backup = back_up_questions(quiz, old)
+    print(f"Backup of the old questions: {backup}", file=sys.stderr)
+    restore = ("; restore the old ones with: canvaslms quizzes edit "
+               f"-c '^{quiz.course.id}$' -a '^{quiz.id}$' -f {backup} "
+               "--replace-items")
 
-  return create_failed == 0
+  if is_new_quiz(quiz):
+    deleted = delete_all_new_quiz_items(quiz, requester)
+  else:
+    deleted = delete_all_classic_quiz_questions(quiz)
+  invalidate_quiz_items_cache(quiz)
+  if not deleted:
+    canvaslms.cli.warn(f"{quiz.title}: some of the old questions may be "
+                       f"gone, and no new ones were added{restore}")
+    return False
+
+  if is_new_quiz(quiz):
+    added, failed = add_new_quiz_items(quiz.course, quiz.id, requester, items)
+  else:
+    added, failed = add_classic_questions(quiz, items)
+  if failed:
+    canvaslms.cli.warn(f"{quiz.title}: {failed} of {added + failed} questions "
+                       f"could not be added{restore}")
+    return False
+  print(f"Replaced items for quiz: {quiz.title}")
+  return True
 @
 
 \paragraph{Deleting New Quiz items.}
@@ -11604,10 +11884,7 @@ If Canvas refuses a request, we stop and return [[False]] with a warning that
 names the cause, which [[replace_quiz_items]] turns into a failed
 replacement before it creates anything.
 The deletions are not transactional, though: a failure after the first
-deletion leaves the quiz partly emptied.
-[[quizzes edit --replace-items]] writes no backup of its own, so to be able to
-restore the quiz, run [[quizzes export -I]] on it first and keep the file; it
-can be fed back to [[quizzes edit --replace-items]].
+deletion leaves the quiz partly emptied, which is one reason for the backup.
 Listing before deleting at least means that a failure to \emph{list} deletes
 nothing.
 
@@ -11749,16 +12026,386 @@ def test_delete_all_classic_quiz_questions_deletes_groups():
   group.delete.assert_called_once()
 @
 
-The chunk [[<<check submissions and replace items>>]] combines submission
-checking with item replacement for the file-based workflow:
+\subsubsection{Verifying the replacement}
 
-<<check submissions and replace items>>=
-item_success = replace_quiz_items(
-  quiz, content.resolve_tree_for(items, quiz.course, args), requester)
-if item_success:
-  print(f"Replaced items for quiz: {quiz.title}")
-else:
-  canvaslms.cli.warn(f"Failed to replace items for quiz: {quiz.title}")
+The tests run the command, or the function that applies an edited export, on
+the quizzes of \cref{sec:quiz-edit-processing}, with Canvas's answers from
+[[responses]].  The backups go to a folder of the test.  We replace the count
+of submissions, whose requests are not the matter here.
+<<test functions>>=
+def question_item(title, position=1):
+  """A New Quiz question as an export states it"""
+  return {'position': position, 'points_possible': 1, 'entry_type': 'Item',
+          'entry': {'title': title, 'item_body': f'<p>{title}?</p>',
+                    'interaction_type_slug': 'essay',
+                    'interaction_data': {}, 'scoring_data': {'value': ''},
+                    'scoring_algorithm': 'None'}}
+
+NEW_ITEMS = f"{NEW_QUIZZES_API}/courses/1/quizzes/7/items"
+CLASSIC_QUESTIONS = f"{CACHE_API}/courses/1/quizzes/5/questions"
+STIMULUS = {'id': '2', 'position': 2, 'entry_type': 'Stimulus',
+            'entry': {'title': 'A text to read'}}
+BANK = {'id': '3', 'position': 3, 'entry_type': 'Bank',
+        'entry': {'id': '9', 'title': 'Old exams', 'entry_count': 4}}
+
+@pytest.fixture
+def questions_on_canvas(monkeypatch, tmp_path):
+  """Let Canvas hold the given questions and answer that they are changed"""
+  monkeypatch.setattr(quizzes, "dirs",
+                      argparse.Namespace(user_data_dir=str(tmp_path / 'data')))
+  monkeypatch.setattr(quizzes, "get_quiz_submission_count",
+                      lambda quiz, requester: 0)
+  def register(kind, *questions):
+    url = NEW_ITEMS if kind == "new" else CLASSIC_QUESTIONS
+    responses.get(url, json=list(questions))
+    for question in questions:
+      responses.delete(f"{url}/{question['id']}", json={})
+    responses.get(re.compile(".*/item_banks/9/.*"), json=[])
+    return url
+  return register
+
+def writes():
+  """The method and the last part of the URL of all that was not a reading"""
+  return [(call.request.method, call.request.url.rpartition('/')[2])
+          for call in responses.calls if call.request.method != 'GET']
+
+def old_question(kind):
+  """A question of a quiz of `kind`, as Canvas lists it"""
+  if kind == "new":
+    return {'id': '1', **question_item('Old')}
+  return {'id': 1, 'quiz_id': 5, 'question_name': 'Old',
+          'question_text': 'Old?', 'question_type': 'essay_question'}
+
+def questions_file(kind, *names, **settings):
+  """The contents of a quiz file with questions of these names"""
+  key, questions = (
+    ('items', [question_item(name) for name in names]) if kind == "new" else
+    ('questions', [{'question_name': name, 'question_type': 'essay_question'}
+                   for name in names]))
+  return {'quiz_type': kind, 'settings': {'title': 'Exam', **settings},
+          key: questions}
+@
+
+A replacement that cannot be carried out must be refused while Canvas still
+has everything, both because of the file and because of the quiz.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind,existing,contents,error", [
+  ("new", [], {'items': [question_item('A'), STIMULUS]},
+   "2: Stimulus 'A text to read'"),
+  ("new", [], {'items': [{**BANK, 'entry': None,
+                          'bank_reference': {'title': 'Old exams'}}]},
+   "3: Bank 'Old exams'"),
+  ("new", [], questions_file("classic", 'A'), "questions of a Classic Quiz"),
+  ("classic", [], questions_file("new", 'A'), "items of a New Quiz"),
+  ("new", [old_question("new"), STIMULUS], questions_file("new", 'A'),
+   "2: Stimulus 'A text to read'"),
+  ("new", [BANK], questions_file("new", 'A'), "3: Bank 'Old exams'"),
+  ("new", [old_question("new")], questions_file("new"), "no questions"),
+  ("classic", [old_question("classic")], {'title': 'Exam'}, "no questions"),
+])
+def test_replacement_is_refused_before_anything_is_written(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, kind, existing,
+    contents, error):
+  quiz, _ = quiz_on_canvas(kind)
+  questions_on_canvas(kind, *existing)
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(contents), replace_items=True)
+
+  assert exit_info.value.code == 1
+  assert error in caplog.text
+  assert writes() == []
+@
+
+With several quizzes, the last one can be the one that cannot take the
+questions.  Then the first is not changed either.
+<<test functions>>=
+@responses.activate
+def test_replacement_is_refused_before_any_quiz_is_changed(
+    monkeypatch, tmp_path, caplog, questions_on_canvas):
+  classic, _ = quiz_on_canvas("classic")
+  new, _ = quiz_on_canvas("new", title="New exam")
+  for kind in ("classic", "new"):
+    questions_on_canvas(kind, old_question(kind))
+  monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, classic, 'quiz.json',
+                       json.dumps(questions_file("classic", 'A')),
+                       replace_items=True, others=[new])
+
+  assert "New exam: the file has the questions of a Classic" in caplog.text
+  assert writes() == []
+@
+
+If Canvas refuses a question after the old ones are gone, the user must learn
+how many are missing and where the old ones are, the quiz must not be
+published, and the file must bring the old questions back, without touching
+the settings.  The other settings are still applied.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_a_failed_replacement_can_be_undone(
+    monkeypatch, tmp_path, caplog, questions_on_canvas, kind):
+  quiz, write = quiz_on_canvas(kind)
+  url = questions_on_canvas(kind, old_question(kind))
+  responses.post(url, json={'id': 8, 'quiz_id': 5})
+  responses.post(url, status=400, json={"errors": [{"message": "bad"}]})
+  contents = questions_file(kind, 'A', 'B', published=True)
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(contents), replace_items=True)
+
+  assert exit_info.value.code == 1
+  assert "1 of 2 questions could not be added" in caplog.text
+  assert "not published" in caplog.text
+  assert fields_sent(write) == {'title': 'Exam'}
+  [backup] = (tmp_path / 'data').rglob('*.json')
+  assert f"-f {backup} --replace-items" in caplog.text
+  assert backup.stat().st_mode & 0o077 == 0
+
+  responses.reset()
+  quiz, write = quiz_on_canvas(kind)
+  url = questions_on_canvas(kind)
+  posted = responses.post(url, json={'id': 9, 'quiz_id': 5})
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'restore.json',
+                     backup.read_text(), replace_items=True)
+
+  [call] = posted.calls
+  assert 'Old' in str(call.request.body)
+  assert write.call_count == 0
+
+@responses.activate
+def test_a_failed_deletion_adds_nothing_and_names_the_backup(
+    monkeypatch, tmp_path, caplog, questions_on_canvas):
+  quiz, _ = quiz_on_canvas("new")
+  questions_on_canvas("new", old_question("new"))
+  responses.replace(responses.DELETE, f"{NEW_ITEMS}/1", status=500)
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(questions_file("new", 'A')),
+                       replace_items=True)
+
+  assert 'POST' not in [method for method, _ in writes()]
+  assert "quiz-backups" in caplog.text
+@
+
+The questions come first and the settings, with [[published]] among them,
+last, whether the changes come from a file or from the editor of
+[[--full-json]].
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind,quiz_id", [("new", '7'), ("classic", '5')])
+@pytest.mark.parametrize("from_editor", [False, True])
+def test_a_quiz_is_published_after_its_questions_are_replaced(
+    monkeypatch, tmp_path, questions_on_canvas, kind, quiz_id, from_editor):
+  quiz, write = quiz_on_canvas(kind)
+  url = questions_on_canvas(kind, old_question(kind))
+  responses.post(url, json={'id': 8, 'quiz_id': 5})
+  contents = questions_file(kind, 'A', published=True)
+
+  if from_editor:
+    assert quizzes.apply_quiz_from_dict(
+      quiz, contents, quiz.course._requester, replace_items=True)
+  else:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(contents), replace_items=True)
+
+  assert [name for _, name in writes()] == [
+    '1', url.rpartition('/')[2], quiz_id]
+  assert str(fields_sent(write)['published']).lower() in ('true', '1')
+@
+
+The editor must show the questions that Canvas has now, not those cached some
+minutes ago, and apply a changed list of modules.
+<<test functions>>=
+def run_full_json(monkeypatch, quiz, change, answers=('a',),
+                  replace_items=True):
+  """Edit `quiz` as JSON in an editor that applies `change` to the data
+
+  Returns the result and the data the editor was shown each time.
+  """
+  shown = []
+  def editor(path):
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    shown.append(json.loads(json.dumps(data)))
+    change(data)
+    Path(path).write_text(json.dumps(data), encoding='utf-8')
+    return json.dumps(data)
+  monkeypatch.setattr(quizzes, "open_in_editor", editor)
+  monkeypatch.setattr(quizzes.modules, "export_module_specs",
+                      lambda course, item_type, item_id: [])
+  monkeypatch.setattr(quizzes, "fetch_new_quiz_settings",
+                      lambda quiz, requester: {})
+  monkeypatch.setattr(quizzes.assignments, "assignment_group_spec",
+                      lambda course, group_id: None)
+  monkeypatch.setattr(quizzes, "quiz_assignment_settings", lambda quiz: None)
+  replies = iter(answers)
+  monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+  result = quizzes.edit_quiz_interactive_json(
+    quiz, quiz.course._requester, replace_items=replace_items)
+  return result, shown
+
+@responses.activate
+def test_full_json_shows_the_questions_canvas_has_now(
+    monkeypatch, questions_on_canvas):
+  quiz, _ = quiz_on_canvas("new")
+  quizzes.cache_quiz_items(quiz, {'items': [question_item('Cached')]})
+  url = questions_on_canvas("new", old_question("new"))
+  responses.post(url, json={'id': 8})
+
+  result, [shown] = run_full_json(
+    monkeypatch, quiz, lambda data: data['settings'].update(title='New'))
+
+  assert result == 'updated'
+  assert [item['entry']['title'] for item in shown['items']] == ['Old']
+  assert quizzes.get_cached_quiz_items(quiz) is None
+
+@responses.activate
+@pytest.mark.parametrize("change", [{'modules': ['^Week 1$']},
+                                    {'title': 'New'}])
+def test_full_json_applies_changed_modules(monkeypatch, change):
+  quiz, _ = quiz_on_canvas("new")
+  responses.get(NEW_ITEMS, json=[])
+  placed = []
+  monkeypatch.setattr(quizzes, "update_quiz_module_membership",
+                      lambda quiz, specs: placed.append(specs))
+
+  result, _ = run_full_json(
+    monkeypatch, quiz, lambda data: data['settings'].update(change),
+    replace_items=False)
+
+  assert result == 'updated'
+  assert placed == list(change.values() if 'modules' in change else [])
+@
+
+An edit that cannot be applied goes back to the editor with the user's text,
+like one that is not JSON, and a quiz that cannot be rebuilt does not reach
+the editor.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("change,error", [
+  (lambda data: data.update(items=[]), "no questions"),
+  (lambda data: data['items'][0]['entry'].pop('interaction_type_slug', None),
+   "cannot create"),
+  (lambda data: data['settings'].update(modules=[{'position': 1}]),
+   "modules")])
+def test_full_json_returns_to_the_editor(
+    monkeypatch, caplog, questions_on_canvas, change, error):
+  quiz, _ = quiz_on_canvas("new")
+  questions_on_canvas("new", old_question("new"))
+
+  result, shown = run_full_json(monkeypatch, quiz, change,
+                                answers=('a', 'y', 'a', 'n'))
+
+  assert result == 'skipped'
+  assert len(shown) == 2 and shown[1] != shown[0]
+  assert error in caplog.text
+  assert writes() == []
+
+@responses.activate
+def test_full_json_does_not_open_a_quiz_it_cannot_rebuild(
+    monkeypatch, caplog, questions_on_canvas):
+  quiz, _ = quiz_on_canvas("new")
+  questions_on_canvas("new", BANK)
+
+  result, shown = run_full_json(monkeypatch, quiz, lambda data: None)
+
+  assert (result, shown) == ('error', [])
+  assert "3: Bank 'Old exams'" in caplog.text
+@
+
+Every quiz that was not updated as asked must show in the exit status, also
+when the user declines the replacement or edits interactively, and the
+combination of options that ignored [[--replace-items]] is refused.
+<<test functions>>=
+@responses.activate
+def test_a_declined_replacement_fails(monkeypatch, tmp_path,
+                                      questions_on_canvas):
+  quiz, write = quiz_on_canvas("new")
+  questions_on_canvas("new", old_question("new"))
+  monkeypatch.setattr(quizzes, "get_quiz_submission_count",
+                      lambda quiz, requester: 3)
+  monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       json.dumps(questions_file("new", 'A')),
+                       replace_items=True)
+
+  assert exit_info.value.code == 1
+  assert write.call_count == 1
+  assert not list((tmp_path / 'data').rglob('*.json'))
+
+@responses.activate
+def test_a_refused_edit_fails(monkeypatch, tmp_path):
+  quiz, _ = quiz_on_canvas("new")
+  responses.replace(responses.PATCH, f"{NEW_QUIZZES_API}/courses/1/quizzes/7",
+                    status=400)
+
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                       '{"title": "Exam"}')
+
+  assert exit_info.value.code == 1
+
+@pytest.mark.parametrize("result,fails", [
+  ('error', True), ('skipped', False), ('updated', False)])
+def test_interactive_edit_fails_when_a_quiz_could_not_be_updated(
+    monkeypatch, result, fails):
+  monkeypatch.setattr(quizzes, "process_quiz_option",
+                      lambda canvas, args: [make_classic_quiz()])
+  monkeypatch.setattr(quizzes, "edit_quiz_interactive",
+                      lambda *args, **kwargs: result)
+  args = argparse.Namespace(file=None, assignment="Exam", course="SBX",
+                            replace_items=False, html=False, full_json=False)
+
+  with pytest.raises(SystemExit) if fails else contextlib.nullcontext():
+    quizzes.edit_command({}, MagicMock(), args)
+
+def test_replace_items_needs_something_to_replace_them_with(caplog):
+  args = argparse.Namespace(file=None, assignment="Exam", course="SBX",
+                            replace_items=True, html=False, full_json=False)
+
+  with pytest.raises(SystemExit):
+    quizzes.edit_command({}, MagicMock(), args)
+
+  assert "--full-json" in caplog.text
+@
+
+An export with a bank reference used to become a quiz without that question,
+and [[items add]] to skip it.  Neither may write anything now.
+<<test functions>>=
+@responses.activate
+def test_create_and_items_add_refuse_what_they_cannot_create(
+    monkeypatch, tmp_path, caplog):
+  contents = questions_file("new", 'A')
+  contents['items'].append(STIMULUS)
+  sent = {}
+
+  with pytest.raises(SystemExit):
+    create_quiz_from_file(monkeypatch, tmp_path, 'quiz.json',
+                          json.dumps(contents), sent=sent)
+
+  assert sent == {}
+  assert "2: Stimulus 'A text to read'" in caplog.text
+
+  caplog.clear()
+  quiz, _ = quiz_on_canvas("new")
+  monkeypatch.setattr(quizzes, "selected_quizzes",
+                      lambda course_list, args: [quiz])
+  args = argparse.Namespace(example=False, course="SBX", assignment="Exam",
+                            file=str(tmp_path / 'quiz.json'))
+  with pytest.raises(SystemExit):
+    quizzes.items_add_command(
+      {}, Canvas("https://canvas.example.invalid", "token"), args)
+
+  assert writes() == []
+  assert "2: Stimulus 'A text to read'" in caplog.text
 @
 
 
@@ -12220,6 +12867,9 @@ graded quizzes and practice quizzes alike, since only the latter lack an
 assignment.  An editor session that changed nothing still writes the
 mapping back, which is one more request but no change.
 
+A file can hold only questions, as a backup does (\cref{sec:replacing-questions}),
+and then there is no setting to send, and nothing for Canvas to refuse.
+
 <<functions>>=
 def apply_quiz_edit(quiz, attributes, body, requester, html_mode=False,
                     args=None):
@@ -12265,7 +12915,9 @@ def apply_quiz_edit(quiz, attributes, body, requester, html_mode=False,
   )
 
   # Update based on quiz type
-  if is_new_quiz(quiz):
+  if not quiz_params:
+    updated = True
+  elif is_new_quiz(quiz):
     updated = update_new_quiz(
       quiz.course, quiz.id, requester, quiz_params,
       cleared_quiz_settings(quiz, attributes, requester))
@@ -12563,17 +13215,19 @@ The editor is different, because there the null may be ours.  The template
 writes one for every setting that the quiz lacks, and what the quiz lacks we
 may know from a cached listing.  An access code set in the web interface since
 then would disappear with the next corrected typo.  So the editor's callers
-first take out every null that the user did not write.
+first take out every null that would clear something and that the user did not
+write.  Other nulls clear nothing, and are left for the checks that name them.
 
 <<functions>>=
 def without_untouched_nulls(settings, original):
-  """Return `settings` without the nulls that `original` already had
+  """Return `settings` without clearing nulls that `original` already had
 
   `original` holds the settings shown to the user; one that it lacks
   was shown as null.
   """
   return {key: value for key, value in settings.items()
-          if value is not None or original.get(key) is not None}
+          if value is not None or original.get(key) is not None
+          or key not in CLASSIC_NULL_MEANS_CLEAR}
 @
 
 \subsubsection{Telling the user of a null without effect}
@@ -12960,6 +13614,18 @@ def test_documented_nulls_are_sent_when_the_settings_cannot_be_read(
 In the editor, the nulls that were there from the start are not sent, while
 one that the user wrote is.
 <<test functions>>=
+def test_editor_names_a_misspelt_null(monkeypatch, caplog):
+  quiz, requester = classic_quiz_in_course([])
+  quiz.description = ''
+  monkeypatch.setattr(
+    quizzes.canvaslms.cli.utils, "edit_text",
+    lambda text, suffix=".txt": text.replace("---\n", "---\ndu_at:\n", 1))
+  monkeypatch.setattr("builtins.input", lambda prompt="": "a")
+
+  quizzes.edit_quiz_interactive(quiz, requester)
+
+  assert "du_at (did you mean due_at?)" in caplog.text
+
 def test_editor_sends_only_the_nulls_the_user_wrote(monkeypatch):
   quiz, requester = classic_quiz_in_course([])
   quiz.access_code = 'x1'
@@ -15071,14 +15737,20 @@ instance, so a user working with two instances could otherwise have a
 receipt from one server read as describing a migration on the other.  We
 use a hash of the server URL as the directory name, which keeps the path
 short and free of characters that are awkward in file names.
+The backups of replaced questions (\cref{sec:replacing-questions}) are kept in
+the same way.
 <<functions>>=
+def canvas_data_dir(course, kind):
+  """Returns the directory for files of `kind` about the course's Canvas"""
+  server = hashlib.sha256(course._requester.base_url.encode()).hexdigest()
+  return Path(dirs.user_data_dir) / kind / server[:SERVER_KEY_LENGTH]
+
 def qti_receipt_path(course, migration_id):
   """Returns the receipt path of migration `migration_id` in `course`"""
-  server = hashlib.sha256(course._requester.base_url.encode()).hexdigest()
-  return Path(dirs.user_data_dir) / 'qti-imports' / \
-      server[:QTI_SERVER_KEY_LENGTH] / f'{course.id}-{migration_id}.json'
+  return canvas_data_dir(course, 'qti-imports') / \
+      f'{course.id}-{migration_id}.json'
 <<constants>>=
-QTI_SERVER_KEY_LENGTH = 16
+SERVER_KEY_LENGTH = 16
 @
 
 Sixteen hexadecimal digits are 64 bits, which makes an accidental collision
@@ -15583,9 +16255,9 @@ Where the two differ is in who is watching.  [[edit --replace-items]] is
 interactive: when the quiz has submissions it asks whether to go on, and a
 teacher looking at the result notices if something is off.  An import is
 typically run by a script, with nobody to answer a prompt or look at the
-outcome.  So the import refuses where [[edit]] would ask, and it adds two
-things [[edit]] does without: a backup taken before the first deletion, and
-a verification of the result afterwards.
+outcome.  So the import refuses where [[edit]] would ask, and it adds
+something [[edit]] does without: a verification of the result afterwards.
+Both save a backup before the first deletion.
 
 \paragraph{Scope.}
 The destination must be an unpublished Classic quiz without student
@@ -19495,6 +20167,11 @@ canvaslms quizzes items add --example > questions.json
 canvaslms quizzes items add -c "My Course" -a "My Quiz" -f questions.json
 \end{minted}
 
+The questions are checked by the functions that also serve [[quizzes create]]
+and [[quizzes edit --replace-items]] (\cref{sec:replacing-questions}), so that
+a file that holds something Canvas cannot create is refused as a whole,
+instead of being added in part.
+
 <<functions>>=
 def items_add_command(config, canvas, args):
   """Adds questions to a quiz from a JSON file"""
@@ -19529,19 +20206,22 @@ def items_add_command(config, canvas, args):
   except json.JSONDecodeError as e:
     canvaslms.cli.err(1, f"Invalid JSON in {args.file}: {e}")
 
-  # Add items based on quiz type
-  if is_new_quiz(quiz):
-    items = data.get('items', [])
-    if not items:
-      canvaslms.cli.err(1, "No 'items' array found in JSON file")
-    items = content.resolve_tree_for(items, quiz.course, args)
-    success, failed = add_new_quiz_items(quiz.course, quiz.id,
-                                          canvas._Canvas__requester, items)
-  else:
-    questions = data.get('questions', [])
+  try:
+    if not isinstance(data, dict):
+      raise ValueError("expected a mapping with 'items' or 'questions'")
+    questions = quiz_questions_from_dict(data)
     if not questions:
-      canvaslms.cli.err(1, "No 'questions' array found in JSON file")
-    questions = content.resolve_tree_for(questions, quiz.course, args)
+      raise ValueError("no 'items' (New Quizzes) or 'questions' (Classic "
+                       "Quizzes) array found")
+    check_creatable(questions, is_new_quiz(quiz))
+  except ValueError as e:
+    canvaslms.cli.err(1, f"{args.file}: {e}")
+  questions = content.resolve_tree_for(questions, quiz.course, args)
+
+  if is_new_quiz(quiz):
+    success, failed = add_new_quiz_items(
+      quiz.course, quiz.id, canvas._Canvas__requester, questions)
+  else:
     success, failed = add_classic_questions(quiz, questions)
 
   <<forget the cached listings the items changed>>
@@ -19642,14 +20322,6 @@ second, that both commands that add questions pass on Canvas's explanation,
 say how many failed and end with an error, although the first question was
 added.
 <<test functions>>=
-def question_item(title, position=1):
-  """A New Quiz question as an export states it"""
-  return {'position': position, 'points_possible': 1, 'entry_type': 'Item',
-          'entry': {'title': title, 'item_body': f'<p>{title}?</p>',
-                    'interaction_type_slug': 'essay',
-                    'interaction_data': {}, 'scoring_data': {'value': ''},
-                    'scoring_algorithm': 'None'}}
-
 def refuse_second_question(quiz_id):
   """Let Canvas take the first question of a New Quiz and refuse the next"""
   url = f"{NEW_QUIZZES_API}/courses/1/quizzes/{quiz_id}/items"
@@ -20819,9 +21491,10 @@ def test_item_writes_forget_the_course_listings(
   monkeypatch.setattr(quizzes, writer, lambda *args, **kwargs: result)
   quiz._items_cache = ({"items": []}, "some timestamp")
   path = tmp_path / "items.json"
+  added = ({"items": [question_item("Q")]} if kind == "new"
+           else {"questions": [{"question_name": "Q"}]})
   path.write_text(json.dumps(
-    {"items": [question_item("Q")], "questions": [{"question_name": "Q"}]}
-    if command == "items_add_command" else {"points_possible": 1}))
+    added if command == "items_add_command" else {"points_possible": 1}))
   args = argparse.Namespace(course=["c"], assignment="Midterm",
                             file=str(path), no_link_translation=True,
                             **options)
@@ -21541,11 +22214,12 @@ logger = logging.getLogger(__name__)
 The [[get_cached_quiz_items]] function checks the quiz object's cache and
 returns cached data if available and fresh.
 Otherwise, it returns [[None]] to signal that a fetch is needed.
+A quiz whose cache was invalidated has the attribute, with the value [[None]].
 
 <<functions>>=
 def get_cached_quiz_items(quiz):
   """Returns cached quiz items if available and fresh, else None"""
-  if not hasattr(quiz, '_items_cache'):
+  if getattr(quiz, '_items_cache', None) is None:
     return None
 
   export_data, fetch_time = quiz._items_cache
