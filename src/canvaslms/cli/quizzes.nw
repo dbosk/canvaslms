@@ -129,15 +129,17 @@ def make_course(course_id=1, groups=(), requester=None, standards=()):
 def make_classic_quiz(course=None, **fields):
   """A Classic Quiz as Canvas lists it, with `course` attached
 
-  Its requests are stubbed: it has no questions, and a created question
-  group gets ID 77.
+  Its requests are stubbed: it has no questions, a created question
+  group gets ID 77, and Canvas has the quiz as we made it.
   """
-  quiz = Quiz(MagicMock(), {
+  fields = {
     "id": 5, "course_id": 1, "title": "Quiz", "description": "",
     "quiz_type": "assignment", "published": False, "allowed_attempts": 1,
     "shuffle_answers": False,
     "show_correct_answers": True, "one_question_at_a_time": False,
-    "cant_go_back": False, **fields})
+    "cant_go_back": False, **fields}
+  quiz = Quiz(MagicMock(), fields)
+  quiz._requester.request.return_value.json.return_value = fields
   quiz.course = course or make_course()
   stub_canvas_method(quiz, "get_questions", [])
   stub_canvas_method(quiz, "get_question")
@@ -11319,8 +11321,10 @@ fields that the quiz was sent, whichever encoding its API uses.
 def quiz_on_canvas(kind, title="Exam", settings=None):
   """A real quiz of `kind`, 'new' or 'classic', and Canvas's answer to edits
 
-  Returns the quiz and the registered answer, whose calls are the edits.
-  `settings` are the quiz_settings of a New Quiz.
+  Returns the quiz, as our cache has it, and the registered answer, whose
+  calls are the edits and whose attribute `quiz` is the quiz as Canvas has
+  it.  `settings` are the quiz_settings of a New Quiz, or more fields of a
+  Classic Quiz.
   """
   course = wrapped_course()
   if kind == "new":
@@ -11329,11 +11333,15 @@ def quiz_on_canvas(kind, title="Exam", settings=None):
                     "instructions": ""})
     write = new_quiz_on_canvas("7", title, settings)
   else:
-    quiz = Quiz(course._requester,
-                {"id": 5, "course_id": 1, "title": title,
-                 "description": "", "quiz_type": "assignment"})
-    write = responses.put(f"{CACHE_API}/courses/1/quizzes/5",
-                          json={"id": 5, "title": title})
+    url = f"{CACHE_API}/courses/1/quizzes/5"
+    fields = {"id": 5, "title": title, "description": "",
+              "quiz_type": "assignment", **(settings or {})}
+    quiz = Quiz(course._requester, {"course_id": 1, **fields})
+    write = responses.put(url, json={"id": 5, "title": title})
+    write.quiz = fields
+    responses.add_callback('GET', url,
+                           lambda request: (200, {}, json.dumps(fields)))
+  quizzes.canvaslms.cli.utils.ensure_quiz_attrs(quiz)
   quiz.course = course
   return quiz, write
 
@@ -11515,7 +11523,7 @@ def edit_quiz_interactive(quiz, requester, html_mode=False):
 
   # Apply the changes
   api_attrs = convert_front_matter_units(
-    without_untouched_nulls(final_attrs, current_attrs), is_new_quiz(quiz))
+    without_untouched(final_attrs, current_attrs), is_new_quiz(quiz))
   success = apply_quiz_edit(quiz, api_attrs, final_body, requester, html_mode)
   if success:
     <<update quiz module membership interactively>>
@@ -11631,7 +11639,8 @@ def test_editor_refuses_instructions_in_the_front_matter(monkeypatch, caplog):
   assert quizzes.edit_quiz_interactive(quiz, requester) == 'error'
 
   assert "write the text below the front matter" in caplog.text
-  requester.request.assert_not_called()
+  assert {call.args[0] for call in requester.request.call_args_list} == {
+    'GET'}
 @
 
 The editor validates the schema attributes but knows nothing about module
@@ -11688,8 +11697,8 @@ What the user writes may be JSON and still not something we can apply.  It
 would be a pity to lose the text over a misspelt module, so such an edit is
 treated like broken JSON: we say what is wrong and offer to edit again.
 Settings that were null in the editor and that the user left alone are not
-sent (\cref{sec:quiz-null-attributes}), and neither is a [[modules]] list that
-is as it was.
+sent, and neither is [[published]] (\cref{sec:untouched-settings}) or a
+[[modules]] list that is as it was.
 <<check that the edited quiz can be applied>>=
 try:
   settings, questions = quiz_changes_from_dict(quiz, edited_data, requester,
@@ -11701,7 +11710,7 @@ except ValueError as e:
     return 'skipped'
   continue
 original = original_data['settings']
-settings = without_untouched_nulls(settings, original)
+settings = without_untouched(settings, original)
 if settings.get('modules') == original['modules']:
   settings.pop('modules', None)
 edited_data = {'settings': settings, 'items': questions}
@@ -12561,8 +12570,17 @@ def test_a_quiz_is_published_after_its_questions_are_replaced(
 @
 
 The editor must show the questions that Canvas has now, not those cached some
-minutes ago, and apply a changed list of modules.
+minutes ago, and apply a changed list of modules.  The first helper replaces
+what an export asks of other modules, about the quiz's place in the course.
 <<test functions>>=
+def leave_out_the_surroundings(monkeypatch):
+  """Let an export find no modules, assignment group or assignment"""
+  monkeypatch.setattr(quizzes.modules, "export_module_specs",
+                      lambda course, item_type, item_id: [])
+  monkeypatch.setattr(quizzes.assignments, "assignment_group_spec",
+                      lambda course, group_id: None)
+  monkeypatch.setattr(quizzes, "quiz_assignment_settings", lambda quiz: None)
+
 def run_full_json(monkeypatch, quiz, change, answers=('a',),
                   replace_items=True):
   """Edit `quiz` as JSON in an editor that applies `change` to the data
@@ -12577,13 +12595,7 @@ def run_full_json(monkeypatch, quiz, change, answers=('a',),
     Path(path).write_text(json.dumps(data), encoding='utf-8')
     return json.dumps(data)
   monkeypatch.setattr(quizzes, "open_in_editor", editor)
-  monkeypatch.setattr(quizzes.modules, "export_module_specs",
-                      lambda course, item_type, item_id: [])
-  monkeypatch.setattr(quizzes, "fetch_new_quiz_settings",
-                      lambda quiz, requester: {})
-  monkeypatch.setattr(quizzes.assignments, "assignment_group_spec",
-                      lambda course, group_id: None)
-  monkeypatch.setattr(quizzes, "quiz_assignment_settings", lambda quiz: None)
+  leave_out_the_surroundings(monkeypatch)
   replies = iter(answers)
   monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
   result = quizzes.edit_quiz_interactive_json(
@@ -12850,8 +12862,13 @@ Fetching needs a requester, and callers without one---the front-matter tests,
 any caller holding only a quiz object---simply get no settings and fall back
 to nothing, exactly as the [[if requester]] guard at the old call site did.
 Making a missing requester the fetching function's own business
-(\cref{sec:fetching-new-quiz-settings}) keeps its three callers from
-repeating that condition.
+(\cref{sec:fetching-new-quiz-settings}) keeps its callers from repeating that
+condition.
+
+The fetch also brings the quiz itself up to date, so that the editor shows
+the quiz as Canvas has it now.  A Classic Quiz needs the same for the same
+reason, although it has no [[quiz_settings]]: what the user accepts in the
+editor is written back, whether they looked at it or not.
 
 <<functions>>=
 def extract_quiz_attributes(quiz, requester=None):
@@ -12867,7 +12884,7 @@ def extract_quiz_attributes(quiz, requester=None):
   """
   attrs = {}
   is_new = is_new_quiz(quiz)
-  quiz_settings = fetch_new_quiz_settings(quiz, requester) if is_new else None
+  quiz_settings = fetch_new_quiz_settings(quiz, requester)
 
   for key, spec in quiz_schema(quiz).items():
     if key == 'assignment':
@@ -12968,43 +12985,140 @@ def test_front_matter_states_a_sub_minute_limit_in_seconds():
   assert quizzes.time_limit_for_front_matter(None) is None
 @
 
-\subsubsection{Fetching New Quiz settings}
+\subsubsection{Reading a quiz as it is now}
 \label{sec:fetching-new-quiz-settings}
-The New Quizzes API returns [[quiz_settings]] as part of the quiz object,
-but the [[canvasapi]] library may not expose all fields.  We make a direct
-API call to get the complete settings.
+The quizzes we select come from a listing that can have been in our cache for
+days.  That is good enough to find a quiz, but not to write a file from, or
+to fill an editor with: what is written back later would undo whatever was
+changed in the web interface since.  A setting that the listing lacks is
+worst, since the file then holds a null, which removes the value
+(\cref{sec:quiz-null-attributes}).
 
-A caller without a requester has no way to ask, which is a normal state
-rather than a failure: the settings are simply unavailable.  Answering
-[[None]] up front keeps that case from reaching the request and being
-reported as a fetch failure the user can do nothing about.
+So we read the quiz itself, past the cache.  We ask Canvas directly, since
+[[Course.get_quiz]] is cached as well.  Every way in which the reading can
+fail is the same to the callers, who all know [[CanvasException]], so we turn
+the others into that.
+<<functions>>=
+def read_quiz(course, quiz_id, requester, is_new):
+  """Return a quiz as Canvas has it now, as parsed JSON
 
+  Raises CanvasException if it cannot be read.
+  """
+  arguments = {'_url': "new_quizzes"} if is_new else {}
+  try:
+    data = requester.request('GET', f"courses/{course.id}/quizzes/{quiz_id}",
+                             **arguments).json()
+  except (requests.RequestException, ValueError) as e:
+    raise CanvasException(f"could not read quiz {quiz_id}: {e}") from e
+  if not isinstance(data, dict):
+    raise CanvasException(f"could not read quiz {quiz_id}: {data!r}")
+  return data
+
+def refresh_quiz(quiz, requester=None):
+  """Update `quiz` to what Canvas has now, and return that as parsed JSON
+
+  Raises CanvasException if it cannot be read.
+  """
+  data = read_quiz(quiz.course, quiz.id, requester or quiz._requester,
+                   is_new_quiz(quiz))
+  quiz.set_attributes(data)
+  return data
+@
+
+Since [[quiz]] is the object in the cache, the cache gets better too.
+
+The New Quizzes API returns [[quiz_settings]] as part of the quiz.  Those who
+want them, to show the quiz or to fill the editor, can do without them, so
+here a failure is only a warning.  A caller without a requester has no way to
+ask, which is a normal state rather than a failure: the settings are simply
+unavailable.  Answering [[None]] up front keeps that case from being reported
+as a failure the user can do nothing about.
 <<functions>>=
 def fetch_new_quiz_settings(quiz, requester):
-  """Fetch quiz_settings from the New Quizzes API
+  """Refresh a quiz and return its quiz_settings
 
   Args:
     quiz: Quiz object (must have .id and .course attributes)
     requester: Canvas API requester, or None when unavailable
 
   Returns:
-    Dictionary with quiz_settings, or None if unavailable
+    Dictionary with quiz_settings, or None if unavailable, as they are
+    for a Classic Quiz
   """
   if requester is None:
     return None
 
   try:
-    endpoint = f"courses/{quiz.course.id}/quizzes/{quiz.id}"
-    response = requester.request(
-      method='GET',
-      endpoint=endpoint,
-      _url="new_quizzes"
-    )
-    data = response.json()
-    return data.get('quiz_settings', None)
-  except Exception as e:
-    canvaslms.cli.warn(f"Failed to fetch New Quiz settings: {e}")
+    return refresh_quiz(quiz, requester).get('quiz_settings')
+  except CanvasException as e:
+    canvaslms.cli.warn(f"{quiz.title}: showing the quiz as it was when it was "
+                       f"last listed, since Canvas could not be asked: {e}")
     return None
+@
+
+Let's verify that the export and both editors show what Canvas has now rather
+than what our cache had: a quiz that got a new title and a date, and was
+published, after we listed it.
+<<test functions>>=
+CHANGED_SINCE = {'title': 'Renamed', 'published': True,
+                 'due_at': '2027-01-15T12:00:00Z'}
+
+def changed_quiz_on_canvas(monkeypatch, kind):
+  """A quiz whose cached copy is older than what Canvas has"""
+  quiz, write = quiz_on_canvas(kind)
+  quiz.published = False
+  write.quiz.update(CHANGED_SINCE)
+  leave_out_the_surroundings(monkeypatch)
+  responses.get(NEW_ITEMS if kind == "new" else CLASSIC_QUESTIONS, json=[])
+  return quiz, write
+
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_export_states_the_quiz_as_canvas_has_it(monkeypatch, capsys, kind):
+  quiz, _ = changed_quiz_on_canvas(monkeypatch, kind)
+  monkeypatch.setattr(quizzes.courses, "process_course_option",
+                      lambda canvas, args: [quiz.course])
+  monkeypatch.setattr(quizzes, "selected_quizzes",
+                      lambda course_list, args: [quiz])
+
+  quizzes.export_command(
+    {}, Canvas("https://canvas.example.invalid", "token"),
+    argparse.Namespace(assignment="Exam", course="SBX", include_banks=True,
+                       no_banks=False, importable=False))
+
+  settings = json.loads(capsys.readouterr().out)['settings']
+  assert {key: settings[key] for key in CHANGED_SINCE} == CHANGED_SINCE
+
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_the_editor_shows_the_quiz_as_canvas_has_it(monkeypatch, kind):
+  quiz, _ = changed_quiz_on_canvas(monkeypatch, kind)
+
+  attributes = quizzes.extract_quiz_attributes(quiz, quiz.course._requester)
+
+  assert {key: attributes[key] for key in CHANGED_SINCE} == CHANGED_SINCE
+@
+
+An export of a quiz that cannot be read must fail rather than fall back on
+the cache, whichever way the reading fails.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+@pytest.mark.parametrize("answer", [
+  {'status': 500}, {'body': 'no JSON'}, {'json': []},
+  {'body': requests.ConnectionError("gone")}])
+def test_export_of_a_quiz_that_cannot_be_read_fails(monkeypatch, caplog, kind,
+                                                    answer):
+  quiz, write = changed_quiz_on_canvas(monkeypatch, kind)
+  responses.replace(responses.GET, write.url, **answer)
+  export, *arguments = (
+    (quizzes.export_full_new_quiz, quiz.course._requester) if kind == "new"
+    else (quizzes.export_full_classic_quiz,))
+
+  with pytest.raises(SystemExit):
+    quizzes.export_quiz_or_exit(export, quiz, *arguments)
+
+  assert "Could not export Exam" in caplog.text
 @
 
 
@@ -13542,30 +13656,109 @@ also writes null for what Canvas left out of its answer, and turning
 everybody.  These nulls are still left out, but the user is told, see below.
 
 Is the carve-out safe where the blanket rule was protective?  In a file, yes,
-because its null means what it says: [[quizzes export]] copies every value the
-quiz has.  A stale export is the one case that changes: if a date or an access
-code was set in the web interface after the file was exported, pushing the
-file removes it, as it would overwrite a value the file did state.  The file is
-the authority over the attributes it names, as for assignments
+because its null means what it says: [[quizzes export]] reads the quiz from
+Canvas and not from our cache (\cref{sec:fetching-new-quiz-settings}), so a
+null stands for what the quiz lacked at that time.  An old export is the one
+case that changes: if a date or an access code was set in the web interface
+after the file was exported, pushing the file removes it, as it would
+overwrite a value the file did state.  The file is the authority over the
+attributes it names, as for assignments
 (\cref{sec:assignment-attributes-to-params}).
 
+\subsubsection{What the user of an editor left alone}
+\label{sec:untouched-settings}
+
 The editor is different, because there the null may be ours.  The template
-writes one for every setting that the quiz lacks, and what the quiz lacks we
-may know from a cached listing.  An access code set in the web interface since
-then would disappear with the next corrected typo.  So the editor's callers
-first take out every null that would clear something and that the user did not
-write.  Other nulls clear nothing, and are left for the checks that name them.
+writes one for every setting that the quiz lacks.  An access code set in the
+web interface while the editor was open would disappear with a corrected typo.
+So the editors first take out every null that would clear something and that
+the user did not write.  Other nulls clear nothing, and are left for the checks
+that name them.
 
+The same goes for [[published]].  Where we do not know the state, the template
+says false, and even if we do, it can change while the editor is open.  Sending
+back what the user did not touch could close an exam that is running, because
+somebody corrected its title.  Of the remaining settings we send what the
+editor shows, but none of them hides the quiz.
 <<functions>>=
-def without_untouched_nulls(settings, original):
-  """Return `settings` without clearing nulls that `original` already had
+def without_untouched(settings, original):
+  """Return `settings` without what the user of an editor left alone
 
-  `original` holds the settings shown to the user; one that it lacks
-  was shown as null.
+  This concerns the nulls that clear a setting and whether the quiz is
+  published.  `original` holds the settings shown to the user; one that
+  it lacks was shown as null, and published as false.
   """
-  return {key: value for key, value in settings.items()
+  kept = {key: value for key, value in settings.items()
           if value is not None or original.get(key) is not None
           or key not in CLASSIC_NULL_MEANS_CLEAR}
+  if kept.get('published') == (original.get('published') or False):
+    kept.pop('published', None)
+  return kept
+@
+
+Let's verify both, in both editors, on quizzes that are changed on Canvas
+while the editor is open.  The user changes nothing but the title.
+<<test functions>>=
+def edit_in(monkeypatch, editor, quiz, change, meanwhile=lambda: None):
+  """Edit `quiz` with one of the two editors
+
+  `change` changes the settings shown, and `meanwhile` is called while
+  the editor is open.
+  """
+  leave_out_the_surroundings(monkeypatch)
+  if editor == "full json":
+    responses.get(NEW_ITEMS if quizzes.is_new_quiz(quiz)
+                  else CLASSIC_QUESTIONS, json=[])
+    def change_data(data):
+      meanwhile()
+      change(data['settings'])
+    return run_full_json(monkeypatch, quiz, change_data,
+                         replace_items=False)[0]
+
+  def edit_text(text, suffix=".txt"):
+    meanwhile()
+    settings = yaml.safe_load(text.split('---')[1])
+    change(settings)
+    return f"---\n{yaml.safe_dump(settings)}---\n"
+  monkeypatch.setattr(quizzes.canvaslms.cli.utils, "edit_text", edit_text)
+  monkeypatch.setattr("builtins.input", lambda prompt="": "a")
+  return quizzes.edit_quiz_interactive(quiz, quiz.course._requester)
+
+EDITORS = pytest.mark.parametrize("editor", ["front matter", "full json"])
+KINDS = pytest.mark.parametrize("kind", ["new", "classic"])
+
+@responses.activate
+@KINDS
+@EDITORS
+@pytest.mark.parametrize("state", [{}, {'published': False},
+                                   {'published': True}])
+def test_an_editor_sends_nothing_that_was_left_alone(
+    monkeypatch, kind, editor, state):
+  quiz, write = quiz_on_canvas(kind)
+  write.quiz.update(state)
+
+  result = edit_in(
+    monkeypatch, editor, quiz, lambda shown: shown.update(title='New'),
+    meanwhile=lambda: write.quiz.update(published=True, due_at='2027-01-15'))
+
+  assert result == 'updated'
+  assert fields_sent(write)['title'] == 'New'
+  assert not {'published', 'due_at'} & set(fields_sent(write))
+
+@responses.activate
+@KINDS
+@EDITORS
+@pytest.mark.parametrize("before", [False, True])
+def test_an_editor_can_publish_and_unpublish(monkeypatch, kind, editor,
+                                             before):
+  quiz, write = quiz_on_canvas(kind)
+  write.quiz['published'] = before
+
+  edit_in(monkeypatch, editor, quiz,
+          lambda shown: shown.update(published=not before))
+
+  assert (str(fields_sent(write)['published']).lower()
+          in (('false', '0') if before else ('true', '1')))
 @
 
 \subsubsection{Telling the user of a null without effect}
@@ -15470,12 +15663,13 @@ def export_command(config, canvas, args):
 \subsection{Exporting a complete New Quiz}
 
 For New Quizzes, we extract settings from the quiz object and combine them
-with the items export.  We also fetch and include [[quiz_settings]] which
-contains the important [[multiple_attempts]] and [[result_view_settings]]
-structures.  The [[--importable]] flag triggers cleaning of Canvas-specific
-metadata.
+with the items export.  We first read the quiz from Canvas
+(\cref{sec:fetching-new-quiz-settings}), since the object can come from an old
+listing, and include its [[quiz_settings]], which contain the important
+[[multiple_attempts]] and [[result_view_settings]] structures.  The
+[[--importable]] flag triggers cleaning of Canvas-specific metadata.
 
-That fetch has a second job, which is why it happens before the settings
+That reading has a second job, which is why it happens before the settings
 dictionary is built rather than after: it is where the time limit is
 (\cref{sec:reading-new-quiz-time-limit}).  An export that took [[time_limit]]
 from the quiz object wrote [[null]] for every timed quiz, so the exported
@@ -15486,13 +15680,16 @@ Canvas states it, because this file is read back by [[quizzes create]] and
 (\cref{sec:quiz-file-formats}).
 
 \paragraph{Not finding out is not the same as finding nothing.}
-That fetch can fail---a network hiccup, a permission, a Canvas outage---and it
-warns and answers [[None]] when it does.  What we hold afterwards is then not
+If the reading fails---a network hiccup, a permission, a Canvas outage---the
+export fails too, since we would otherwise write a file from an old listing.
+But Canvas can also answer without [[quiz_settings]].  What we hold is then not
 \enquote{this quiz has no time limit} but \enquote{we never learned this
 quiz's time limit}, and writing the first when we mean the second used to be
 harmless only by accident: the [[null]] it produced was ignored on the way
 back in.  It no longer is (\cref{sec:quiz-null-attributes}), so such a file
 would now arrive as an instruction to stop a clock we never managed to read.
+In the same way, a quiz whose answer does not say whether it is
+[[published]] is not exported as unpublished: the file then says nothing.
 
 The exported settings therefore spend all three states the format has, and
 [[quizzes edit -f]] and [[quizzes create]] read them back the same way:
@@ -15503,13 +15700,12 @@ The exported settings therefore spend all three states the format has, and
 \item[A key set to a number] The limit, in the seconds Canvas states it in.
 \end{description}
 
-Reaching the first state takes both facts, not just the failed fetch: the
+Reaching the first state takes both facts, not just the missing settings: the
 quiz object must also have volunteered nothing, because an object that does
 carry a limit is believed (\cref{sec:reading-new-quiz-time-limit}).  We build
 the key and then drop it, rather than adding it only once known, so that the
-exported file lists its settings in the same order however the fetch went---a
-diff between two exports should show what changed on Canvas, not what happened
-to our network.
+exported file lists its settings in the same order whatever Canvas
+answered---a diff between two exports should show what changed in the quiz.
 
 \paragraph{What used to be left out.}
 Two things were missing from the file, and nothing said so.  The first is
@@ -15533,11 +15729,13 @@ def export_full_new_quiz(quiz, requester, include_banks=True, importable=False):
 
   Returns:
     Dictionary with quiz_type, settings (including quiz_settings), and items.
-    The settings carry no time_limit key at all when the settings fetch
-    failed, since we then have no time limit to report either way.
+    The settings lack time_limit and published if Canvas did not say.
+
+  Raises:
+    CanvasException: if Canvas could not be asked for the quiz.
   """
-  # Fetch quiz_settings from the API (contains multiple_attempts, result_view_settings, etc.)
-  quiz_settings = fetch_new_quiz_settings(quiz, requester)
+  current = refresh_quiz(quiz, requester)
+  quiz_settings = current.get('quiz_settings')
 
   # Extract basic settings
   settings = {
@@ -15554,10 +15752,11 @@ def export_full_new_quiz(quiz, requester, include_banks=True, importable=False):
     'due_at': getattr(quiz, 'due_at', None),
     'unlock_at': getattr(quiz, 'unlock_at', None),
     'lock_at': getattr(quiz, 'lock_at', None),
-    'published': bool(getattr(quiz, 'published', False)),
+    'published': current.get('published'),
   }
 
   <<drop the time limit we never learned>>
+  <<drop the state we never learned>>
 
   if quiz_settings:
     settings['quiz_settings'] = quiz_settings
@@ -15582,6 +15781,9 @@ def export_full_new_quiz(quiz, requester, include_banks=True, importable=False):
 <<drop the time limit we never learned>>=
 if quiz_settings is None and settings['time_limit'] is None:
   del settings['time_limit']
+<<drop the state we never learned>>=
+if settings['published'] is None:
+  del settings['published']
 @
 
 Let's verify the reading rule the export depends on: the settings are
@@ -15611,7 +15813,8 @@ def test_export_of_a_new_quiz_has_its_state_and_banks(
     monkeypatch, caplog, importable):
   banks = {'9': {'bank_id': '9', 'title': 'Old exams', 'questions': []}}
   quiz = make_new_quiz(make_course(), id=42, published=True)
-  monkeypatch.setattr(quizzes, "fetch_new_quiz_settings", lambda q, r: {})
+  monkeypatch.setattr(quizzes, "refresh_quiz", lambda q, r: {
+    'published': True, 'quiz_settings': {}})
   monkeypatch.setattr(quizzes.modules, "export_module_specs",
                       lambda course, item_type, item_id: [])
   monkeypatch.setattr(
@@ -15628,13 +15831,13 @@ def test_export_of_a_new_quiz_has_its_state_and_banks(
 @
 
 To watch the export make the three statements, we need a quiz whose settings
-fetch we control; everything else about the export is scenery here.
+we control; everything else about the export is scenery here.
 
 <<test functions>>=
 def export_new_quiz_settings(monkeypatch, quiz_settings,
                              object_time_limit=None, group=None,
                              assignment=None, **fields):
-  """Return the settings exported for a quiz whose fetch gave quiz_settings
+  """Return the settings exported for a quiz with these quiz_settings
 
   `group` is the (id, name) of the quiz's assignment group, if any;
   `assignment` the fields of the quiz's assignment, if any; `fields` more
@@ -15651,8 +15854,8 @@ def export_new_quiz_settings(monkeypatch, quiz_settings,
       "id": 42, "course_id": 1, **assignment})
   quiz = make_new_quiz(course, id=42, **fields)
 
-  monkeypatch.setattr(quizzes, "fetch_new_quiz_settings",
-                      lambda q, r: quiz_settings)
+  monkeypatch.setattr(quizzes, "refresh_quiz",
+                      lambda q, r: {'quiz_settings': quiz_settings})
   monkeypatch.setattr(quizzes.modules, "export_module_specs",
                       lambda course, item_type, item_id: [])
   monkeypatch.setattr(quizzes, "export_new_quiz_items",
@@ -15661,14 +15864,16 @@ def export_new_quiz_settings(monkeypatch, quiz_settings,
   return quizzes.export_full_new_quiz(quiz, MagicMock())['settings']
 @
 
-A fetch that failed leaves the key out, so that reading the file back changes
-no timer---unless the quiz object stated a limit itself, which we believe:
+An answer without settings leaves the key out, so that reading the file back
+changes no timer---unless the quiz object stated a limit itself, which we
+believe.  Nor does the file then claim that the quiz is unpublished:
 
 <<test functions>>=
 def test_export_omits_a_time_limit_it_could_not_learn(monkeypatch):
   settings = export_new_quiz_settings(monkeypatch, None)
 
   assert 'time_limit' not in settings
+  assert 'published' not in settings
 
   believed = export_new_quiz_settings(monkeypatch, None,
                                       object_time_limit=1800)
@@ -15676,7 +15881,7 @@ def test_export_omits_a_time_limit_it_could_not_learn(monkeypatch):
   assert believed['time_limit'] == 1800
 @
 
-A fetch that succeeded states what it found, and \enquote{no limit} is a
+An answer with settings states what it holds, and \enquote{no limit} is a
 finding like any other:
 
 <<test functions>>=
@@ -15770,7 +15975,8 @@ def test_exported_assignment_settings_reach_the_new_assignment(monkeypatch,
 \label{sec:classic-quiz-export}
 
 For Classic Quizzes, we extract settings and questions using the canvasapi
-library's native methods.
+library's native methods, after we have read the quiz from Canvas as for a New
+Quiz.
 
 The settings are the ones a Classic Quiz really has.  In particular there is
 no [[shuffle_questions]] among them: the Classic Quizzes API documents only
@@ -15792,8 +15998,11 @@ def export_full_classic_quiz(quiz, importable=False):
 
   Returns:
     Dictionary with quiz_type, settings, and questions
+
+  Raises:
+    CanvasException: if Canvas could not be read.
   """
-  # Extract settings
+  current = refresh_quiz(quiz)
   settings = {
     'modules': modules.export_module_specs(
         quiz.course, *quiz_module_item(quiz)),
@@ -15808,7 +16017,7 @@ def export_full_classic_quiz(quiz, importable=False):
     'assignment_group': assignments.assignment_group_spec(
         quiz.course, getattr(quiz, 'assignment_group_id', None)),
     'assignment': quiz_assignment_settings(quiz),
-    'published': bool(quiz.published),
+    'published': current.get('published'),
     'due_at': getattr(quiz, 'due_at', None),
     'unlock_at': getattr(quiz, 'unlock_at', None),
     'lock_at': getattr(quiz, 'lock_at', None),
@@ -15821,6 +16030,7 @@ def export_full_classic_quiz(quiz, importable=False):
                                           False)),
     <<Classic settings that are copied as they are>>
   }
+  <<drop the state we never learned>>
 
   # Get questions
   questions_export = export_classic_questions(quiz)
@@ -15909,15 +16119,9 @@ placement are stubbed, as scenery for the settings.
 <<test functions>>=
 def export_classic_settings(monkeypatch, **attributes):
   """Return the settings exported for a Classic Quiz with `attributes`."""
-  from canvasapi.quiz import Quiz
-  quiz = Quiz(MagicMock(), {
-    "id": 5, "course_id": 1, "title": "Course evaluation",
-    "description": "", "quiz_type": "graded_survey",
-    "allowed_attempts": 1,
-    "shuffle_answers": False, "published": False,
-    "show_correct_answers": False, "one_question_at_a_time": False,
-    "cant_go_back": False, **attributes})
-  quiz.course = make_course()
+  quiz = make_classic_quiz(**{
+    "title": "Course evaluation", "quiz_type": "graded_survey",
+    "show_correct_answers": False, **attributes})
   monkeypatch.setattr(quizzes.modules, "export_module_specs",
                       lambda course, item_type, item_id: [])
   monkeypatch.setattr(quizzes, "export_classic_questions",
@@ -17127,8 +17331,7 @@ compare settings on.
 <<functions>>=
 def qti_fresh_quiz(course, quiz_id):
   """Returns a Classic quiz read past the cache, as object and as JSON"""
-  data = course._requester.request(
-      'GET', f'courses/{course.id}/quizzes/{quiz_id}').json()
+  data = read_quiz(course, quiz_id, course._requester, is_new=False)
   quiz = canvasapi.quiz.Quiz(course._requester,
                              {**data, 'course_id': course.id})
   canvaslms.cli.utils.ensure_quiz_attrs(quiz)
