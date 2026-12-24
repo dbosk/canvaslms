@@ -686,12 +686,12 @@ We place the [[raise]] inside the [[try]], as the chain's final branch,
 for two reasons. It keeps the dispatch
 visibly complete at exactly the spot where a maintainer would add a fifth
 accepted type. And the surrounding handler wraps it, so it reads
-\enquote{Invalid date/time format: Unsupported date/time type: int}: every
-rejection from this function then shares one prefix. Raising after the [[try]]
-would yield a slightly shorter message, but at the price of two message shapes
-for callers to recognize---and some callers only forward it, like
-[[parse_date_attribute]] in the [[discussions]] module, which lets the error
-through so that nothing is posted on a date that could not be read.
+\enquote{Invalid date/time format: Unsupported date/time type: int}.
+Only the [[DateError]] of an unreadable string passes as it is, since it says
+already what is wrong and what to write instead.
+Some callers only forward the error, like [[parse_date_attribute]] in the
+[[discussions]] module, which lets it through so that nothing is posted on a
+date that could not be read.
 <<functions>>=
 def format_canvas_time(iso_ts):
   """
@@ -716,6 +716,8 @@ def format_canvas_time(iso_ts):
     else:
       raise TypeError(
         f"Unsupported date/time type: {type(iso_ts).__name__}")
+  except DateError:
+    raise
   except Exception as e:
     raise ValueError(f"Invalid date/time format: {e}")
 @
@@ -784,6 +786,54 @@ available wherever this module can be imported at all.
 import dateutil.tz
 @
 
+Even a zone cannot always tell which instant a clock showed.
+In the autumn the clocks are set back and show the same hour twice, in the
+spring they skip one.
+A deadline in that hour is hardly more than a slip, but we must do something
+with it: we take the first of two, and move a time that never comes past the
+gap, as far after it as it was meant to be into it.
+Either is a guess, so the user hears which time we used.
+<<functions>>=
+def local_instant(naive):
+  """
+  Returns the datetime `naive`, a reading of the local clock, with its zone.
+
+  Warns, and says what it used, if the clock shows that time twice or never.
+  """
+  instant = naive.replace(tzinfo=local_timezone())
+  problem = None
+  if not dateutil.tz.datetime_exists(instant):
+    instant = dateutil.tz.resolve_imaginary(instant)
+    problem = "does not occur as the clocks change, using"
+  elif dateutil.tz.datetime_ambiguous(instant):
+    problem = "occurs twice as the clocks change, using the first,"
+  if problem:
+    warn_once(f"{naive:%Y-%m-%d %H:%M} {problem} {instant:%H:%M %Z}; write "
+              f"the offset from UTC to choose, as in "
+              f"{naive:%Y-%m-%dT%H:%M}{instant:%z}")
+  return instant
+@
+
+A file's dates are read when the file is checked, and again when they are
+sent, and one file may be sent to several courses.
+But a user needs to hear a thing only once.
+A [[key]] makes messages that differ in their example count as the same thing.
+<<constants>>=
+WARNED = set()
+<<functions>>=
+def warn_once(message, key=None):
+  """
+  Warns with `message`, unless this run has already done so.
+
+  Messages with the same `key` count as the same message.
+  """
+  if (key or message) not in WARNED:
+    WARNED.add(key or message)
+    canvaslms.cli.warn(message)
+<<imports>>=
+import canvaslms.cli
+@
+
 With the zone in hand, the two object branches read alike. A [[datetime]] that
 already carries a timezone is left as it is---its caller has answered the
 question we would otherwise be guessing at, and \cref{sec:utils:explicit-offset}
@@ -792,7 +842,7 @@ extends that same courtesy to strings.
 <<read a naive [[datetime]] in the local zone>>=
 dt = iso_ts
 if dt.tzinfo is None:
-  dt = dt.replace(tzinfo=local_timezone())
+  dt = local_instant(dt)
 return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 @
 
@@ -800,8 +850,7 @@ A [[date]] names no time of day at all, so we read it as the moment its day
 begins locally---the reading a user means by \enquote{due on the 15th}.
 
 <<read a [[date]] as the local start of its day>>=
-dt = datetime.datetime.combine(iso_ts, datetime.time(0, 0))
-dt = dt.replace(tzinfo=local_timezone())
+dt = local_instant(datetime.datetime.combine(iso_ts, datetime.time(0, 0)))
 return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 @
 
@@ -815,29 +864,17 @@ settles it, and so does anything ending in an offset such as [[+00:00]].
 The old code applied the local zone to every string alike. For a string that
 carried an offset, that did not \emph{convert} the value---it kept the digits
 and discarded the offset, which silently moves the instant. In CET,
-[[2023-12-15 13:30:00+00:00]] came back as [[2023-12-15T11:30:00Z]]: the same
-wall-clock reading, reattributed to the wrong zone and then converted out of
-it, so the result was off by the reader's own UTC offset.
+[[2023-12-15 13:30:00+00:00]] came back as [[2023-12-15T11:30:00Z]].
 
-The consequence was a command whose answer depended on where it was run:
-[[calendar list]] normalizes [[--start-time]] and [[--end-time]] through
-[[arrow]] first, which renders them with an explicit [[+00:00]], and then
-hands those strings here---so the range Canvas was queried for was shifted by
-the local offset, and events near either end of it were included or dropped
-accordingly.
-
-The distinction we need already exists in this module.
-[[_has_explicit_timezone]] (\cref{sec:utils:timezone-detection}) was written
-for [[parse_date]], which faces the identical question one layer up, and
-asking it here makes the two entry points agree instead of contradicting each
-other. We apply the local zone only when the string leaves the question open,
-and otherwise let [[arrow]] read the offset the string states.
-
+Strings come here from the front matter of files, where a user wrote them, and
+the same user writes dates on the command line, which [[parse_date]] reads.
+The two had readers of their own, so a file could say [[2026-08]] and get the
+first of the month where the command line refused it, and could not say
+[[2026-08-24 8:15]], which the command line took.
+Now both ask [[read_date]] (\cref{sec:utils:date-parsing}), which applies the
+local zone only when the string leaves the question open.
 <<read a string, keeping any offset it already carries>>=
-if _has_explicit_timezone(iso_ts):
-  instant = arrow.get(iso_ts)
-else:
-  instant = arrow.get(iso_ts, tzinfo=local_timezone())
+instant, _ = read_date(iso_ts)
 return instant.to('utc').isoformat().replace("+00:00", "Z")
 @
 
@@ -928,7 +965,7 @@ class TestFormatCanvasTime:
 
     def test_invalid_string_raises_error(self):
         """Invalid date string should raise ValueError"""
-        with pytest.raises(ValueError, match="Invalid date/time format"):
+        with pytest.raises(ValueError, match="^Could not parse date"):
             format_canvas_time("not a date")
 
     def test_unsupported_type_raises_error(self):
@@ -1042,311 +1079,300 @@ class TestFormatCanvasTimeExplicitOffset:
         assert result == "2023-12-15T13:30:00Z"
 @
 
-\section{Timezone detection utilities}
-\label{sec:utils:timezone-detection}
+\section{Date parsing utilities}
+\label{sec:utils:date-parsing}
 
-Two entry points in this module have to settle the same question about a
-string before they can turn it into an instant: does the string already say
-which clock its wall-clock reading was taken from?
-[[format_canvas_time]] (\cref{sec:utils:explicit-offset}) asks it of the
-values a command is about to send to Canvas, and [[parse_date]] asks it of
-whatever the user typed. Both act on the answer identically---apply the local
-zone when the string leaves the question open, stand back when it does
-not---so a wrong answer costs the same in either place.
+A user writes a date in many ways, and Canvas wants one: a UTC timestamp.
+Every command that takes a date or a time reads it here, from the command line
+or a file, so that a spelling accepted by one command is accepted by all.
 
-What it costs is an instant that quietly moves, and it moves in both
-directions:
+A date that is read wrongly is worse than one that is refused.
+What we send is a well-formed timestamp either way, and nothing in the
+output says that it is not the one the user typed: students then meet a
+deadline at the wrong hour.
+The first rule is therefore that \emph{the whole string} must be
+understood.
+We used to try a list of [[arrow]] formats, and [[arrow]] \emph{searches}
+for a format in the string rather than matching the string against it.
+[[2026-08-24 8:15]] fits no format with a time in it, since [[arrow]] wants
+[[08]], but it does contain a [[YYYY-MM-DD]], so the deadline became
+midnight, eight hours early.
+[[2026-08-24 3pm]], [[24/08/2026 15:00]] and the mistyped
+[[2026-08-24 25:00]] became midnight the same way, and
+[[2026-08-24 15:00 UTC]] lost its last word and was read as local time.
 
+The second rule is that we read what can mean one thing only, and refuse
+the rest.
 \begin{description}
-\item[Calling a naive string explicit] withholds the local zone, so [[arrow]]
-  falls back on its own default and reads the digits as UTC. A December
-  deadline typed in Stockholm is then stored an hour late.
-\item[Calling an explicit string naive] hands it to
-  [[arrow.get(s, tzinfo=local_timezone())]], and that argument does not
-  \emph{convert} a stated offset---it \emph{overrides} it. In CET,
-  [[20231215T083000-0500]] came back as [[2023-12-15T07:30:00Z]] instead of
-  [[2023-12-15T13:30:00Z]], six hours off.
+\item[The order of day and month] [[24/08/2026]] can only be August, since
+  there is no month 24, and [[05/05/2026]] is the same day in both orders.
+  [[05/06/2026]] is 6~May to an American and 5~June to a Swede, so we ask.
+\item[An incomplete date] [[15:00]], [[15 Dec]] and [[2026-08]] leave out
+  the day, the year or both.
+  Filling them in from today's date would make the same command mean
+  different things on different days.
+\item[An unknown time zone] An offset ([[+02:00]]), [[Z]], [[UTC]] and
+  [[GMT]] are clear, and so is the abbreviation that the local zone uses on
+  the date in question.
+  Other abbreviations are refused rather than dropped, including [[CET]] on
+  a day in August, when the clocks show CEST.
+\item[A range] [[2026-08-24 10:00-12:00]] is two hours in the morning to most
+  of us, but ten o'clock at the offset $-12$ hours to ISO~8601.
+  We read an offset if the time comes after a [[T]], as the standard has it,
+  or has seconds, as when a program wrote it, or if there is a space before
+  the minus.
+\item[The wrong day of the week] One of the day and the date in
+  [[Fri 24 Dec 2026]] is a mistake, and we do not know which.
 \end{description}
+\Cref{tab:utils:dates} shows what this means for one evening in August.
 
-Either way the output is a well-formed timestamp that no caller can tell
-apart from a right one, which is what makes the detector worth the care that
-follows.
+\begin{table}
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Accepted} & \textbf{Refused} \\
+\midrule
+[[2026-08-24 20:15]]        & [[2026-08-24 25:15]] \\
+[[2026-08-24T18:15Z]]       & [[2026-08-24 20:15 NZST]] \\
+[[2026-08-24T20:15+02:00]]  & [[20:15]] \\
+[[24/08/2026 8:15 pm]]      & [[05/06/2026 20:15]] \\
+[[24 August 2026 20:15]]    & [[24 August 20:15]] \\
+[[Mon Aug 24 20:15:00 CEST 2026]] & [[Tue 24 Aug 2026 20:15]] \\
+[[Aug 24th, 2026, 20:15]]   & [[2026-08-24 20:15 or so]] \\
+\bottomrule
+\end{tabular}
+\caption{The same instant in the accepted forms, and forms that are refused.
+  What is refused is no time, incomplete, or ambiguous, or it contradicts
+  itself.
+  A local time is a time in the zone of the computer.}
+\label{tab:utils:dates}
+\end{table}
 
-\subsection{The spellings the detector must judge}
+\subsection{From a string to an instant}
 
-Four producers feed strings into those two entry points, and between them
-they fix what the answer has to be right about:
+[[read_date]] does the reading.
+It returns the instant as an [[arrow]] object, because the calendar commands
+compare and shift their times before anything is sent, and it also says
+whether the string named a time of day: [[calendar list --on]] searches a
+whole day in one case and a moment in the other
+(\cref{sec:calendar:time-options}).
 
-\begin{description}
-\item[Canvas] answers in ISO~8601 UTC with a trailing [[Z]], as in
-  [[2023-12-15T13:30:00Z]]; the [[discussions]] module sends such values back
-  through [[format_canvas_time]].
-\item[ [[calendar list]] ] normalizes [[--start-time]] and [[--end-time]]
-  through [[arrow]] before passing them on, and [[arrow]]'s default rendering
-  is [[YYYY-MM-DD HH:mm:ssZZ]]: a space where ISO~8601 writes [[T]], and the
-  offset spelled [[+00:00]].
-\item[YAML front matter] carries whatever an assignment author wrote, which
-  may or may not name a zone.
-\item[The command line] carries free text, the widest source of the four:
-  anything a user might reasonably type after [[--due-at]].
-\end{description}
+The parts are read one by one, whichever way the date is written.
+<<functions>>=
+def read_date(date_str):
+  """Read a date, with or without a time of day, as the user wrote it
 
-A fifth constraint sits underneath those. Whatever we report as explicit is
-handed on to [[arrow.get]] with no zone argument, so the answers that
-\emph{do} anything are the ones [[arrow]] can read back: a trailing [[Z]], or
-an offset written [[+HH:MM]], [[+HHMM]] or [[+HH]], following either an
-extended time ([[13:30]], [[13:30:00]]) or a basic one ([[1330]],
-[[133000]]).
+  Returns the instant, an Arrow object, and whether `date_str` named a time
+  of day.  A date alone is midnight, and a time without a zone is local.
+  Raises DateError unless the whole string can be read in one way only.
+  """
+  text = date_str.strip()
+  <<take a [[weekday]] off [[text]]>>
+  <<move a year that comes last to the date>>
+  <<split [[text]] into [[date_text]], [[clock]] and [[zone]]>>
+  <<let [[day]] be the only reading of [[date_text]]>>
+  <<check the [[weekday]] of [[day]]>>
+  <<let [[instant]] be [[clock]] in [[zone]] on [[day]]>>
+  return arrow.get(instant), bool(clock)
+@
 
-\subsection{Why substring tests cannot answer this}
+The commands report the refusal, and they should all say the same thing: what
+was wrong, and forms that work.
+The error is a [[ValueError]], as before, for the callers that catch it.
+Those that do not catch it leave it to [[main]], which prints it without a
+traceback (\cref{sec:cli:bad-dates}).
+<<functions>>=
+class DateError(ValueError):
+  """A date or time that cannot be read, or that has several readings"""
 
-The first implementation looked for those markers anywhere in the string:
+  def __init__(self, date_str, reason):
+    super().__init__(
+      f"Could not parse date: '{date_str}': {reason}. "
+      "Write for example 2026-08-24, '2026-08-24 08:15', "
+      "2026-08-24T08:15Z, 2026-08-24T08:15+02:00 or "
+      "'24 August 2026 8:15 am'.")
+@
 
-\begin{quote}
-[['Z' in date_str]] \quad or \quad [[date_str.count('-') > 2]]
-\end{quote}
+\subsection{The parts of a date}
 
-Neither test is anchored, so both answer a different question from the one
-asked. [[Z]] is an ordinary letter as well as a zone marker, and
-[[2023-12-15 10:00 NZST]] was therefore reported as stating UTC on the
-strength of the [[Z]] in the middle of a zone abbreviation---as was any input
-containing the letter at all, down to [[not-a-valid-date-xyz123]].
+We used to leave what is not ISO~8601 to [[dateutil]], but that parser
+guesses.
+It fills in what is missing from today's date, reads [[05/06/2026]] the
+American way, drops a zone it does not know, and of the two times in
+[[2026-08-24 10:00 11:00]] it keeps the second.
+The standard library has a reader for the dates in e-mail headers, which are
+also what [[date -R]] prints, but [[email.utils.parsedate_tz]] takes any words
+after the time and reads the zone [[NZST]] as UTC.
+Nor can [[arrow]]'s reader for ISO~8601 have the string as it is: a tab before
+the time makes it midnight, and it reads [[2026-08-24T10Z]] as ten o'clock
+local time and [[2026-08-24 10-12]] as ten o'clock.
 
-The hyphen count is a proxy, and it misses in both directions at once. It
-over-fires because a hyphen is also a date separator, so a third one need not
-mean an offset. It under-fires because it assumes the date spends exactly two
-of them, which [[20231215T083000-0500]] and [[2023/12/15 08:30:00-05:00]] do
-not---each states an offset the count cannot see, and each is the six-hour
-error above.
-
-\subsection{An offset is a suffix on a time}
-
-Anchoring the marker to the end of the string cures the first failure but not
-the second, because the end of a plain date is indistinguishable from an
-offset: [[2023-12-15]] ends in [[-15]], spelled exactly as a two-digit offset
-like [[-05]] is. Length cannot separate them, and neither can the value:
-[[-12]] is both a legal UTC offset and December.
-
-What separates them is what the marker is attached to. An offset qualifies a
-time of day and never a date, so we require a time immediately in front of it
-and read the marker only there. That one rule disposes of the whole family at
-once: the [[-15]] in [[2023-12-15]] follows [[12]], and [[12]] is not a time.
-
-A time announces itself in two shapes. The extended shape carries a colon
-([[13:30]], [[13:30:00]]), and the colon is proof by itself. The basic shape
-is bare digits ([[0830]], [[083000]]), which proves nothing on its own---read
-that way, [[2023-12]] would be the year 2023 at offset [[-12]], and [[arrow]]
-parses that same string as December~2023 today. So we accept a basic time
-only where ISO~8601 puts one: directly after the [[T]] or the space that ends
-the date.
-
-\subsection{What we decline to recognize}
-
-Three spellings that do name a zone are deliberately left out, for one shared
-reason: nothing downstream would act differently on a [[True]] answer.
-
-\begin{description}
-\item[Zone abbreviations] ([[13:30:00 UTC]], [[10:00 NZST]]) name a zone that
-  [[arrow]] cannot read at all, so [[format_canvas_time]] rejects such a
-  string whichever answer we give. In [[parse_date]] they fall through to
-  [[dateutil]], which turns the abbreviations it knows---[[UTC]] among
-  them---into an aware [[datetime]] that [[format_canvas_time]] then leaves
-  alone, and hands back the ones it does not know, [[NZST]] included, as a
-  naive [[datetime]] that our local-time rule governs.
-\item[ A lowercase [[z]] ] is likewise beyond [[arrow]]'s parser, and
-  likewise resolved by [[dateutil]] on the one path that reaches that far.
-\item[An offset behind a space] ([[13:30:00 +00:00]]) is that story once
-  more: it is [[arrow]]'s own rendering plus a single space, and [[arrow]]
-  will not read it back.
-\end{description}
-
-We do accept one spelling that no reader here parses: an offset carrying
-seconds, [[+01:12:12]]. Python's [[datetime.isoformat()]] emits exactly that
-for zones with sub-minute historical offsets, and when both answers are
-operationally identical---each ends in the same [[ValueError]]---we would
-rather record the true one.
-
+So we match the whole string ourselves.
+The date starts or ends with its four-digit year, and what follows is the
+time.
+After the time comes the zone: letters, or an offset.
+It needs three letters or more, so that [[pm]] is left to the time.
+<<split [[text]] into [[date_text]], [[clock]] and [[zone]]>>=
+parts = DATE_AND_TIME.fullmatch(text)
+if not parts:
+  raise DateError(date_str, "it does not contain a complete date")
+date_text, clock, zone = parts.group("date", "clock", "zone")
+if clock and TIME_RANGE.search(text):
+  raise DateError(date_str, f"'{clock}{zone}' can be from {clock} to "
+                            f"{zone[1:]}, or a time with an offset from UTC")
+<<constants>>=
+DATE_AND_TIME = re.compile(
+  r"""
+  (?P<date> \d{8}                             # 20260824
+    | \d{4} [-/.] \S+?                        # 2026-08-24
+    | \d{4} \s+ [^\W\d_]+ \.? \s+ \d{1,2}     # 2026 Aug 24
+    | .*? \b \d{4} )                          # 24 August 2026
+  (?: (?: ,? \s+ (?: at \s+ )? | (?<=\d) T (?=\d) )
+      (?P<clock> \d .*? )
+      (?: \s* (?P<zone> [A-Z]{3,} | Z | [+-] \d{2} (?: :? \d{2} )? ) )?
+  )?
+  """,
+  re.VERBOSE | re.IGNORECASE)
+TIME_RANGE = re.compile(r"\s\d{1,2}([:.]?\d{2})?-\d{2}(:?\d{2})?$")
 <<imports>>=
 import re
 @
 
-Compiled once at import, the pattern reads as the rule above: a time, an
-optional fractional part, a zone marker, end of string.
-
+The command [[date]] puts the day of the week first, and in its oldest form,
+[[Thu Dec 24 13:00:00 CET 2026]], the year after the time.
+People paste its output, so we take it.
+We move the year to where the others have it, and remember the day of the week
+until we know the date.
+The day of the week adds nothing to a complete date, but it tells when the
+date is wrong.
+<<take a [[weekday]] off [[text]]>>=
+weekday = WEEKDAY.match(text)
+if weekday:
+  text = text[weekday.end():]
+<<move a year that comes last to the date>>=
+text = re.sub(r"^(\S+\s+\S+)\s+(\d{1,2}:\d.*?)\s+(\d{4})$", r"\1 \3 \2", text)
+<<check the [[weekday]] of [[day]]>>=
+if weekday and f"{day:%a}".lower() != weekday[0][:3].lower():
+  raise DateError(date_str, f"{day:%Y-%m-%d is a %A}")
 <<constants>>=
-EXPLICIT_TIMEZONE_SUFFIX = re.compile(
-  r"""
-  (?: (?<=[T\ ]) \d{4} (?: \d{2} )?    # basic time, after the date
-    | \d{2} : \d{2} (?: : \d{2} )?     # extended time, proved by its colon
-  )
-  (?: [.,] \d+ )?                      # fractional seconds
-  (?: Z                                # UTC
-    | [+-] \d{2} (?: :? \d{2} (?: :? \d{2} )? )?   # offset from UTC
-  )
-  $
-  """,
-  re.VERBOSE)
+WEEKDAY = re.compile(
+  r"(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)"
+  r"(?:day)?\.?,?\s+", re.IGNORECASE)
 @
 
-Values that are not strings answer [[False]]: they cannot state a zone in
-their text, and the callers that pass them have already decided the question
-by type.
+The date we give to [[datetime.strptime]], which raises an error when
+something remains of the string.
+We try all formats, also when one has matched: two readings that differ are
+the ambiguity we must not settle.
 
+A date with the month in words has only one reading, and many spellings:
+[[Dec. 24, 2026]], [[24-Dec-2026]], [[24th of December 2026]].
+We make them alike before we compare them with the formats.
+[[Sept]] is a common abbreviation, but not to [[strptime]].
+<<let [[day]] be the only reading of [[date_text]]>>=
+plain = date_text
+if re.search(r"[^\W\d_]", plain):
+  plain = re.sub(r"(?<=\d)(st|nd|rd|th)?(\s+of)?\b", "", plain, flags=re.I)
+  plain = re.sub(r"\bsept\b", "Sep", plain, flags=re.I)
+  plain = re.sub(r"[\s,./-]+", " ", plain)
+days = {day for day in (_strptime(plain, fmt) for fmt in DATE_FORMATS) if day}
+if not days:
+  raise DateError(date_str, f"'{date_text}' is not a complete date")
+if len(days) > 1:
+  raise DateError(date_str, f"'{date_text}' can be " + " or ".join(
+    sorted(f"{day:%Y-%m-%d}" for day in days)))
+day = days.pop()
+<<constants>>=
+DATE_FORMATS = [
+  "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y%m%d",
+  "%m/%d/%Y", "%d/%m/%Y",
+  "%m-%d-%Y", "%d-%m-%Y",
+  "%m.%d.%Y", "%d.%m.%Y",
+  "%b %d %Y", "%B %d %Y",
+  "%d %b %Y", "%d %B %Y",
+  "%Y %b %d", "%Y %B %d",
+]
 <<functions>>=
-def _has_explicit_timezone(date_str):
-  """
-  Report whether a date string states the timezone it was read in.
-
-  True for a trailing 'Z' and for a trailing UTC offset such as +02:00,
-  -0500 or -05, provided a time of day precedes it.  False for a string
-  naming no zone, for a zone abbreviation such as NZST, and for any value
-  that is not a string.
-  """
-  if not isinstance(date_str, str):
-    return False
-  return EXPLICIT_TIMEZONE_SUFFIX.search(date_str) is not None
+def _strptime(text, fmt):
+  """Return `text` read as `fmt`, or None if it is not written that way"""
+  try:
+    return datetime.datetime.strptime(text, fmt)
+  except ValueError:
+    return None
 @
 
-\subsection{Verifying the detector}
-
-The rule under test is a single one---a zone marker counts when it is
-attached to a time---so the tests vary the spelling while holding that rule
-invariant. The first group sweeps the shapes [[arrow]] accepts, the second
-sweeps zone-less spellings, and both keep the answer constant across the
-sweep; a detector that keys on any one surface feature rather than on the
-rule breaks somewhere inside one of them.
-
-The helper is private, so the module's [[import *]] does not carry it and we
-name it here, beside the tests that need it.
-
-<<test functions>>=
-
-from canvaslms.cli.utils import _has_explicit_timezone
-
-
-class TestExplicitTimezoneDetection:
-    """A zone marker counts only when it is attached to a time"""
-
-    <<timezone detection test methods>>
+A time as ISO~8601 writes it goes to [[arrow]], once we know that it is one,
+since [[arrow]] knows the rarer forms: fractions of a second, [[1500]] without
+the colon and [[24:00]] for the end of the day, a popular deadline.
+[[strptime]] reads the others, and also takes [[8:15]] for [[08:15]].
+These formats cannot disagree, so there the first match will do.
+But [[strptime]] would read [[10:3]] as [[10:03]]; that is as likely to be
+half of [[10:30]], so we want both digits of the minutes.
+<<let [[instant]] be [[clock]] in [[zone]] on [[day]]>>=
+instant = day
+if clock:
+  instant = _read_clock(day, clock)
+  if not instant:
+    raise DateError(date_str, f"'{clock}' is not a time")
+<<apply [[zone]] to [[instant]]>>
+<<constants>>=
+ISO_TIME = re.compile(r"\d{2}(:\d{2}(:\d{2}([.,]\d+)?)?)?"
+                      r"|\d{4}(\d{2}([.,]\d+)?)?")
+TIME_FORMATS = [
+  "%H:%M", "%H:%M:%S", "%H.%M",
+  "%I:%M %p", "%I:%M%p", "%I.%M %p", "%I.%M%p", "%I %p", "%I%p",
+  "%I:%M:%S %p", "%I:%M:%S%p",
+]
+<<functions>>=
+def _read_clock(day, clock):
+  """Return the datetime `clock` on `day`, or None if `clock` is no time"""
+  if ISO_TIME.fullmatch(clock):
+    try:
+      return arrow.get(f"{day.date().isoformat()}T{clock}").naive
+    except ValueError:
+      return None
+  if re.search(r"[:.]\d(?!\d)", clock):
+    return None
+  for fmt in TIME_FORMATS:
+    time = _strptime(clock, fmt)
+    if time:
+      return datetime.datetime.combine(day, time.time())
+  return None
 @
 
-<<timezone detection test methods>>=
-@pytest.mark.parametrize("spelling", [
-    "2023-12-15T13:30:00Z",
-    "2023-12-15T13:30Z",
-    "2023-12-15T133000Z",
-    "20231215T083000Z",
-    "20231215T0830Z",
-    "2023-12-15T13:30:00.123456Z",
-    "2023-12-15 13:30:00+00:00",
-    "2023-12-15T13:30+02:00",
-    "2023-12-15T08:30:00-05:00",
-    "2023-12-15T08:30:00-0500",
-    "2023-12-15T08:30:00-05",
-    "2023-12-15T13:30:00+01:12:12",
-])
-def test_a_marker_on_a_time_states_a_zone(self, spelling):
-    """Every spelling here is one arrow reads back with its offset"""
-    assert _has_explicit_timezone(spelling) is True
-
-@pytest.mark.parametrize("spelling", [
-    "2023-12-15 14:30",
-    "2023-12-15T14:30:00",
-    "December 15 2023",
-    "Dec 15 2023",
-    "12/15/2023",
-    "2023/12/15",
-    "",
-])
-def test_a_reading_without_a_marker_states_none(self, spelling):
-    """The contrast: same shapes, no zone marker at the end"""
-    assert _has_explicit_timezone(spelling) is False
-
+An offset is left to [[strptime]] too, whose [[%z]] reads [[+0200]] and
+[[+02:00]]; it does not read [[+02]], so we add the minutes.
+An abbreviation is compared with the names that the local zone has at that
+very instant, which is what tells [[CET]] in December from [[CET]] in August.
+There are two names in the hour that comes twice in the autumn, where
+[[02:30 CET]] is the second 02:30: [[datetime]] tells the two apart by
+[[fold]].
+<<apply [[zone]] to [[instant]]>>=
+if not zone:
+  instant = local_instant(instant)
+elif zone.upper() in ("UTC", "GMT", "Z"):
+  instant = instant.replace(tzinfo=datetime.timezone.utc)
+elif zone[0] in "+-":
+  offset = _strptime(zone if len(zone) > 3 else zone + "00", "%z")
+  if offset is None:
+    raise DateError(date_str, f"'{zone}' is not a time zone")
+  instant = instant.replace(tzinfo=offset.tzinfo)
+else:
+  named = [local for local in (
+             instant.replace(tzinfo=local_timezone(), fold=fold)
+             for fold in (0, 1))
+           if local.tzname().upper() == zone.upper()]
+  if not named:
+    raise DateError(date_str, f"the time zone '{zone}' is not known here "
+                              "on that date, write the offset from UTC "
+                              "instead")
+  instant = named[0]
 @
 
-Below the sweeps sit the four inputs that motivated this section. Each names
-one specific way the old substring tests answered a question they were not
-asked, and each is the reason for one clause of the pattern.
+\subsection{From a string to what Canvas should receive}
 
-<<timezone detection test methods>>=
-def test_a_z_inside_a_word_is_not_a_marker(self):
-    """NZST does name a zone, but its Z is a letter, not a suffix"""
-    assert _has_explicit_timezone("2023-12-15 10:00 NZST") is False
-
-def test_a_stray_z_anywhere_is_not_a_marker(self):
-    """Unparseable input contains letters too, and must not qualify"""
-    assert _has_explicit_timezone("not-a-valid-date-xyz123") is False
-
-def test_a_day_of_month_is_not_an_offset(self):
-    """'-15' ends this date and is spelled exactly like an offset"""
-    assert _has_explicit_timezone("2023-12-15") is False
-
-def test_a_month_is_not_an_offset(self):
-    """arrow reads 2023-12 as December, so '-12' must stay a month"""
-    assert _has_explicit_timezone("2023-12") is False
-
-@
-
-The counting is not merely imprecise; it points the wrong way. These two
-strings state an offset while spending a single hyphen on the date, so the
-old test called them naive and the local zone overrode what they had already
-settled. We assert on the instant rather than on the detector, because that
-is where the damage was, and the assertions are independent of the machine's
-own zone: [[-05:00]] fixes the answer wherever the test runs.
-
-<<timezone detection test methods>>=
-def test_basic_iso_offset_is_converted_not_replaced(self):
-    """One hyphen, yet -05:00 is stated and must be honoured"""
-    result = format_canvas_time("20231215T083000-0500")
-    assert result == "2023-12-15T13:30:00Z"
-
-def test_slash_dated_offset_is_converted_not_replaced(self):
-    """A slash-separated date spends no hyphens at all"""
-    result = format_canvas_time("2023/12/15 08:30:00-05:00")
-    assert result == "2023-12-15T13:30:00Z"
-
-@
-
-\section{Date parsing utilities}
-\label{sec:utils:date-parsing}
-
-Function to parse date strings in various human-readable formats and convert
-them to Canvas-compatible UTC timestamps. This function supports multiple
-common date formats and provides flexible parsing for user input.
-
-The key challenge is timezone interpretation. Users expect naive datetime
-strings like [[2023-12-15 14:30]] to be interpreted as local time. However,
-strings with explicit timezone markers like [[2023-12-15T14:30:00Z]] should
-preserve their timezone.
-
-We use conditional timezone interpretation:
-\begin{enumerate}
-\item Check if the string contains explicit timezone markers
-\item For naive strings, apply [[tzinfo=local_timezone()]] to interpret as
-      local time
-\item For explicit timezone strings, use default parsing to preserve the timezone
-\item For format-specific parsing, always apply [[tzinfo=local_timezone()]]
-      since those formats never include timezone information
-\item For natural-language input, hand the naive [[datetime]] we get back to
-      [[format_canvas_time]], which applies the very same local-time rule
-\end{enumerate}
-
-The local zone arrives here as [[local_timezone()]] rather than as arrow's
-[[tzinfo='local']] shorthand, and for the reason given in
-\cref{sec:utils:local-zone}: the shorthand resolves to whatever offset is in
-force when the call is made, so it dated every parse by the calendar of the
-machine rather than by the date being parsed. That was the more visible half
-of the defect, because [[parse_date]] is what reads the user's command line:
-in July, [[parse_date("2023-12-15")]] answered [[2023-12-14T22:00:00Z]], an
-hour before the midnight it was asked for.
-
-The two halves also have to agree with each other. Natural-language input
-takes the [[dateutil]] route and is localized inside [[format_canvas_time]],
-while [[2023-12-15]] is localized here---and once one side resolves the
-offset at the target date and the other samples it at \enquote{now}, the same
-day spelled two ways names two different instants.
-
-Besides dates, the function accepts a request to have \emph{no} date:
+[[parse_date]] is for the commands that send the date on as it is.
+Besides dates, it accepts a request to have \emph{no} date:
 the words [[none]] and [[clear]], or an empty value.
 For those it returns the empty string, because that is how
 \enquote{no date} is spelled on the wire.
@@ -1363,91 +1389,28 @@ request to clear anything.
 
 <<functions>>=
 def parse_date(date_str):
-  """Parse a date string using arrow with multiple format attempts
+  """Read a date as `read_date` does and return it as Canvas wants it
 
   Returns a Canvas-compatible UTC timestamp ending with 'Z', the empty
   string when date_str asks for the date to be cleared ('none',
-  'clear' or empty), or None when date_str is None.
+  'clear' or empty), or None when date_str is None.  Raises DateError, a
+  ValueError, when the date cannot be read.
   """
   if date_str is None:
     return None
   if not date_str or date_str.lower() in ['none', 'clear']:
     return ''
-
-  # Try common formats in order of preference
-  formats = [
-    None,  # ISO format (arrow's default)
-    'YYYY-MM-DD HH:mm:ss',
-    'YYYY-MM-DD HH:mm',
-    'YYYY-MM-DD',
-    'MMM DD YYYY',
-    'MMMM DD, YYYY',
-    'MM/DD/YYYY',
-    'DD/MM/YYYY',
-    'YYYY/MM/DD'
-  ]
-
-  for fmt in formats:
-    try:
-      if fmt is None:
-        if _has_explicit_timezone(date_str):
-          return format_canvas_time(arrow.get(date_str))
-        else:
-          return format_canvas_time(arrow.get(date_str,
-                                              tzinfo=local_timezone()))
-      else:
-        return format_canvas_time(arrow.get(date_str, fmt,
-                                            tzinfo=local_timezone()))
-    except (arrow.parser.ParserError, ValueError):
-      continue
-
-  <<fall back to natural-language parsing>>
-
-  raise ValueError(f"Could not parse date: '{date_str}'. "
-                  "Try formats like: YYYY-MM-DD, YYYY-MM-DD HH:MM, or MM/DD/YYYY")
+  instant, _ = read_date(date_str)
+  return format_canvas_time(instant)
 @
 
-\subsection{Falling back to natural-language parsing}
-
-The format list above is deliberately short, so it misses spellings that are
-perfectly ordinary to a human: [[December 15 2023]] writes the month in full
-but omits the comma that [[MMMM DD, YYYY]] demands, and none of the other
-formats matches it either. Rather than reject such input, we let [[dateutil]]
-make a final attempt---it recognizes far more phrasings than we would care to
-enumerate ourselves.
-
-What [[dateutil]] hands back is a plain [[datetime]] object, and unless the
-input carried an explicit offset, that object is naive. Naive input is
-precisely what our local-time rule governs, so the only remaining question is
-which code path gets to interpret it---and the two candidates disagree:
-
-\begin{description}
-\item[Through [[arrow.get()]] ] Arrow reads a naive [[datetime]] as UTC.
-  [[December 15 2023]] becomes [[2023-12-15T00:00:00Z]]: midnight in
-  Greenwich, not midnight where the user is.
-\item[Through [[format_canvas_time()]] ] Its [[datetime]] branch attaches the
-  local zone first and converts afterwards. In CET the same input becomes
-  [[2023-12-14T23:00:00Z]]---the very instant that the plain [[2023-12-15]]
-  yields through the format list.
-\end{description}
-
-We therefore pass the naive [[datetime]] straight to [[format_canvas_time]].
-Routing it through [[arrow.get()]] first looks like a harmless change of
-type, since the same conversion runs either way, but it settles the timezone
-question before [[format_canvas_time]] ever sees a naive object---and settles
-it the wrong way. The consequence is not cosmetic: [[assignments set-dates]]
-would push due dates to Canvas shifted by the user's UTC offset, so a
-deadline written as [[December 15 2023]] would fall due at the wrong hour
-while the same deadline written as [[2023-12-15]] would not.
-
-<<fall back to natural-language parsing>>=
-try:
-  import dateutil.parser
-  parsed_date = dateutil.parser.parse(date_str)
-  return format_canvas_time(parsed_date)
-except (ImportError, ValueError):
-  pass
-@
+The local zone comes from [[local_timezone()]] rather than from arrow's
+[[tzinfo='local']] shorthand, for the reason given in
+\cref{sec:utils:local-zone}: the shorthand resolves to whatever offset is in
+force when the call is made, so it dated every parse by the calendar of the
+machine rather than by the date being parsed.
+In July, [[parse_date("2023-12-15")]] answered [[2023-12-14T22:00:00Z]], an
+hour before the midnight it was asked for.
 
 \subsection{Verifying [[parse_date]]}
 
@@ -1515,14 +1478,12 @@ class TestParseDate:
         assert "2023-12-14T23:00:00Z" == result
 
     @freeze_time("2023-12-15 10:00:00")
-    def test_natural_language_agrees_with_iso(self):
+    def test_month_in_words_agrees_with_iso(self):
         """
-        Natural language must denote the same instant as the ISO spelling.
+        A month in words must denote the same instant as the ISO spelling.
 
-        'December 15 2023' matches no format in the list (the full month name
-        without a comma), so it reaches the dateutil fallback.  Taking that
-        path must not change the meaning of the date: both spellings name
-        midnight local time, which in CET (UTC+1) is 23:00 UTC the day before.
+        Both spellings name midnight local time, which in CET (UTC+1) is
+        23:00 UTC the day before.
         """
         assert parse_date("December 15 2023") == parse_date("2023-12-15")
         assert parse_date("December 15 2023") == "2023-12-14T23:00:00Z"
@@ -1541,6 +1502,213 @@ These tests verify that [[parse_date()]] provides a flexible interface, handling
 \item \textbf{Canvas compatibility}: All outputs end with 'Z' (UTC indicator)
 \end{enumerate}
 
+\subsection{Verifying that nothing is left out}
+
+The strings in the first test are the ones that became midnight, or lost
+their zone.
+They vary in one part at a time, so that each part of the reader is needed.
+<<test functions>>=
+class TestReadDateInFull:
+    """The whole string counts, or the date is refused"""
+
+    <<read in full test methods>>
+<<read in full test methods>>=
+@pytest.mark.parametrize("text, expected", [
+    ("2026-08-24 8:15", "2026-08-24T06:15:00Z"),
+    ("2026-08-24T8:15", "2026-08-24T06:15:00Z"),
+    ("2026-08-24 8:15:30", "2026-08-24T06:15:30Z"),
+    ("2026-08-24 15.00", "2026-08-24T13:00:00Z"),
+    ("2026-08-24 3pm", "2026-08-24T13:00:00Z"),
+    ("2026-08-24 3:30 PM", "2026-08-24T13:30:00Z"),
+    ("2026-08-24 12 am", "2026-08-23T22:00:00Z"),
+    ("24/08/2026 15:00", "2026-08-24T13:00:00Z"),
+    ("08/24/2026 15:00", "2026-08-24T13:00:00Z"),
+    ("24.8.2026 15:00", "2026-08-24T13:00:00Z"),
+    ("Aug 24 2026 15:00", "2026-08-24T13:00:00Z"),
+    ("August 24, 2026 15:00", "2026-08-24T13:00:00Z"),
+    ("24 aug 2026 15:00", "2026-08-24T13:00:00Z"),
+    (" 2026-08-24 15:00 ", "2026-08-24T13:00:00Z"),
+    ("2026-08-24 15:00 UTC", "2026-08-24T15:00:00Z"),
+    ("2026-08-24 3 pm UTC", "2026-08-24T15:00:00Z"),
+    ("2026-08-24 8:15Z", "2026-08-24T08:15:00Z"),
+    ("2026-08-24 8:15 +05:00", "2026-08-24T03:15:00Z"),
+    ("2026-08-24 8:15 +05", "2026-08-24T03:15:00Z"),
+    ("24/08/2026 8:15 -0500", "2026-08-24T13:15:00Z"),
+    ("2026-08-24 15:00 CEST", "2026-08-24T13:00:00Z"),
+    ("2026-12-24 15:00 CET", "2026-12-24T14:00:00Z"),
+    ("2026-12-24 15:00 cet", "2026-12-24T14:00:00Z"),
+])
+def test_time_and_zone_are_kept(self, text, expected):
+    assert parse_date(text) == expected
+    assert format_canvas_time(text) == expected
+
+@pytest.mark.parametrize("text, expected", [
+    ("2026-08-24\t10:00", "2026-08-24T08:00:00Z"),
+    ("2026-08-24\u00a010:00", "2026-08-24T08:00:00Z"),
+    ("2026-08-24\n10:00", "2026-08-24T08:00:00Z"),
+    ("2026-08-24   10:00", "2026-08-24T08:00:00Z"),
+    ("2026-08-24, 10:00", "2026-08-24T08:00:00Z"),
+    ("2026-08-24T10", "2026-08-24T08:00:00Z"),
+    ("2026-08-24T10Z", "2026-08-24T10:00:00Z"),
+    ("2026-08-24T10+05", "2026-08-24T05:00:00Z"),
+    ("2026-08-24T10-05", "2026-08-24T15:00:00Z"),
+    ("2026-08-24t10:00z", "2026-08-24T10:00:00Z"),
+    ("2026-08-24 10:00:00-05:00", "2026-08-24T15:00:00Z"),
+    ("2026-08-24 10:00 -05:00", "2026-08-24T15:00:00Z"),
+    ("2026-08-24T10:00-05:00", "2026-08-24T15:00:00Z"),
+    ("2026-08-24T10:00:00.250Z", "2026-08-24T10:00:00.250000Z"),
+    ("2026-08-24 24:00", "2026-08-24T22:00:00Z"),
+    ("20260824", "2026-08-23T22:00:00Z"),
+    ("20260824T1000", "2026-08-24T08:00:00Z"),
+    ("20260824T100000-0500", "2026-08-24T15:00:00Z"),
+])
+def test_iso_8601_and_its_neighbours(self, text, expected):
+    assert parse_date(text) == expected
+
+@pytest.mark.parametrize("text, day", [
+    ("Thu 24 Dec 2026", "2026-12-24"),
+    ("Thursday, December 24, 2026", "2026-12-24"),
+    ("thu 2026-12-24", "2026-12-24"),
+    ("24-Dec-2026", "2026-12-24"),
+    ("24/Dec/2026", "2026-12-24"),
+    ("2026 Dec 24", "2026-12-24"),
+    ("2026-Dec-24", "2026-12-24"),
+    ("2026 December 24", "2026-12-24"),
+    ("Dec. 24, 2026", "2026-12-24"),
+    ("Sept 24, 2026", "2026-09-24"),
+    ("Sept. 24 2026", "2026-09-24"),
+    ("24th December 2026", "2026-12-24"),
+    ("December 1st, 2026", "2026-12-01"),
+    ("2nd of December 2026", "2026-12-02"),
+    ("08-24-2026", "2026-08-24"),
+    ("24-08-2026", "2026-08-24"),
+    ("08.24.2026", "2026-08-24"),
+])
+def test_ways_to_write_a_day(self, text, day):
+    for time in "", " 13:00", ", 13:00", " at 1 pm":
+        assert parse_date(text + time) == parse_date(
+            f"{day} 13:00" if time else day)
+
+@pytest.mark.parametrize("text, expected", [
+    ("Thu Dec 24 13:00:05 CET 2026", "2026-12-24T12:00:05Z"),
+    ("Thu Dec  3 13:00:05 CET 2026", "2026-12-03T12:00:05Z"),
+    ("Thu Dec 24 13:00:05 UTC 2026", "2026-12-24T13:00:05Z"),
+    ("Thu Dec 24 13:00:05 2026", "2026-12-24T12:00:05Z"),
+    ("Thu 24 Dec 13:00:05 CET 2026", "2026-12-24T12:00:05Z"),
+    ("Thu 24 Dec 2026 01:00:05 PM CET", "2026-12-24T12:00:05Z"),
+    ("Thu, 24 Dec 2026 13:00:05 +0200", "2026-12-24T11:00:05Z"),
+    ("Thu, 24 Dec 2026 13:00:05 GMT", "2026-12-24T13:00:05Z"),
+])
+def test_what_the_date_command_prints(self, text, expected):
+    assert parse_date(text) == expected
+
+@pytest.mark.parametrize("text", [
+    "2026-08-24 25:00",
+    "2026-08-24 10:3",
+    "2026-08-24 13 pm",
+    "2026-08-24 kl 15",
+    "2026-08-24 10:00 11:00",
+    "2026-08-24 15:00 or so",
+    "24 August 2026 sharp",
+    "2026-08-32",
+    "x 2026-08-24",
+    "(2026-08-24",
+    "2026-08-24;",
+    "2026-08-24-10:00",
+    "2026-08-24 10:00:00-12:00:00",
+    "2026-08-24T10:00:00+25:00",
+    "Thu",
+    "Thu 10:00",
+])
+def test_what_cannot_be_read_is_refused(self, text):
+    with pytest.raises(DateError, match="Could not parse date"):
+        parse_date(text)
+@
+
+The refusals below are of dates that a reader would have to guess about.
+We check the reason as well, since a user who is asked to rewrite a date must
+be told what is wrong with it.
+<<read in full test methods>>=
+@pytest.mark.parametrize("text, reason", [
+    ("05/06/2026", "2026-05-06 or 2026-06-05"),
+    ("5.6.2026 15:00", "2026-05-06 or 2026-06-05"),
+    ("05-06-2026", "2026-05-06 or 2026-06-05"),
+    ("15:00", "complete date"),
+    ("3 pm", "complete date"),
+    ("15 Dec", "complete date"),
+    ("Monday", "complete date"),
+    ("2026-08", "complete date"),
+    ("2026-08 10:00", "complete date"),
+    ("2026 10:00", "complete date"),
+    ("2026-W52", "complete date"),
+    ("1500", "complete date"),
+    ("2026-08-24 10-12", "from 10 to 12"),
+    ("2026-08-24 10:00-12:00", "from 10:00 to 12:00"),
+    ("2026-08-24 1000-1200", "from 1000 to 1200"),
+    ("Fri 24 Dec 2026", "2026-12-24 is a Thursday"),
+    ("Fri Dec 24 13:00:00 CET 2026", "2026-12-24 is a Thursday"),
+    ("2026-08-24 15:00 NZST", "NZST"),
+    ("2026-08-24 15:00 CET", "CET"),
+    ("2026-08-24 10:00 GMT+3", "not a time"),
+])
+def test_a_guess_is_refused_with_the_reason(self, text, reason):
+    with pytest.raises(DateError, match=reason):
+        parse_date(text)
+
+def test_equal_day_and_month_is_no_guess(self):
+    assert parse_date("05/05/2026") == parse_date("2026-05-05")
+
+@pytest.mark.parametrize("text, has_time", [
+    ("2026-08-24", False),
+    ("Mon 24 August 2026", False),
+    ("24 August 2026", False),
+    ("2026-08-24 00:00", True),
+    ("2026-08-24T10", True),
+    ("2026-08-24T10:00Z", True),
+    ("24 August 2026 0:00", True),
+])
+def test_it_tells_a_day_from_a_moment(self, text, has_time):
+    assert read_date(text)[1] is has_time
+@
+
+Twice a year the local clock is not enough.
+On 25~October 2026 it shows 02:30 twice in Sweden, and on 29~March never.
+The warning says which instant we took, and that only once although a file's
+dates are read both when it is checked and when it is sent.
+A time that says which of the two it is needs no warning.
+<<read in full test methods>>=
+@pytest.mark.parametrize("text, expected, warning", [
+    ("2026-10-25 02:30", "2026-10-25T00:30:00Z",
+     "2026-10-25 02:30 occurs twice as the clocks change, using the first, "
+     "02:30 CEST"),
+    (dt_datetime(2026, 10, 25, 2, 30), "2026-10-25T00:30:00Z", "the first"),
+    ("2026-10-25 02:30 CEST", "2026-10-25T00:30:00Z", None),
+    ("2026-10-25 02:30 CET", "2026-10-25T01:30:00Z", None),
+    ("2026-10-25T02:30+01:00", "2026-10-25T01:30:00Z", None),
+    ("2026-10-25 03:30", "2026-10-25T02:30:00Z", None),
+    ("29 March 2026 02:30", "2026-03-29T01:30:00Z",
+     "2026-03-29 02:30 does not occur as the clocks change, using "
+     "03:30 CEST"),
+    ("2026-03-29 03:30", "2026-03-29T01:30:00Z", None),
+])
+def test_when_the_clocks_change(self, caplog, text, expected, warning):
+    for _ in range(2):
+        assert format_canvas_time(text) == expected
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == (1 if warning else 0)
+    assert not warning or warning in messages[0]
+
+@pytest.mark.parametrize("day", ["2026-09-06", datetime.date(2026, 9, 6)])
+def test_a_day_that_does_not_begin_at_midnight(self, monkeypatch, caplog,
+                                               day):
+    """In Chile the clocks go from midnight to one"""
+    monkeypatch.setenv("TZ", "America/Santiago")
+    time.tzset()
+
+    assert format_canvas_time(day) == "2026-09-06T04:00:00Z"
+    assert "2026-09-06 00:00 does not occur" in caplog.text
+@
+
 \subsection{Verifying that parsing does not depend on today}
 
 Those tests all freeze \enquote{now} on the date they parse, so they cannot
@@ -1550,13 +1718,8 @@ summer expectation with a winter one exactly as in
 \cref{sec:utils:local-zone}: no single offset satisfies both, so one of them
 fails whenever the offset is sampled.
 
-The last test is the one that matters most for maintenance. Both spellings of
-the same December day must name the same instant, but they reach that answer
-along different routes---[[2023-12-15]] is localized inside [[parse_date]],
-[[December 15 2023]] inside [[format_canvas_time]] via the [[dateutil]]
-fallback. If either route is changed back to a sampled offset while the other
-is not, the two answers part company for half the year, and this assertion
-says so without needing to know which route was broken.
+The last test compares two spellings of the same day, which must name the same
+instant in both seasons.
 
 <<test functions>>=
 class TestParseDateAcrossDST:
@@ -1577,13 +1740,8 @@ class TestParseDateAcrossDST:
         assert parse_date("2023-07-15 14:30") == "2023-07-15T12:30:00Z"
         assert parse_date("2023-12-15 14:30") == "2023-12-15T13:30:00Z"
 
-    def test_both_localizing_routes_stay_in_step(self):
-        """
-        The format list and the dateutil fallback must localize alike.
-
-        'December 15 2023' matches no format, so it is localized inside
-        format_canvas_time, while '2023-12-15' is localized in parse_date.
-        """
+    def test_spellings_stay_in_step(self):
+        """A month in words and a number must be localized alike"""
         assert parse_date("December 15 2023") == parse_date("2023-12-15")
         assert parse_date("July 15 2023") == parse_date("2023-07-15")
 @
