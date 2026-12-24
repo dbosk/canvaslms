@@ -1490,6 +1490,7 @@ def assignments_view_command(config, canvas, args):
   console = rich.console.Console()
 
   assignment_list = process_assignment_option(canvas, args)
+  canvaslms.cli.content.warn_several_items(assignment_list, "assignments")
   for assignment in assignment_list:
     if sys.stdout.isatty():
       if args.html:
@@ -1536,6 +1537,8 @@ When output is piped (not a TTY), we output the assignment in an editable
 format: YAML front matter with attributes followed by the description
 converted to Markdown. This format can be saved to a file, edited, and
 pushed back to Canvas using [[assignments edit -f]].
+That only takes a file with one assignment, so we warn when several are
+written.
 
 The front matter includes a [[modules]] field listing which modules currently
 contain this assignment, each as a mapping with an anchored regex and the
@@ -1627,8 +1630,11 @@ Let's verify that both editable outputs carry the spec, by running
 Module membership is patched to none, as scenery; captured output is not a
 terminal, so the command takes the editable path.
 <<test functions>>=
-def view_output(capsys, assignment_json, html):
-  """Run `assignments view` on one assignment; return what it prints."""
+def view_output(capsys, assignment_json, html, copies=1):
+  """Run `assignments view` on one assignment; return what it prints.
+
+  With `copies`, -a matches that many assignments, all alike.
+  """
   requester = MagicMock()
   course = Course(requester, {"id": 1, "course_code": "CODE"})
   course.get_assignment_groups = lambda: [
@@ -1647,11 +1653,17 @@ def view_output(capsys, assignment_json, html):
   args = parser.parse_args(["assignments", "view", "-c", "CODE"]
                            + (["--html"] if html else []))
   with patch("canvaslms.cli.assignments.process_assignment_option",
-             return_value=[assignment]), \
+             return_value=[assignment] * copies), \
        patch("canvaslms.cli.assignments.modules.export_module_specs",
              return_value=[]):
     assignments_view_command({}, MagicMock(), args)
   return capsys.readouterr().out
+
+@pytest.mark.parametrize("html", [False, True])
+def test_viewing_several_assignments_to_a_file_warns(capsys, caplog, html):
+  out = view_output(capsys, {}, html, copies=2)
+  assert out.count("name: Survey") == 2
+  assert "one item" in caplog.text
 
 @pytest.mark.parametrize("html", [False, True])
 def test_view_exports_the_assignment_group(capsys, html):
@@ -2461,10 +2473,6 @@ def test_an_exported_assignment_has_no_mistake(capsys, caplog, html):
   attributes, _ = canvaslms.cli.content.parse_yaml_front_matter(out)
   assert assignment_errors(attributes) == []
   assert caplog.records == []
-
-@pytest.fixture(autouse=True)
-def nothing_is_warned_yet():
-  canvaslms.cli.content.WARNED.clear()
 @
 
 \subsection{Updating assignment with new content}
@@ -2523,11 +2531,8 @@ If Canvas cannot be asked, the command fails with that error and creates
 nothing.
 <<update or create assignment by regex>>=
 regex_pattern = attributes['regex']
-course_list = courses.process_course_option(canvas, args)
-if not course_list:
-  canvaslms.cli.err(1, "No courses found matching criteria")
-
-course = course_list[0]
+course = canvaslms.cli.content.one_course(
+    courses.process_course_option(canvas, args))
 
 try:
   assignment = canvaslms.cli.content.match_after_refresh(
@@ -2777,17 +2782,16 @@ When no [[regex]] is specified in the YAML but a [[name]] is present, we use
 [[match_item_by_name]] from the content module for exact name matching. This
 avoids the catastrophic scenario where the default [[-a '.*']] pattern matches
 all assignments and overwrites them all with the file content.
+For the same reason [[-c]] must match only one course
+(\cref{sec:one-course}).
 
 If exactly one assignment matches, we update it. If none match and [[--create]]
 is specified, we create a new assignment. If multiple assignments share the same
 name, the exception tells the user to add a [[regex]] field to disambiguate.
 <<update or create assignment by name>>=
 name = attributes['name']
-course_list = courses.process_course_option(canvas, args)
-if not course_list:
-  canvaslms.cli.err(1, "No courses found matching criteria")
-
-course = course_list[0]
+course = canvaslms.cli.content.one_course(
+    courses.process_course_option(canvas, args))
 
 try:
   assignment = canvaslms.cli.content.match_after_refresh(
@@ -3165,15 +3169,32 @@ rubric:
 Body
 """
 
-def run_edit(server, *arguments):
-  """Run `assignments edit` with `arguments` on the server's course."""
+def run_edit(server, *arguments, courses=None):
+  """Run `assignments edit` with `arguments` on the server's course.
+
+  Or on `courses`, if given.
+  """
   parser = argparse.ArgumentParser()
   add_command(parser.add_subparsers())
   args = parser.parse_args(["assignments", "edit", "-c", "SBX101",
                             "--no-link-translation", *arguments])
   with patch("canvaslms.cli.assignments.courses.process_course_option",
-             return_value=[server.course]):
+             return_value=courses or [server.course]):
     assignments_edit_command({}, MagicMock(), args)
+
+@pytest.mark.parametrize("create", [[], ["--create"]])
+@pytest.mark.parametrize("name", ["name: Lab", "name: L\nregex: ^Lab$"])
+def test_a_file_is_for_one_course(rubric_server, tmp_path, caplog, create,
+                                  name):
+  rubric_server.add_assignment("Lab")
+  path = tmp_path / "lab.md"
+  path.write_text(f"---\n{name}\n---\nBody\n")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(rubric_server, "-f", str(path), *create,
+             courses=[rubric_server.course] * 2)
+  assert exit_info.value.code == 1
+  assert "for one course" in caplog.text
+  assert rubric_server.writes == []
 
 def works(rating="Pass"):
   """Return the criteria of LAB_FILE as a rubric has them."""
