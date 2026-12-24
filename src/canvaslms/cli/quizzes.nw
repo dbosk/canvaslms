@@ -19019,8 +19019,13 @@ the new group.
 The group specification may come straight from an export, which carries
 extra keys such as [[id]] and [[position]].  Canvas must not see those---an
 [[id]] of a group in another quiz would be meaningless at best---so we
-whitelist the three attributes that define a group instead of passing the
-specification through verbatim.
+whitelist the attributes that define a group, [[CLASSIC_GROUP_FIELDS]],
+instead of passing the specification through verbatim.
+One of them is the question bank that the group draws from, if any.
+<<constants>>=
+CLASSIC_GROUP_FIELDS = ('name', 'pick_count', 'question_points',
+                        'assessment_question_bank_id')
+@
 
 If creating the group fails, none of the pool members can reference it, so
 we count the whole pool as failed and let the caller continue with the
@@ -19049,9 +19054,8 @@ def add_classic_question_group(quiz, group_spec, pool):
 @
 
 <<create the question group>>=
-clean_spec = {key: group_spec[key]
-              for key in ('name', 'pick_count', 'question_points')
-              if key in group_spec}
+clean_spec = {key: group_spec[key] for key in CLASSIC_GROUP_FIELDS
+              if group_spec.get(key) is not None}
 name = clean_spec.get('name', 'unnamed group')
 
 try:
@@ -19072,7 +19076,9 @@ so we warn client-side.
 
 <<warn about suspicious pool sizes>>=
 pick_count = clean_spec.get('pick_count')
-if not pool:
+if clean_spec.get('assessment_question_bank_id'):
+  pass
+elif not pool:
   canvaslms.cli.warn(f"question group '{name}' has an empty question pool")
 elif pick_count and pick_count > len(pool):
   canvaslms.cli.warn(
@@ -20389,7 +20395,7 @@ def clean_classic_quiz_for_import(export):
 
 <<clean a question group entry>>=
 group = {key: entry['group'][key]
-         for key in ('name', 'pick_count', 'question_points')
+         for key in CLASSIC_GROUP_FIELDS
          if entry['group'].get(key) is not None}
 clean_entries.append({
   'group': group,
@@ -20813,6 +20819,7 @@ def export_classic_questions(quiz):
   questions = list(quiz.get_questions())
   items = [classic_question_to_dict(q) for q in questions]
   entries = group_classic_questions(quiz, items)
+  <<warn if Canvas counts more questions>>
 
   return {
     'quiz_type': 'classic',
@@ -20876,13 +20883,26 @@ Ordering needs care.  One might expect to sort by the questions' and the
 group's [[position]] attributes, but in practice (verified against KTH
 Canvas, July 2026) the questions index returns \emph{no} positions at all:
 every question's [[position]] is [[None]], and only the group object carries
-one.  A position-based sort therefore cannot interleave the group with the
-ungrouped questions.  What the API does provide reliably is list order:
-[[get_questions]] returns the questions in quiz order, with pool members in
-their group's slot.  So we walk the questions in API order and emit each
-group entry at its \emph{first} member's slot; any later members---adjacent
-in every quiz we have seen, but nothing forces them to be---are folded into
-that same entry.
+one.
+What we have is the order of the list, and it is only half reliable.
+The ungrouped questions come in quiz order.
+A group's members, however, are placed by their position \emph{within the
+group}, so its first member stands beside the quiz's first question wherever
+the group is.
+An earlier version put the group at its first member, which moved most groups
+towards the beginning.
+So we walk the questions in the order of the list, and then insert each group
+at the position that the group itself states, counted among the entries of the
+quiz.
+We insert the groups from the first to the last, since each one then finds
+all entries before it in place.
+Only a group without a position goes where its first member is.
+
+One case remains that we cannot see.
+Canvas does not renumber when a question is deleted, so a group that follows a
+deleted question is exported one step too late.
+The questions' own positions would tell, but Canvas does not send them.
+Any reordering of the quiz in the web interface numbers the entries anew.
 
 Fetching a group can fail, and we let the [[CanvasException]] propagate,
 for the same reason as when reading the questions fails.  The alternatives
@@ -20910,6 +20930,7 @@ def group_classic_questions(quiz, items):
     {"group": {...}, "questions": [...]} group entries.
   """
   entries = []
+  placed = []  # group entries that state their position
   pools = {}  # group id -> pool list, shared with the group's entry
 
   for item in items:
@@ -20920,8 +20941,12 @@ def group_classic_questions(quiz, items):
       pools[group_id].append(item)
     else:
       pools[group_id] = [item]
-      entries.append({'group': fetch_question_group_info(quiz, group_id),
-                      'questions': pools[group_id]})
+      group = fetch_question_group_info(quiz, group_id)
+      (entries if group['position'] is None else placed).append(
+        {'group': group, 'questions': pools[group_id]})
+
+  for entry in sorted(placed, key=lambda entry: entry['group']['position']):
+    entries.insert(entry['group']['position'] - 1, entry)
 
   <<sort each pool by position>>
   return entries
@@ -20930,6 +20955,26 @@ def group_classic_questions(quiz, items):
 Note that each group entry and [[pools]] share the same list object, so
 members found later in the walk still end up inside the already-emitted
 entry.
+
+A group can also draw its questions from a question bank, which it names by
+[[assessment_question_bank_id]].
+Canvas does not list the questions of such a group, and since we find the
+groups through their questions, we do not see the group either.
+What gives it away is Canvas's own count of the questions, which includes
+those that the group draws but no text-only questions.
+We then say that something is missing.
+The count is updated with some delay, so it can be too low for a while, but
+then we say nothing.
+<<warn if Canvas counts more questions>>=
+exported = sum(
+  entry['group']['pick_count'] or 0 if 'group' in entry
+  else entry['question_type'] != 'text_only_question' for entry in entries)
+if (getattr(quiz, 'question_count', None) or 0) > exported:
+  canvaslms.cli.warn(
+    f"{quiz.title}: Canvas counts {quiz.question_count} questions, but the "
+    f"export has {exported}; a question group that draws from a question "
+    "bank cannot be exported")
+@
 
 <<functions>>=
 def fetch_question_group_info(quiz, group_id):
@@ -20941,8 +20986,11 @@ def fetch_question_group_info(quiz, group_id):
   group = quiz.get_quiz_group(group_id)
   return {'id': group_id,
           'name': getattr(group, 'name', None),
+          'position': getattr(group, 'position', None),
           'pick_count': getattr(group, 'pick_count', None),
-          'question_points': getattr(group, 'question_points', None)}
+          'question_points': getattr(group, 'question_points', None),
+          'assessment_question_bank_id':
+            getattr(group, 'assessment_question_bank_id', None)}
 @
 
 Within a pool we do sort by [[position]] when Canvas provides one (the
@@ -20997,14 +21045,62 @@ def test_group_classic_questions_folds_nonadjacent():
   assert names == ['Q1', 'group', 'Q3']
 
   group_entry = entries[1]
-  assert group_entry['group'] == {'id': 5, 'name': 'parallel forms',
-                                  'pick_count': 1, 'question_points': 2}
+  assert group_entry['group'] == {
+    'id': 5, 'name': 'parallel forms', 'position': 2, 'pick_count': 1,
+    'question_points': 2, 'assessment_question_bank_id': None}
   pool_names = [q['question_name'] for q in group_entry['questions']]
   assert pool_names == ['Form A', 'Form B']
 
   for entry in entries:
     for question in [entry] if 'group' not in entry else entry['questions']:
       assert 'quiz_group_id' not in question
+@
+
+The next test repeats what we saw in the sandbox: a quiz with the order
+\enquote{q3, q1, the group, match, q2}, whose questions Canvas lists without
+positions and with the two members of the group mixed in.
+A second group shows that both end up in their places, and a group without a
+position that it still appears at its first member.
+<<test functions>>=
+def folded_order(listing, positions):
+  """The exported order of (name, group id) pairs that Canvas listed."""
+  quiz = make_classic_quiz()
+  quiz.get_quiz_group.side_effect = lambda group_id: QuizGroup(
+    MagicMock(), {"id": group_id, "quiz_id": 5, "name": f"G{group_id}",
+                  "pick_count": 1, "question_points": 1,
+                  "position": positions[group_id]})
+  entries = quizzes.group_classic_questions(quiz, [
+    {'question_name': name, 'position': None, 'quiz_group_id': group_id}
+    for name, group_id in listing])
+  return [entry['group']['name'] if 'group' in entry
+          else entry['question_name'] for entry in entries]
+
+def test_a_group_is_exported_at_its_own_position():
+  listing = [('q3', None), ('gA', 7), ('q1', None), ('gB', 7),
+             ('match', None), ('q2', None)]
+  assert folded_order(listing, {7: 3}) == ['q3', 'q1', 'G7', 'match', 'q2']
+  assert folded_order([('h', 8)] + listing, {7: 3, 8: 6}) == [
+    'q3', 'q1', 'G7', 'match', 'q2', 'G8']
+  assert folded_order(listing, {7: None}) == [
+    'q3', 'G7', 'q1', 'match', 'q2']
+
+def test_export_says_that_canvas_counts_more_questions(caplog):
+  questions = [make_question(1),
+               make_question(2, question_type='text_only_question')]
+  for count, warned in ((1, False), (3, True)):
+    caplog.clear()
+    quiz = make_classic_quiz(question_count=count)
+    quiz.get_questions.return_value = questions
+    with caplog.at_level(logging.WARNING):
+      quizzes.export_classic_questions(quiz)
+    assert ('question bank' in caplog.text) is warned
+
+def test_a_group_keeps_its_question_bank():
+  quiz = make_classic_quiz()
+  quizzes.add_classic_question_group(quiz, {
+    'name': 'pool', 'pick_count': 1, 'assessment_question_bank_id': 9}, [])
+  [[sent]], _ = quiz.create_question_group.call_args
+  assert sent['assessment_question_bank_id'] == 9
 @
 
 When the group cannot be fetched, the exception must reach the caller
