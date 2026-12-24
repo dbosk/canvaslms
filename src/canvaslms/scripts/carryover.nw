@@ -576,7 +576,7 @@ def reports(output):
 \paragraph{Which grades count}
 
 A grade is worth carrying over if it passes.
-There are four kinds of them:
+There are five kinds of them:
 \begin{description}
 \item[Letters] A to E.
 \item[Passes] P, and the P+ that some courses use for a pass with
@@ -585,31 +585,54 @@ There are four kinds of them:
   complete or incomplete.
 \item[Points] above zero, for assignments scored in points whose sum sets
   a grade.
+  Percentages are the same thing for an assignment graded in percent, but
+  they are a kind of their own, since 93\,\% is not 93 points.
 \end{description}
+A letter may have a plus or a minus, as in the scheme that [[A-]] and [[B+]]
+come from.
 P and \enquote{complete} are both a pass, but they are spellings of
 different scales, and we keep them apart for the scale check below rather
 than guess whether Canvas would take the one for the other.
-Everything else stays: a fail, zero points, an empty grade.
+A fail, zero points or an empty grade stays.
 That includes a survey that was handed in for no points: the survey
 modules of [[canvaslms]] count it as done for being submitted, but there
 is no passing grade to carry over, and it is not reported either.
 <<[[awk]] functions for the carry-over>>=
 function class(grade) {
-  if (toupper(grade) ~ /^[A-E]$/) return "letter"
+  if (toupper(grade) ~ /^[A-E][+-]?$/) return "letter"
   if (toupper(grade) ~ /^(P|P\+)$/) return "pass"
   if (toupper(grade) == "COMPLETE") return "complete"
   if (grade ~ /^[0-9]+(\.[0-9]+)?$/ && grade + 0 > 0) return "points"
+  if (grade ~ /^[0-9]+(\.[0-9]+)?%$/ && grade + 0 > 0) return "percent"
   return ""
+}
+@ A course can also have a grading scheme with words of its own, and there we
+cannot know whether \enquote{pass} or \enquote{godkänd} is a pass, only guess.
+Such a grade used to be dropped as if it were a fail, and nobody was told.
+We report it instead, and for that we must know the fails when we see them:
+F, with or without a sign, the spellings that [[canvaslms results]] takes for a
+fail (\cref{gradealiases}), and numbers that are not above zero.
+A student who was excused has [[excused]] for a grade
+(\cref{sec:shown-grade}), which is reported too: whether that holds in the new
+round is for the teacher to say.
+<<[[awk]] functions for the carry-over>>=
+function fails(grade) {
+  return toupper(grade) ~ /^(F[+-]?|FX|INCOMPLETE|MUST FIX)$/ \
+    || (grade ~ /^-?[0-9]+(\.[0-9]+)?%?$/ && grade + 0 <= 0)
 }
 @ Of several passes of the same assignment, from different rounds or a
 redone one, we take the best of its kind: the higher letter, the more
 points, and P+ before P; one complete is as good as another.
+A sign moves a letter within its own step: a B+ is better than a B, but not
+than an A-.
 <<rank the passes>>=
 split("E D C B A", letters, " ")
 for (i = 1; i <= 5; i++) letter_value[letters[i]] = i
 <<[[awk]] functions for the carry-over>>=
 function value(grade, kind) {
-  if (kind == "letter") return letter_value[toupper(grade)]
+  if (kind == "letter")
+    return 3 * letter_value[toupper(substr(grade, 1, 1))] \
+      + (grade ~ /\+$/) - (grade ~ /-$/)
   if (kind == "pass") return (toupper(grade) == "P+" ? 2 : 1)
   if (kind == "complete") return 1
   return grade + 0
@@ -651,14 +674,20 @@ With that, the other rounds' file is read line by line.
   }
 }
 @ We skip the lines of students who are not in the new room, and the
-grades that do not pass.
+grades that fail.
+A grade that we can read as neither we count, by assignment and grade, unless
+the new room has something for the student already.
 If the old name gives no assignment in the new room, we note the student
 under the old name, to report it later.
 <<skip what we shouldn't carry over>>=
 if (!($3 in student)) next
 kind = class($4)
-if (kind == "") next
+if (kind == "" && ($4 == "" || fails($4))) next
 name = assignment_in_room($2)
+if (kind == "") {
+  if (!((name, $3) in taken)) unread[$2, $4]++
+  next
+}
 if (name == "") { missed[$2, $3] = 1; next }
 if ((name, $3) in taken) { kept[name, $3] = 1; next }
 @ Let's verify the choice of grades on the students who have more than
@@ -876,8 +905,8 @@ for (key in missed) {
 for (old in passed)
   printf "2\t%d\t# %d passed %s, %s\n",
     passed[old], passed[old], shown(old), trouble[old]
-@ Then the passes of the wrong kind, per assignment, and what we left
-alone.
+@ Then the passes of the wrong kind, per assignment, the grades we could not
+read as a pass or a fail, and what we left alone.
 <<print what could not be carried over>>=
 for (pair in misfit) { split(pair, part, SUBSEP); wrong[part[1]]++ }
 for (a in wrong)
@@ -887,6 +916,11 @@ for (pair in mixed) { split(pair, part, SUBSEP); unsure[part[1]]++ }
 for (a in unsure)
   printf "3\t%d\t# %d not carried into %s: passes of different kinds\n",
     unsure[a], unsure[a], shown(a)
+for (pair in unread) {
+  split(pair, part, SUBSEP)
+  printf "3\t%d\t# %d graded %s in %s, which is not known as a pass " \
+    "or a fail\n", unread[pair], unread[pair], shown(part[2]), shown(part[1])
+}
 for (pair in kept) left_alone++
 if (left_alone)
   printf "4\t0\t# %d left alone in %s, already graded or handed in\n",
@@ -916,6 +950,49 @@ def test_what_is_not_carried_is_reported(plan):
     f"# 1 not carried into 'INL1Written Final': passes of different kinds",
     f"# 2 left alone in {ROOM}, already graded or handed in",
   ]
+
+@ The grades of other scales we try on [[new]], who has nothing in the earlier
+rounds yet.
+Percentages and letters with signs are carried over, the best of each; the
+words of a grading scheme and the excused student are reported, and the
+fails, however they are spelled, are not mentioned.
+<<test functions>>=
+def add_to_rounds(tmp_path, student, grades):
+  """Add (assignment, grade) pairs of student to the first earlier round."""
+  with open(tmp_path / "data" / "rounds", "a", newline="") as file:
+    csv.writer(file, delimiter="\t").writerows(
+      [R25, assignment, login(student), grade, "2025-01-01 10:00",
+       "2025-02-01 10:00"] for assignment, grade in grades)
+
+def test_grades_of_other_scales_are_carried(plan, tmp_path):
+  add_to_rounds(tmp_path, "new", [
+    ("Quiz 1.0", "9%"), ("Quiz 1.0", "93.5%"),
+    ("LAB1 Implement AES", "B+"), ("LAB1 Implement AES", "A-"),
+    ("LAB1 Implement AES", "B"),
+    ("INL1Written Final", "C"), ("INL1Written Final", "C+"),
+    ("INL1Written Final", "C-")])
+  assert graded(plan())["new"] == {
+    "Quiz 1.0": ("93.5%", R25), "LAB1 Implement AES": ("A-", R25),
+    "INL1Written Final": ("C+", R25)}
+
+def test_grades_we_cannot_read_are_reported(plan, tmp_path):
+  before = reports(plan())
+  add_to_rounds(tmp_path, "new", [
+    ("LAB1 Implement AES", "pass"), ("Quiz 1.0", "excused"),
+    ("Seminar (Bob's part)", "pass")])  # graded in the new room already
+  add_to_rounds(tmp_path, "failed", [("LAB1 Implement AES", "pass")])
+  assert set(reports(plan())) - set(before) == {
+    "# 2 graded 'pass' in 'LAB1 Implement AES', which is not known as a "
+    "pass or a fail",
+    "# 1 graded 'excused' in 'Quiz 1.0', which is not known as a pass or a "
+    "fail"}
+
+@pytest.mark.parametrize("grade", ["F", "F+", "Fx", "incomplete", "must fix",
+                                   "0", "0.0", "0%", "-1", ""])
+def test_fails_are_not_reported(plan, tmp_path, grade):
+  before = plan()
+  add_to_rounds(tmp_path, "new", [("LAB1 Implement AES", grade)])
+  assert plan() == before
 
 def test_a_failing_awk_fails_the_plan(tmp_path, awk_path):
   data = tmp_path / "data"
