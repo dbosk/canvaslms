@@ -950,8 +950,12 @@ silently (`src/canvaslms/cli/quizzes.nw`):
   settings, so that `published` comes last and is left out if a question failed.
 - Questions are replaced only by `replace_quiz_items`, which refuses before the
   first deletion (`check_item_replacement`) and saves a backup.
-- A null clears the settings in `clearable_settings` and
-  `NEW_QUIZ_NULL_MEANS_CLEAR`; for the others it is named in a warning.
+- A null clears the settings in `clearable_settings` and `NEW_QUIZ_NULLS` (a
+  limit only when its switch in `NEW_QUIZ_SWITCHES` is off); for the others it
+  is named in a warning.
+- Update a New Quiz only through `update_new_quiz`: Canvas replaces
+  `multiple_attempts` and `result_view_settings` as a whole, so it merges them
+  over a fresh read, and Canvas refuses `published` alone, so it adds the title.
 - Warnings about the file go through `warn_once`, since one file can be applied
   to many quizzes.
 
