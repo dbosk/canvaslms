@@ -51,6 +51,7 @@ import pytest
 import requests
 import responses
 import yaml
+import contextlib
 from unittest.mock import MagicMock, create_autospec, patch
 
 from canvasapi.assignment import Assignment, AssignmentGroup
@@ -7314,6 +7315,7 @@ def create_command(config, canvas, args):
 
   # Create the quiz
   requester = canvas._Canvas__requester
+  <<wait with publishing a Classic Quiz that gets questions>>
   if quiz_type == "new":
     quiz = create_new_quiz(course, requester, quiz_params)
   else:
@@ -7338,14 +7340,144 @@ def create_command(config, canvas, args):
     success, failed = add_new_quiz_items(course, quiz_id, requester, items)
     print(f"Added {success} question(s), {failed} failed")
   elif quiz_type == "classic" and items:
-    # For classic quizzes, we need to get the quiz object to add questions
-    try:
-      quiz_obj = course.get_quiz(quiz_id)
-      print(f"Adding {len(items)} question(s)...")
-      success, failed = add_classic_questions(quiz_obj, items)
-      print(f"Added {success} question(s), {failed} failed")
-    except Exception as e:
-      canvaslms.cli.warn(f"Failed to add questions: {e}")
+    <<add the questions of a Classic Quiz and publish it>>
+@
+
+\paragraph{A Classic Quiz is published last.}
+Students get the version of a Classic Quiz that Canvas stored when it was
+published.
+Questions added later are not in it: a quiz that was published first had no
+questions and no points, also when we published it once more (sandbox,
+December 2026).
+So we create the quiz unpublished, add its questions and then publish it.
+<<wait with publishing a Classic Quiz that gets questions>>=
+publish_last = (quiz_type == "classic" and quiz_data['items']
+                and quiz_params.pop('published', False))
+@
+
+If Canvas refuses a question, the quiz is not what the file says, and we leave
+it unpublished for the teacher to look at.
+
+We fetch the quiz to add its questions, and this puts it in the cache as it
+was before, unpublished and empty.
+So we drop it from the cache when we are done, or the next command would not
+know that the quiz is published.
+<<add the questions of a Classic Quiz and publish it>>=
+try:
+  quiz_obj = course.get_quiz(quiz_id)
+  print(f"Adding {len(items)} question(s)...")
+  success, failed = add_classic_questions(quiz_obj, items)
+  print(f"Added {success} question(s), {failed} failed")
+except CanvasException as e:
+  canvaslms.cli.err(1, f"Failed to add questions: {e}")
+if failed:
+  canvaslms.cli.err(1, f"{failed} question(s) could not be added" + (
+    "; the quiz is not published" if publish_last else ""))
+if publish_last:
+  try:
+    quiz_obj.edit(quiz={'published': True})
+  except CanvasException as e:
+    canvaslms.cli.err(1, f"The quiz has its questions but is not published: {e}")
+invalidate_quiz_listing_cache(course)
+@
+
+The same holds for a quiz that is already published: a question that is
+added, changed or deleted stays unseen until the quiz is saved, which the web
+interface offers with a button.
+We found no way to do that through the API short of unpublishing the quiz,
+which Canvas doesn't allow once a student has started it.
+So the three functions that change questions tell the user.
+<<functions>>=
+def warn_unsaved_questions(quiz):
+  """Warn that students do not see changed questions, if `quiz` is published"""
+  if getattr(quiz, 'published', False):
+    canvaslms.cli.warn(
+      f"{quiz.title} is published: students see the changed questions first "
+      "when you open the quiz in the web interface and click Save It Now")
+@
+
+Let's verify the order of events on a Classic Quiz whose requests we answer
+ourselves: it is created unpublished, gets its questions, and is then
+published, unless a question was refused.
+<<test functions>>=
+@pytest.mark.parametrize("published, refused, expected", [
+  (True, False, ['create', 'question', 'publish']),
+  (False, False, ['create', 'question']),
+  (True, True, ['create', 'question'])])
+def test_a_classic_quiz_is_published_after_its_questions(
+    monkeypatch, tmp_path, caplog, published, refused, expected):
+  events, course = [], cached_course()
+  quiz = make_classic_quiz(course)
+  def add_question(question):
+    events.append('question')
+    if refused:
+      raise CanvasException("refused")
+  quiz.create_question.side_effect = add_question
+  quiz.edit.side_effect = lambda quiz: events.append(
+    'publish' if quiz == {'published': True} else quiz)
+  def fetch_quiz(quiz_id):
+    course.quiz_cache = {quiz.id: (quiz, {})}
+    return quiz
+  stub_canvas_method(course, "get_quiz").side_effect = fetch_quiz
+  class Sent(dict):
+    def update(self, params):
+      events.append('create')
+      super().update(params)
+  sent = Sent()
+  contents = json.dumps({
+    "quiz_type": "classic", "settings": {"title": "Q", "published": published},
+    "questions": [{"question_name": "one"}]})
+
+  with pytest.raises(SystemExit) if refused else contextlib.nullcontext():
+    create_quiz_from_file(monkeypatch, tmp_path, 'q.json', contents,
+                          course=course, sent=sent)
+
+  assert events == expected and not sent.get('published')
+  assert refused or not course.quiz_cache
+  assert ('not published' in caplog.text) is (refused and published)
+
+@pytest.mark.parametrize("method, said", [
+  ("get_quiz", "Failed to add questions"),
+  ("edit", "has its questions but is not published")])
+def test_create_exits_when_canvas_fails_after_the_creation(
+    monkeypatch, tmp_path, caplog, method, said):
+  course = cached_course()
+  quiz = make_classic_quiz(course)
+  stub_canvas_method(course, "get_quiz", quiz)
+  getattr(course if method == "get_quiz" else quiz,
+          method).side_effect = CanvasException("down")
+  with pytest.raises(SystemExit):
+    create_quiz_from_file(
+      monkeypatch, tmp_path, 'q.json', '{"quiz_type": "classic", "settings": '
+      '{"title": "Q", "published": true}, "questions": [{}]}', course=course)
+  assert said in caplog.text
+
+def test_a_classic_quiz_without_questions_is_published_at_once(
+    monkeypatch, tmp_path):
+  assert create_quiz_from_file(
+    monkeypatch, tmp_path, 'q.json', '{"quiz_type": "classic", '
+    '"settings": {"title": "Q", "published": true}}')['published'] is True
+
+@pytest.mark.parametrize("published", [True, False])
+def test_changed_questions_of_a_published_quiz_must_be_saved(
+    caplog, published):
+  quiz = make_classic_quiz(published=published)
+  quiz.get_question.return_value = make_question(1)
+  for change in (
+      lambda: quizzes.add_classic_questions(quiz, [{'question_name': 'Q'}]),
+      lambda: quizzes.update_classic_question(quiz, 1, {'points_possible': 2}),
+      lambda: quizzes.delete_classic_question(quiz, 1)):
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+      change()
+    assert ('Save It Now' in caplog.text) is published
+
+def test_nothing_needs_saving_when_every_question_was_refused(caplog):
+  quiz = make_classic_quiz(published=True)
+  quiz.create_question.side_effect = CanvasException("refused")
+  with caplog.at_level(logging.WARNING):
+    assert quizzes.add_classic_questions(quiz, [{}]) == (0, 1)
+  assert not caplog.text
 @
 
 Without [[-f]] the structure is the one [[read_quiz_from_file]] would have
@@ -7832,7 +7964,21 @@ CLASSIC_ONLY_SETTINGS = {
   'cant_go_back': 'quiz_settings.allow_backtracking',
   'access_code': 'quiz_settings.require_student_access_code and '
                  'quiz_settings.student_access_code',
+  'scoring_policy': 'quiz_settings.multiple_attempts.score_to_keep',
+  'ip_filter': 'quiz_settings.filter_ip_address and '
+               'quiz_settings.filters.ips',
+  'show_correct_answers_at': 'quiz_settings.result_view_settings',
+  'hide_correct_answers_at': 'quiz_settings.result_view_settings',
+  'show_correct_answers_last_attempt': None,
+  'one_time_results': None,
+  'only_visible_to_overrides': None,
   'quiz_type': None,
+}
+NO_NEW_QUIZ_COUNTERPART = {
+  'show_correct_answers_last_attempt': 'the API has no such setting',
+  'one_time_results': 'the API has no such setting',
+  'only_visible_to_overrides': 'assign the quiz in the web interface',
+  'quiz_type': 'a New Quiz is always a graded quiz',
 }
 NEW_QUIZZES_API_DOCS = 'https://canvas.instructure.com/doc/api/new_quizzes.html'
 @
@@ -7846,6 +7992,8 @@ that names every key that was dropped, each with its counterpart.  A
 states what a New Quiz already is: [[assignment]], the graded quiz a Classic
 export usually names, or [[new]], which front matter carries among the
 settings.
+And so is a setting without counterpart that is [[false]], since the New Quiz
+then loses nothing.
 
 <<constants>>=
 QUIZ_TYPES_A_NEW_QUIZ_IS = ('assignment', 'new')
@@ -7854,6 +8002,7 @@ def warn_classic_only_settings(settings):
   """Warn once about the Classic-only settings that `settings` sets"""
   dropped = [key for key, value in settings.items()
              if key in CLASSIC_ONLY_SETTINGS and value is not None
+             and not (key in NO_NEW_QUIZ_COUNTERPART and value is False)
              and not (key == 'quiz_type'
                       and value in QUIZ_TYPES_A_NEW_QUIZ_IS)]
   if not dropped:
@@ -7861,7 +8010,7 @@ def warn_classic_only_settings(settings):
 
   hints = [f"{key}: use {CLASSIC_ONLY_SETTINGS[key]}"
            if CLASSIC_ONLY_SETTINGS[key]
-           else f"{key}: a New Quiz is always a graded quiz"
+           else f"{key}: {NO_NEW_QUIZ_COUNTERPART[key]}"
            for key in dropped]
   canvaslms.cli.warn(
     "New Quizzes have no top-level " + ", ".join(dropped) +
@@ -7940,6 +8089,10 @@ CLASSIC_EXPORT_SETTINGS_YAML = (
   '  one_question_at_a_time: false\n'
   '  cant_go_back: false\n'
   '  hide_results: always\n'
+  '  scoring_policy: keep_latest\n'
+  '  ip_filter: 10.0.0.0/24\n'
+  '  one_time_results: false\n'
+  '  only_visible_to_overrides: true\n'
   '  access_code: x1\n')
 
 def test_classic_export_becomes_a_new_quiz_with_one_warning(monkeypatch,
@@ -7951,6 +8104,9 @@ def test_classic_export_becomes_a_new_quiz_with_one_warning(monkeypatch,
   warnings = [r for r in caplog.records if 'top-level' in r.getMessage()]
   assert len(warnings) == 1
   assert 'hide_results' in warnings[0].getMessage()
+  assert 'multiple_attempts.score_to_keep' in warnings[0].getMessage()
+  assert 'only_visible_to_overrides: assign' in warnings[0].getMessage()
+  assert 'one_time_results' not in warnings[0].getMessage()
   assert 'quiz_settings.allow_backtracking' in warnings[0].getMessage()
   assert 'quiz_type' not in warnings[0].getMessage()
 @
@@ -8542,7 +8698,8 @@ def create_classic_quiz(course, quiz_params):
     Quiz object on success, None on failure
   """
   try:
-    quiz = course.create_quiz(quiz=quiz_params)
+    quiz = keep_settings_of_unlimited_attempts(
+      course.create_quiz(quiz=quiz_params), quiz_params)
     return {'id': quiz.id, 'title': quiz.title,
             'assignment_id': getattr(quiz, 'assignment_id', None)}
   except Exception as e:
@@ -8553,6 +8710,119 @@ def create_classic_quiz(course, quiz_params):
 We return the [[assignment_id]] as well, because the quiz's grading settings
 are sent to that assignment once the quiz exists
 (\cref{sec:quiz-assignment-settings}).
+
+\paragraph{Unlimited attempts.}
+Canvas ignores two settings when a quiz has unlimited attempts, [[-1]]: which
+attempt counts, [[scoring_policy]], and hiding the results until the last
+attempt.
+It ignores them silently, both when the quiz is created and when it is edited,
+so a quiz whose last attempt should count gives the best one.
+Yet a quiz can have them, for it keeps them if it gets them while the attempts
+are limited and is made unlimited afterwards (sandbox, December 2026).
+So we compare Canvas's answer with what we asked for, and take that way only
+if something is missing.
+Most writes then need no extra request.
+An empty value asks for no setting, so then there is nothing to compare.
+The quiz has a limit of two attempts for the moment between the two requests.
+If the second one fails, the limit stays, and the user must know that.
+<<functions>>=
+def keep_settings_of_unlimited_attempts(quiz, quiz_params):
+  """Set what Canvas ignored since `quiz` has unlimited attempts
+
+  Args:
+    quiz: the Quiz that Canvas returned when it was sent `quiz_params`
+    quiz_params: Dictionary of quiz parameters
+
+  Returns:
+    The Quiz as it is afterwards
+  """
+  ignored = {key: quiz_params[key] for key in SETTINGS_OF_LIMITED_ATTEMPTS
+             if quiz_params.get(key)
+             and getattr(quiz, key, None) != quiz_params[key]}
+  if getattr(quiz, 'allowed_attempts', None) != -1 or not ignored:
+    return quiz
+
+  try:
+    quiz.edit(quiz={'allowed_attempts': 2, **ignored})
+    return quiz.edit(quiz={'allowed_attempts': -1})
+  except CanvasException as e:
+    canvaslms.cli.warn(
+      f"{quiz.title}: could not set {' and '.join(ignored)} ({e}); check the "
+      "quiz in Canvas, it may be limited to 2 attempts instead of unlimited")
+    return quiz
+<<constants>>=
+SETTINGS_OF_LIMITED_ATTEMPTS = ('scoring_policy', 'hide_results')
+@
+
+Let's verify this against a stand-in that ignores the settings as Canvas
+does, through both functions that write a Classic Quiz.
+We cannot use Canvas itself in a test, and it is this behaviour that matters.
+<<test functions>>=
+def canvas_with_unlimited_attempts(requests, fail_at=None):
+  """A Classic Quiz that ignores settings as Canvas does"""
+  state = {'allowed_attempts': 1, 'scoring_policy': 'keep_highest',
+           'hide_results': None}
+  def write(quiz):
+    requests.append(quiz)
+    if len(requests) == fail_at:
+      raise CanvasException("down")
+    several = quiz.get('allowed_attempts', state['allowed_attempts']) > 1
+    state.update({key: value for key, value in quiz.items() if several or not (
+      key in ('scoring_policy', 'hide_results'))})
+    answer = make_classic_quiz(**state)
+    answer.edit.side_effect = write
+    return answer
+  return write, state
+
+UNLIMITED = {'allowed_attempts': -1, 'scoring_policy': 'keep_latest',
+             'hide_results': 'until_after_last_attempt'}
+
+@pytest.mark.parametrize("creating", [True, False])
+def test_unlimited_attempts_keep_the_scoring_policy(creating):
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests)
+  quiz, course = make_classic_quiz(), make_course()
+  quiz.edit.side_effect = write
+  stub_canvas_method(course, "create_quiz").side_effect = write
+  def send():
+    if creating:
+      return quizzes.create_classic_quiz(course, UNLIMITED)
+    return quizzes.update_classic_quiz(quiz, UNLIMITED)
+
+  assert send() and state == UNLIMITED and len(requests) == 3
+  assert send() and state == UNLIMITED and len(requests) == 4
+
+def test_a_limited_quiz_is_written_once():
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests)
+  quiz = make_classic_quiz()
+  quiz.edit.side_effect = write
+  settings = {**UNLIMITED, 'allowed_attempts': 3}
+  assert quizzes.update_classic_quiz(quiz, settings)
+  assert state == settings and len(requests) == 1
+  assert quizzes.update_classic_quiz(quiz, {
+    'allowed_attempts': 1, 'scoring_policy': 'keep_average'})
+  assert state['allowed_attempts'] == 1 and len(requests) == 2
+
+@pytest.mark.parametrize("nothing", ['', None])
+def test_clearing_a_setting_leaves_unlimited_attempts_alone(nothing):
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests)
+  quiz = make_classic_quiz()
+  quiz.edit.side_effect = write
+  assert quizzes.update_classic_quiz(quiz, {
+    'allowed_attempts': -1, 'hide_results': nothing})
+  assert len(requests) == 1
+
+def test_the_user_is_told_if_the_attempts_stay_limited(caplog):
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests, fail_at=3)
+  course = make_course()
+  stub_canvas_method(course, "create_quiz").side_effect = write
+  with caplog.at_level(logging.WARNING):
+    assert quizzes.create_classic_quiz(course, UNLIMITED)['id'] == 5
+  assert 'limited to 2 attempts' in caplog.text
+@
 
 
 \subsection{Settings of the quiz's assignment}
@@ -12165,7 +12435,8 @@ def update_classic_quiz(quiz, quiz_params):
     True on success, False on failure
   """
   try:
-    edited = quiz.edit(quiz=quiz_params)
+    edited = keep_settings_of_unlimited_attempts(
+      quiz.edit(quiz=quiz_params), quiz_params)
     quiz.assignment_id = getattr(edited, 'assignment_id',
                                  getattr(quiz, 'assignment_id', None))
     return True
@@ -13217,6 +13488,7 @@ def export_command(config, canvas, args):
                                  include_banks, importable)
   else:
     export = export_quiz_or_exit(export_full_classic_quiz, quiz, importable)
+    <<say that the quiz is only for some students>>
 
   # Preserve the user's selection expression for round-trip syncing.
   export.setdefault('settings', {})['regex'] = args.assignment
@@ -13542,6 +13814,7 @@ def export_full_classic_quiz(quiz, importable=False):
     'access_code': getattr(quiz, 'access_code', None),
     'anonymous_submissions': bool(getattr(quiz, 'anonymous_submissions',
                                           False)),
+    <<Classic settings that are copied as they are>>
   }
 
   # Get questions
@@ -13558,6 +13831,38 @@ def export_full_classic_quiz(quiz, importable=False):
     'settings': settings,
     'questions': questions
   }
+@
+
+\paragraph{Results, scoring and access.}
+The Quizzes API lists more settings than those above, and a copy without them is another quiz: it may show results
+that were hidden, count the best attempt instead of the last one, or accept
+students from any network.
+So the export has them all, as Canvas states them.
+Two groups of settings that Canvas shows are not in the API's list of
+parameters, so a copy cannot get them: the use of a lockdown browser, and
+[[timer_autosubmit_disabled]], which Canvas left as it was when we sent it
+(sandbox, December 2026).
+<<Classic settings that are copied as they are>>=
+**{key: getattr(quiz, key, None) for key in (
+  'scoring_policy', 'hide_results', 'show_correct_answers_last_attempt',
+  'show_correct_answers_at', 'hide_correct_answers_at', 'one_time_results',
+  'ip_filter', 'only_visible_to_overrides')},
+@
+
+The last one says that only the students and sections with dates of their own
+have the quiz.
+Those dates belong to this course and are not in the file, so a copy is
+assigned to nobody.
+We keep the setting all the same, since the alternative is to show the quiz,
+a make-up exam perhaps, to everybody, but the user must know.
+[[quizzes export]] says so.
+The editor and the backup of a QTI import use the same settings for the quiz
+they came from, which keeps its dates, so there we say nothing.
+<<say that the quiz is only for some students>>=
+if export['settings']['only_visible_to_overrides']:
+  canvaslms.cli.warn(
+    f"{quiz.title} is only assigned to some students or sections, which the "
+    "export doesn't say; a copy is assigned to nobody until you assign it")
 @
 
 \paragraph{Survey anonymity.}
@@ -13620,6 +13925,34 @@ def test_anonymous_survey_exports_its_anonymity(monkeypatch):
 
 def test_quiz_without_the_attribute_exports_not_anonymous(monkeypatch):
   assert export_classic_settings(monkeypatch)['anonymous_submissions'] is False
+
+def test_every_classic_setting_is_exported(monkeypatch):
+  attributes = {
+    'scoring_policy': 'keep_latest', 'hide_results': 'always',
+    'show_correct_answers_last_attempt': True,
+    'show_correct_answers_at': '2027-01-13T12:00:00Z',
+    'hide_correct_answers_at': '2027-01-20T12:00:00Z',
+    'one_time_results': True, 'ip_filter': '10.0.0.0/24',
+    'only_visible_to_overrides': False}
+  settings = export_classic_settings(monkeypatch, **attributes)
+  assert attributes.items() <= settings.items()
+
+@pytest.mark.parametrize("only_some", [True, False])
+def test_export_says_that_a_quiz_is_only_for_some(monkeypatch, caplog,
+                                                 capsys, only_some):
+  quiz = make_classic_quiz(only_visible_to_overrides=only_some)
+  monkeypatch.setattr(quizzes.courses, "process_course_option",
+                      lambda canvas, args: [quiz.course])
+  monkeypatch.setattr(quizzes, "selected_quizzes", lambda *args: [quiz])
+  monkeypatch.setattr(quizzes.modules, "export_module_specs",
+                      lambda course, item_type, item_id: [])
+  args = argparse.Namespace(assignment="Quiz", include_banks=False,
+                            no_banks=False, importable=True)
+  with caplog.at_level(logging.WARNING):
+    quizzes.export_command({}, MagicMock(), args)
+  exported = json.loads(capsys.readouterr().out)['settings']
+  assert exported['only_visible_to_overrides'] is only_some
+  assert ('assigned to nobody' in caplog.text) is only_some
 
 def test_created_classic_survey_is_anonymous(monkeypatch, tmp_path):
   sent = create_quiz_from_file(
@@ -17660,7 +17993,10 @@ For range answers, use [[start]] and [[end]].  For precision answers, use
 
 \paragraph{Calculated (formula) questions}
 Calculated questions use [[calculated_question]] type.  Define variables and
-a formula; Canvas generates answer sets:
+a formula, and the answers: each gives values for the variables and the
+result, and a student gets one of them.
+Only the web interface computes answers, and a question sent without them has
+none (sandbox, December 2026):
 \begin{verbatim}
 {
   "question_name": "Formula",
@@ -17670,7 +18006,13 @@ a formula; Canvas generates answer sets:
   "formulas": [{"formula": "2*x + 1"}],
   "variables": [{"name": "x", "min": 1, "max": 10, "scale": 0}],
   "formula_decimal_places": 0,
-  "answer_tolerance": 0
+  "answer_tolerance": 0,
+  "answers": [
+    {"variables": [{"name": "x", "value": 2}], "answer": 5,
+     "answer_weight": 100},
+    {"variables": [{"name": "x", "value": 7}], "answer": 15,
+     "answer_weight": 100}
+  ]
 }
 \end{verbatim}
 
@@ -18112,7 +18454,13 @@ EXAMPLE_CLASSIC_QUIZ_JSON = {
       "formulas": [{"formula": "2*x + 3"}],
       "variables": [{"name": "x", "min": 1, "max": 10, "scale": 0}],
       "formula_decimal_places": 0,
-      "answer_tolerance": 0
+      "answer_tolerance": 0,
+      "answers": [
+        {"variables": [{"name": "x", "value": 2}], "answer": 7,
+         "answer_weight": 100},
+        {"variables": [{"name": "x", "value": 5}], "answer": 13,
+         "answer_weight": 100}
+      ]
     },
     {
       "question_name": "Essay Example",
@@ -18555,7 +18903,10 @@ def print_full_quiz_example_json():
   print("  time_limit, allowed_attempts, shuffle_answers,")
   print("  points_possible, published,")
   print("  due_at, unlock_at, lock_at, show_correct_answers,")
-  print("  one_question_at_a_time, cant_go_back, access_code")
+  print("  one_question_at_a_time, cant_go_back, access_code,")
+  print("  scoring_policy, hide_results, ip_filter, one_time_results,")
+  print("  show_correct_answers_at, hide_correct_answers_at,")
+  print("  show_correct_answers_last_attempt, only_visible_to_overrides")
   print()
   print("quiz_type values: assignment, practice_quiz, graded_survey, survey")
   print("answer_weight: 100 = correct, 0 = incorrect")
@@ -19034,6 +19385,8 @@ def add_classic_questions(quiz, questions):
               file=sys.stderr)
         failed += 1
 
+  if success:
+    warn_unsaved_questions(quiz)
   return success, failed
 @
 
@@ -19047,8 +19400,13 @@ the new group.
 The group specification may come straight from an export, which carries
 extra keys such as [[id]] and [[position]].  Canvas must not see those---an
 [[id]] of a group in another quiz would be meaningless at best---so we
-whitelist the three attributes that define a group instead of passing the
-specification through verbatim.
+whitelist the attributes that define a group, [[CLASSIC_GROUP_FIELDS]],
+instead of passing the specification through verbatim.
+One of them is the question bank that the group draws from, if any.
+<<constants>>=
+CLASSIC_GROUP_FIELDS = ('name', 'pick_count', 'question_points',
+                        'assessment_question_bank_id')
+@
 
 If creating the group fails, none of the pool members can reference it, so
 we count the whole pool as failed and let the caller continue with the
@@ -19077,9 +19435,8 @@ def add_classic_question_group(quiz, group_spec, pool):
 @
 
 <<create the question group>>=
-clean_spec = {key: group_spec[key]
-              for key in ('name', 'pick_count', 'question_points')
-              if key in group_spec}
+clean_spec = {key: group_spec[key] for key in CLASSIC_GROUP_FIELDS
+              if group_spec.get(key) is not None}
 name = clean_spec.get('name', 'unnamed group')
 
 try:
@@ -19100,7 +19457,9 @@ so we warn client-side.
 
 <<warn about suspicious pool sizes>>=
 pick_count = clean_spec.get('pick_count')
-if not pool:
+if clean_spec.get('assessment_question_bank_id'):
+  pass
+elif not pool:
   canvaslms.cli.warn(f"question group '{name}' has an empty question pool")
 elif pick_count and pick_count > len(pool):
   canvaslms.cli.warn(
@@ -19157,7 +19516,7 @@ def test_add_classic_questions_flat():
   quiz.create_question_group.assert_not_called()
 @
 
-A group entry must create the group first---with only the three defining
+A group entry must create the group first---with only the defining
 attributes, even when the specification carries [[id]] and [[position]] from
 an export---and then create each pool member with [[quiz_group_id]] set.
 An ungrouped question after the group must stay ungrouped.
@@ -19236,7 +19595,7 @@ def test_add_classic_question_group_warns(caplog):
   assert 'empty question pool' in caplog.text
 @
 
-\subsubsection{Numerical answers}
+\subsubsection{Answers that Canvas reads under other names}
 \label{sec:classic-numerical-answers}
 
 Canvas exports a numerical question's answer with its value in [[exact]] and
@@ -19254,9 +19613,21 @@ We found this on 2026-10-12, when the verification of a QTI replacement
 (\cref{sec:qti-replace}) failed for a numerical question.  A probe in the
 sandbox course then created one question under each set of names for each
 of the three answer types: the exported names gave zeros in all three, and
-the names above gave the values sent.  The other answer fields, such as
-[[text]], [[weight]] and the feedback, Canvas reads under their exported
-names.
+the names above gave the values sent.
+
+Other types have the same problem.
+We compared every type with a copy made from its export (sandbox,
+December 2026): a matching question came back with empty pairs, and a formula
+question with the answer~0.
+Canvas's source has one parser for each question type
+(\texttt{app/models/quizzes/quiz\_question/answer\_parsers}), and they differ
+in which names they accept.
+Most accept [[text]], [[html]], [[weight]] and the feedback as they are
+exported.
+The exceptions are in the table below.
+The one for [[multiple_dropdowns_question]] is the most harmful: without a
+weight under the name it reads, Canvas takes the first choice for each blank
+to be the correct one.
 
 Where should the translation happen?  The exported names are the ones users
 see and edit: [[quizzes export]] writes them, with or without [[-I]],
@@ -19274,27 +19645,94 @@ question's type: the user may send only the [[answers]].  So the type can
 also be passed as [[question_type]], and a question without [[answers]] is
 returned as it is, so that a translation never adds an empty answer list
 that the user did not send.
+
+A formula question has two more lists: its variables, which are objects like
+the answers, and its formulas, which Canvas exports as objects but reads as
+plain strings.
 <<functions>>=
 def classic_question_for_create(question, question_type=None):
-  """Returns `question` with numerical answers named as Canvas reads them
+  """Returns `question` in the form in which Canvas reads it
 
+  Canvas exports some fields of answers under other names than it reads.
   The question type is read from `question` unless `question_type` is
   given, which an edit needs when it leaves out the type.
   """
   if question_type is None:
     question_type = question.get('question_type')
-  if question_type != 'numerical_question' or 'answers' not in question:
-    return question
-  return {**question,
-          'answers': [{CLASSIC_NUMERICAL_ANSWER_FIELDS.get(key, key): value
-                       for key, value in answer.items()}
-                      for answer in question.get('answers', [])]}
+  names = CLASSIC_ANSWER_FIELDS.get(question_type, {})
+  sent = dict(question)
+  if question.get('answers'):
+    sent['answers'] = {
+      index: classic_answer_for_create(answer, names)
+      for index, answer in numbered(question['answers']).items()}
+  if question.get('variables'):
+    sent['variables'] = numbered(question['variables'])
+  if isinstance(question.get('formulas'), list) and question['formulas']:
+    sent['formulas'] = [
+      formula['formula'] if isinstance(formula, dict) else formula
+      for formula in question['formulas']]
+  return sent
 <<constants>>=
-CLASSIC_NUMERICAL_ANSWER_FIELDS = {
-  'exact': 'answer_exact', 'margin': 'answer_error_margin',
-  'start': 'answer_range_start', 'end': 'answer_range_end',
-  'approximate': 'answer_approximate', 'precision': 'answer_precision',
+CLASSIC_ANSWER_FIELDS = {
+  'numerical_question': {
+    'exact': 'answer_exact', 'margin': 'answer_error_margin',
+    'start': 'answer_range_start', 'end': 'answer_range_end',
+    'approximate': 'answer_approximate', 'precision': 'answer_precision'},
+  'matching_question': {
+    'left': 'answer_match_left', 'right': 'answer_match_right',
+    'left_html': 'answer_match_left_html'},
+  'multiple_dropdowns_question': {'weight': 'answer_weight'},
+  'multiple_answers_question': {'html': 'answer_html'},
+  'calculated_question': {'answer': 'answer_text'},
 }
+@
+
+A user who adds [[answer_weight]] to an exported answer may leave its
+[[weight]] in place.
+The name that Canvas reads then wins, whichever comes first in the file, since
+somebody wrote it there on purpose.
+<<functions>>=
+def classic_answer_for_create(answer, names):
+  """Return `answer` with its fields renamed according to `names`"""
+  sent = {names[key]: value for key, value in answer.items() if key in names}
+  sent.update((key, value) for key, value in answer.items()
+              if key not in names)
+  if sent.get('variables'):
+    sent['variables'] = numbered(sent['variables'])
+  return sent
+<<test functions>>=
+def test_the_name_that_canvas_reads_wins():
+  for answer in ({'answer_weight': 100, 'weight': 0},
+                 {'weight': 0, 'answer_weight': 100}):
+    assert quizzes.classic_question_for_create({
+      'question_type': 'multiple_dropdowns_question', 'answers': [answer]
+    })['answers'] == {'0': {'answer_weight': 100}}
+
+def test_answers_already_numbered_stay_so():
+  sent = quizzes.classic_question_for_create({
+    'question_type': 'matching_question', 'formulas': 'x+1',
+    'answers': {'3': {'left': 'a'}}})
+  assert sent['answers'] == {'3': {'answer_match_left': 'a'}}
+  assert sent['formulas'] == 'x+1'
+@
+
+The answers must also be kept apart.
+[[canvasapi]] sends a list of objects as [[answers[][text]=a]],
+[[answers[][weight]=100]] and so on, without saying where one answer ends.
+Canvas starts a new answer when a field comes a second time.
+So if the first answer has only a [[text]] and the second only an [[html]],
+the second one's HTML becomes a part of the first, and a student sees the
+wrong alternatives.
+With numbers, as in [[answers[0][text]=a]], there is nothing to guess, and
+[[canvasapi]] sends those for a mapping.
+Canvas keeps the order in which they are sent (thirteen answers, sandbox,
+December 2026).
+<<functions>>=
+def numbered(items):
+  """Return the list `items` as a mapping from its indices"""
+  if not isinstance(items, list):
+    return items
+  return {str(index): item for index, item in enumerate(items)}
 @
 
 Let us verify that each kind of numerical answer reaches Canvas under the
@@ -19320,7 +19758,7 @@ def test_add_classic_questions_renames_numerical_answer_fields():
   assert quizzes.add_classic_questions(quiz, entries) == (2, 0)
 
   for call in quiz.create_question.call_args_list:
-    assert call.kwargs['question']['answers'] == [
+    assert list(call.kwargs['question']['answers'].values()) == [
       {'weight': 100, 'numerical_answer_type': 'exact_answer',
        'answer_exact': 2.72, 'answer_error_margin': 0.01},
       {'weight': 100, 'numerical_answer_type': 'range_answer',
@@ -19334,6 +19772,64 @@ def test_add_classic_questions_renames_numerical_answer_fields():
 The last assertion checks that the caller's question is left as it was: the
 QTI replacement compares the questions it sent with what Canvas stored, and
 must compare them under the exported names.
+
+The other question types get the same check, with answers as Canvas exports
+them.
+We compare what the program sends, encoded as [[canvasapi]] encodes it, since
+it is there that lists went wrong.
+<<test functions>>=
+def sent_question_fields(question):
+  """The form fields sent to Canvas for `question`, as a dictionary."""
+  return dict(combine_kwargs(
+    question=quizzes.classic_question_for_create(question)))
+
+@pytest.mark.parametrize("question, expected", [
+  ({'question_type': 'matching_question', 'answers': [
+     {'left': 'Sweden', 'left_html': '<b>Sweden</b>', 'right': 'Stockholm'}]},
+   {'question[answers][0][answer_match_left]': 'Sweden',
+    'question[answers][0][answer_match_left_html]': '<b>Sweden</b>',
+    'question[answers][0][answer_match_right]': 'Stockholm'}),
+  ({'question_type': 'multiple_dropdowns_question', 'answers': [
+     {'text': 'Asia', 'weight': 0, 'blank_id': 'region'}]},
+   {'question[answers][0][text]': 'Asia',
+    'question[answers][0][answer_weight]': 0,
+    'question[answers][0][blank_id]': 'region'}),
+  ({'question_type': 'multiple_answers_question', 'answers': [
+     {'html': '<b>x</b>', 'weight': 100}]},
+   {'question[answers][0][answer_html]': '<b>x</b>',
+    'question[answers][0][weight]': 100}),
+  ({'question_type': 'calculated_question',
+    'formulas': [{'formula': 'x+1'}],
+    'variables': [{'name': 'x', 'min': 1, 'max': 9, 'scale': 0}],
+    'answers': [{'weight': 100, 'answer': 3,
+                 'variables': [{'name': 'x', 'value': 2}]}]},
+   {'question[formulas][]': 'x+1',
+    'question[variables][0][name]': 'x', 'question[variables][0][min]': 1,
+    'question[variables][0][max]': 9, 'question[variables][0][scale]': 0,
+    'question[answers][0][weight]': 100,
+    'question[answers][0][answer_text]': 3,
+    'question[answers][0][variables][0][name]': 'x',
+    'question[answers][0][variables][0][value]': 2}),
+], ids=['matching', 'dropdowns', 'multiple answers', 'calculated'])
+def test_answers_are_sent_under_the_names_canvas_reads(question, expected):
+  sent = sent_question_fields(question)
+  assert sent.pop('question[question_type]') == question['question_type']
+  assert sent == expected
+
+def test_answers_with_different_fields_are_kept_apart():
+  sent = sent_question_fields({
+    'question_type': 'multiple_choice_question', 'answers': [
+      {'text': 'a', 'weight': 100}, {'html': '<b>b</b>', 'weight': 0}]})
+  assert sent['question[answers][0][text]'] == 'a'
+  assert sent['question[answers][1][html]'] == '<b>b</b>'
+  assert 'question[answers][0][html]' not in sent
+
+def test_a_question_without_answers_is_sent_as_it_is():
+  for question in ({'question_type': 'essay_question', 'answers': [],
+                    'formulas': None, 'variables': None},
+                   {'question_name': 'Renamed'}):
+    assert quizzes.classic_question_for_create(question) == question
+@
 
 
 \section{Editing quiz items}
@@ -19477,6 +19973,7 @@ def update_classic_question(quiz, question_id, update_data):
     question_type = update_data.get('question_type', question.question_type)
     question.edit(question=classic_question_for_create(update_data,
                                                        question_type))
+    warn_unsaved_questions(quiz)
     return True
   except Exception as e:
     canvaslms.cli.warn(f"Failed to update Classic Quiz question: {e}")
@@ -19504,7 +20001,7 @@ def test_update_classic_question_renames_numerical_answer_fields(
   assert quizzes.update_classic_question(quiz, 1, update_data)
 
   sent = question.edit.call_args.kwargs['question']
-  assert sent['answers'] == [
+  assert list(sent['answers'].values()) == [
     {'weight': 100, 'numerical_answer_type': 'exact_answer',
      'answer_exact': 2.72, 'answer_error_margin': 0.01}]
   assert sent.keys() == update_data.keys()
@@ -19526,9 +20023,11 @@ def test_update_classic_question_leaves_other_edits_unchanged():
   to_text = {'question_type': 'short_answer_question',
              'answers': [{'text': 'exact', 'weight': 100, 'exact': 1}]}
   rename_only = {'question_name': 'Renamed'}
-  for update_data in [to_text, rename_only]:
+  for update_data, expected in [
+      (to_text, {**to_text, 'answers': {'0': to_text['answers'][0]}}),
+      (rename_only, rename_only)]:
     assert quizzes.update_classic_question(quiz, 1, update_data)
-    assert question.edit.call_args.kwargs['question'] == update_data
+    assert question.edit.call_args.kwargs['question'] == expected
 @
 
 
@@ -19755,6 +20254,7 @@ def delete_classic_question(quiz, question_id):
   try:
     question = quiz.get_question(question_id)
     question.delete()
+    warn_unsaved_questions(quiz)
     return True
   except Exception as e:
     canvaslms.cli.warn(f"Failed to delete Classic Quiz question: {e}")
@@ -20464,7 +20964,7 @@ format in Classic Quizzes does not use UUIDs, so no special handling is
 needed for correct answer references.
 
 Group entries (\cref{sec:classic-question-groups}) need one level of
-recursion: the group specification keeps its three defining attributes
+recursion: the group specification keeps its defining attributes
 (dropping the exported [[id]] and [[position]], which are meaningless in
 another quiz) and each pool question is cleaned like an ungrouped one.
 
@@ -20484,7 +20984,7 @@ def clean_classic_quiz_for_import(export):
 
 <<clean a question group entry>>=
 group = {key: entry['group'][key]
-         for key in ('name', 'pick_count', 'question_points')
+         for key in CLASSIC_GROUP_FIELDS
          if entry['group'].get(key) is not None}
 clean_entries.append({
   'group': group,
@@ -20908,6 +21408,7 @@ def export_classic_questions(quiz):
   questions = list(quiz.get_questions())
   items = [classic_question_to_dict(q) for q in questions]
   entries = group_classic_questions(quiz, items)
+  <<warn if Canvas counts more questions>>
 
   return {
     'quiz_type': 'classic',
@@ -20953,7 +21454,8 @@ def classic_question_to_dict(q):
   }
   # Include additional fields if present
   for field in CLASSIC_FEEDBACK_FIELDS + (
-      'matching_answer_incorrect_matches', 'formulas', 'variables'):
+      'matching_answer_incorrect_matches', 'formulas', 'variables',
+      'formula_decimal_places', 'answer_tolerance'):
     if hasattr(q, field):
       item[field] = getattr(q, field)
   return item
@@ -20970,13 +21472,28 @@ Ordering needs care.  One might expect to sort by the questions' and the
 group's [[position]] attributes, but in practice (verified against KTH
 Canvas, July 2026) the questions index returns \emph{no} positions at all:
 every question's [[position]] is [[None]], and only the group object carries
-one.  A position-based sort therefore cannot interleave the group with the
-ungrouped questions.  What the API does provide reliably is list order:
-[[get_questions]] returns the questions in quiz order, with pool members in
-their group's slot.  So we walk the questions in API order and emit each
-group entry at its \emph{first} member's slot; any later members---adjacent
-in every quiz we have seen, but nothing forces them to be---are folded into
-that same entry.
+one.
+What we have is the order of the list, and it is only half reliable.
+The ungrouped questions come in quiz order.
+A group's members, however, are placed by their position \emph{within the
+group}, so its first member stands beside the quiz's first question wherever
+the group is.
+An earlier version put the group at its first member, which moved most groups
+towards the beginning.
+So we walk the questions in the order of the list, and then insert each group
+at the position that the group itself states, counted among the entries of the
+quiz.
+We insert the groups from the first to the last, since each one then finds
+all entries before it in place.
+Only a group without a position goes where its first member is.
+
+Two cases remain that we cannot see.
+Canvas does not renumber when a question is deleted, so a group that follows a
+deleted question is exported one step too late.
+So is a group that follows one drawing from a question bank, which Canvas
+doesn't list (see below).
+The questions' own positions would tell, but Canvas does not send them.
+Any reordering of the quiz in the web interface numbers the entries anew.
 
 Fetching a group can fail, and we let the [[CanvasException]] propagate,
 for the same reason as when reading the questions fails.  The alternatives
@@ -21004,6 +21521,7 @@ def group_classic_questions(quiz, items):
     {"group": {...}, "questions": [...]} group entries.
   """
   entries = []
+  placed = []  # group entries that state their position
   pools = {}  # group id -> pool list, shared with the group's entry
 
   for item in items:
@@ -21014,8 +21532,12 @@ def group_classic_questions(quiz, items):
       pools[group_id].append(item)
     else:
       pools[group_id] = [item]
-      entries.append({'group': fetch_question_group_info(quiz, group_id),
-                      'questions': pools[group_id]})
+      group = fetch_question_group_info(quiz, group_id)
+      (entries if group['position'] is None else placed).append(
+        {'group': group, 'questions': pools[group_id]})
+
+  for entry in sorted(placed, key=lambda entry: entry['group']['position']):
+    entries.insert(entry['group']['position'] - 1, entry)
 
   <<sort each pool by position>>
   return entries
@@ -21024,6 +21546,39 @@ def group_classic_questions(quiz, items):
 Note that each group entry and [[pools]] share the same list object, so
 members found later in the walk still end up inside the already-emitted
 entry.
+
+A group can also draw its questions from a question bank, which it names by
+[[assessment_question_bank_id]].
+Canvas does not list the questions of such a group, and since we find the
+groups through their questions, we do not see the group either.
+What gives it away is Canvas's own count of the questions, which includes
+those that the group draws but no text-only questions.
+We then say that something is missing.
+If the count is too high we ask Canvas once more, since the quiz can come from
+our cache and be older than its questions.
+
+The count of a published quiz is that of the version that students get.
+If questions have been deleted but the quiz not saved since, it is too high as
+well, and nothing in Canvas's answer tells the two cases apart (sandbox,
+December 2026).
+So the warning mentions both.
+If instead questions have been added, the count is too low, and we may miss a
+group that draws from a bank.
+<<warn if Canvas counts more questions>>=
+exported = sum(
+  entry['group']['pick_count'] or 0 if 'group' in entry
+  else entry['question_type'] != 'text_only_question' for entry in entries)
+if (getattr(quiz, 'question_count', None) or 0) > exported:
+  current = quiz._requester.request(
+    'GET', f'courses/{quiz.course_id}/quizzes/{quiz.id}').json()
+  if (current.get('question_count') or 0) > exported:
+    canvaslms.cli.warn(
+      f"{quiz.title}: Canvas counts {current['question_count']} questions, "
+      f"but the export has {exported}; a question group that draws from a "
+      "question bank cannot be exported" + (
+        " (or questions were deleted and the quiz not saved since)"
+        if current.get('published') else ""))
+@
 
 <<functions>>=
 def fetch_question_group_info(quiz, group_id):
@@ -21035,8 +21590,11 @@ def fetch_question_group_info(quiz, group_id):
   group = quiz.get_quiz_group(group_id)
   return {'id': group_id,
           'name': getattr(group, 'name', None),
+          'position': getattr(group, 'position', None),
           'pick_count': getattr(group, 'pick_count', None),
-          'question_points': getattr(group, 'question_points', None)}
+          'question_points': getattr(group, 'question_points', None),
+          'assessment_question_bank_id':
+            getattr(group, 'assessment_question_bank_id', None)}
 @
 
 Within a pool we do sort by [[position]] when Canvas provides one (the
@@ -21091,14 +21649,87 @@ def test_group_classic_questions_folds_nonadjacent():
   assert names == ['Q1', 'group', 'Q3']
 
   group_entry = entries[1]
-  assert group_entry['group'] == {'id': 5, 'name': 'parallel forms',
-                                  'pick_count': 1, 'question_points': 2}
+  assert group_entry['group'] == {
+    'id': 5, 'name': 'parallel forms', 'position': 2, 'pick_count': 1,
+    'question_points': 2, 'assessment_question_bank_id': None}
   pool_names = [q['question_name'] for q in group_entry['questions']]
   assert pool_names == ['Form A', 'Form B']
 
   for entry in entries:
     for question in [entry] if 'group' not in entry else entry['questions']:
       assert 'quiz_group_id' not in question
+@
+
+The next test repeats what we saw in the sandbox: a quiz with the order
+\enquote{q3, q1, the group, match, q2}, whose questions Canvas lists without
+positions and with the two members of the group mixed in.
+A second group shows that both end up in their places, and a group without a
+position that it still appears at its first member.
+<<test functions>>=
+def folded_order(listing, positions):
+  """The exported order of (name, group id) pairs that Canvas listed."""
+  quiz = make_classic_quiz()
+  quiz.get_quiz_group.side_effect = lambda group_id: QuizGroup(
+    MagicMock(), {"id": group_id, "quiz_id": 5, "name": f"G{group_id}",
+                  "pick_count": 1, "question_points": 1,
+                  "position": positions[group_id]})
+  entries = quizzes.group_classic_questions(quiz, [
+    {'question_name': name, 'position': None, 'quiz_group_id': group_id}
+    for name, group_id in listing])
+  return [entry['group']['name'] if 'group' in entry
+          else entry['question_name'] for entry in entries]
+
+def test_a_group_is_exported_at_its_own_position():
+  listing = [('q3', None), ('gA', 7), ('q1', None), ('gB', 7),
+             ('match', None), ('q2', None)]
+  assert folded_order(listing, {7: 3}) == ['q3', 'q1', 'G7', 'match', 'q2']
+  assert folded_order([('h', 8)] + listing, {7: 3, 8: 6}) == [
+    'q3', 'q1', 'G7', 'match', 'q2', 'G8']
+  assert folded_order([('gA', 7), ('gC', 8), ('q1', None), ('q2', None)],
+                      {7: 2, 8: 3}) == ['q1', 'G7', 'G8', 'q2']
+  assert folded_order([('gC', 8), ('gA', 7), ('q1', None), ('q2', None)],
+                      {7: 1, 8: 3}) == ['G7', 'q1', 'G8', 'q2']
+  assert folded_order(listing, {7: None}) == [
+    'q3', 'G7', 'q1', 'match', 'q2']
+
+def test_export_says_that_canvas_counts_more_questions(caplog):
+  questions = [make_question(1),
+               make_question(2, question_type='text_only_question')]
+  for cached, count, warned in ((1, 9, False), (2, 1, False), (2, 2, True)):
+    caplog.clear()
+    quiz = make_classic_quiz(question_count=cached)
+    quiz._requester.request.return_value.json.return_value = {
+      'question_count': count}
+    quiz.get_questions.return_value = questions
+    with caplog.at_level(logging.WARNING):
+      quizzes.export_classic_questions(quiz)
+    assert ('question bank' in caplog.text) is warned
+
+def test_a_group_counts_as_the_questions_it_draws(caplog):
+  quiz = make_classic_quiz(question_count=2)
+  quiz.get_questions.return_value = [
+    make_question(i, quiz_group_id=7) for i in range(3)]
+  quiz.get_quiz_group.return_value = QuizGroup(
+    MagicMock(), {"id": 7, "quiz_id": 5, "name": "G", "pick_count": 2,
+                  "question_points": 1, "position": 1})
+  quiz._requester.request.return_value.json.return_value = {
+    'question_count': 2}
+  with caplog.at_level(logging.WARNING):
+    quizzes.export_classic_questions(quiz)
+  assert not caplog.text
+
+def test_a_group_keeps_its_question_bank(caplog):
+  quiz = make_classic_quiz()
+  with caplog.at_level(logging.WARNING):
+    for bank in (9, None):
+      quizzes.add_classic_question_group(quiz, {
+        'name': 'pool', 'pick_count': 1, 'assessment_question_bank_id': bank},
+        [] if bank else [{'question_name': 'Q'}])
+  [[with_bank]], [[without]] = [
+    call.args for call in quiz.create_question_group.call_args_list]
+  assert with_bank['assessment_question_bank_id'] == 9
+  assert 'assessment_question_bank_id' not in without
+  assert not caplog.text
 @
 
 When the group cannot be fetched, the exception must reach the caller
@@ -21130,6 +21761,16 @@ def test_export_classic_questions_group_failure_raises():
 
   with pytest.raises(CanvasException):
     quizzes.export_classic_questions(quiz)
+@
+
+A formula question also needs its number of decimals and its tolerance.
+<<test functions>>=
+def test_formula_question_is_exported_with_its_tolerance():
+  question = make_question(1, question_type='calculated_question',
+                           answer_tolerance='0.1', formula_decimal_places=2)
+  exported = quizzes.classic_question_to_dict(question)
+  assert exported['answer_tolerance'] == '0.1'
+  assert exported['formula_decimal_places'] == 2
 @
 
 Apart from the folding, let's verify that a Classic export, like a New
