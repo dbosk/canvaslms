@@ -786,6 +786,34 @@ available wherever this module can be imported at all.
 import dateutil.tz
 @
 
+Even a zone cannot always tell which instant a clock showed.
+In the autumn the clocks are set back and show the same hour twice, in the
+spring they skip one.
+A deadline in that hour is hardly more than a slip, but we must do something
+with it: we take the first of two, and move a time that never comes past the
+gap, as far after it as it was meant to be into it.
+Either is a guess, so the user hears which time we used.
+<<functions>>=
+def local_instant(naive):
+  """
+  Returns the datetime `naive`, a reading of the local clock, with its zone.
+
+  Warns, and says what it used, if the clock shows that time twice or never.
+  """
+  instant = naive.replace(tzinfo=local_timezone())
+  problem = None
+  if not dateutil.tz.datetime_exists(instant):
+    instant = dateutil.tz.resolve_imaginary(instant)
+    problem = "does not occur as the clocks change, using"
+  elif dateutil.tz.datetime_ambiguous(instant):
+    problem = "occurs twice as the clocks change, using the first,"
+  if problem:
+    warn_once(f"{naive:%Y-%m-%d %H:%M} {problem} {instant:%H:%M %Z}; write "
+              f"the offset from UTC to choose, as in "
+              f"{naive:%Y-%m-%dT%H:%M}{instant:%z}")
+  return instant
+@
+
 A file's dates are read when the file is checked, and again when they are
 sent, and one file may be sent to several courses.
 But a user needs to hear a thing only once.
@@ -814,7 +842,7 @@ extends that same courtesy to strings.
 <<read a naive [[datetime]] in the local zone>>=
 dt = iso_ts
 if dt.tzinfo is None:
-  dt = dt.replace(tzinfo=local_timezone())
+  dt = local_instant(dt)
 return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 @
 
@@ -822,8 +850,7 @@ A [[date]] names no time of day at all, so we read it as the moment its day
 begins locally---the reading a user means by \enquote{due on the 15th}.
 
 <<read a [[date]] as the local start of its day>>=
-dt = datetime.datetime.combine(iso_ts, datetime.time(0, 0))
-dt = dt.replace(tzinfo=local_timezone())
+dt = local_instant(datetime.datetime.combine(iso_ts, datetime.time(0, 0)))
 return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 @
 
@@ -1314,11 +1341,14 @@ def _read_clock(day, clock):
 
 An offset is left to [[strptime]] too, whose [[%z]] reads [[+0200]] and
 [[+02:00]]; it does not read [[+02]], so we add the minutes.
-An abbreviation is compared with the name that the local zone has at that
+An abbreviation is compared with the names that the local zone has at that
 very instant, which is what tells [[CET]] in December from [[CET]] in August.
+There are two names in the hour that comes twice in the autumn, where
+[[02:30 CET]] is the second 02:30: [[datetime]] tells the two apart by
+[[fold]].
 <<apply [[zone]] to [[instant]]>>=
 if not zone:
-  instant = instant.replace(tzinfo=local_timezone())
+  instant = local_instant(instant)
 elif zone.upper() in ("UTC", "GMT", "Z"):
   instant = instant.replace(tzinfo=datetime.timezone.utc)
 elif zone[0] in "+-":
@@ -1327,11 +1357,15 @@ elif zone[0] in "+-":
     raise DateError(date_str, f"'{zone}' is not a time zone")
   instant = instant.replace(tzinfo=offset.tzinfo)
 else:
-  instant = instant.replace(tzinfo=local_timezone())
-  if instant.tzname().upper() != zone.upper():
+  named = [local for local in (
+             instant.replace(tzinfo=local_timezone(), fold=fold)
+             for fold in (0, 1))
+           if local.tzname().upper() == zone.upper()]
+  if not named:
     raise DateError(date_str, f"the time zone '{zone}' is not known here "
                               "on that date, write the offset from UTC "
                               "instead")
+  instant = named[0]
 @
 
 \subsection{From a string to what Canvas should receive}
@@ -1634,6 +1668,44 @@ def test_equal_day_and_month_is_no_guess(self):
 ])
 def test_it_tells_a_day_from_a_moment(self, text, has_time):
     assert read_date(text)[1] is has_time
+@
+
+Twice a year the local clock is not enough.
+On 25~October 2026 it shows 02:30 twice in Sweden, and on 29~March never.
+The warning says which instant we took, and that only once although a file's
+dates are read both when it is checked and when it is sent.
+A time that says which of the two it is needs no warning.
+<<read in full test methods>>=
+@pytest.mark.parametrize("text, expected, warning", [
+    ("2026-10-25 02:30", "2026-10-25T00:30:00Z",
+     "2026-10-25 02:30 occurs twice as the clocks change, using the first, "
+     "02:30 CEST"),
+    (dt_datetime(2026, 10, 25, 2, 30), "2026-10-25T00:30:00Z", "the first"),
+    ("2026-10-25 02:30 CEST", "2026-10-25T00:30:00Z", None),
+    ("2026-10-25 02:30 CET", "2026-10-25T01:30:00Z", None),
+    ("2026-10-25T02:30+01:00", "2026-10-25T01:30:00Z", None),
+    ("2026-10-25 03:30", "2026-10-25T02:30:00Z", None),
+    ("29 March 2026 02:30", "2026-03-29T01:30:00Z",
+     "2026-03-29 02:30 does not occur as the clocks change, using "
+     "03:30 CEST"),
+    ("2026-03-29 03:30", "2026-03-29T01:30:00Z", None),
+])
+def test_when_the_clocks_change(self, caplog, text, expected, warning):
+    for _ in range(2):
+        assert format_canvas_time(text) == expected
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == (1 if warning else 0)
+    assert not warning or warning in messages[0]
+
+@pytest.mark.parametrize("day", ["2026-09-06", datetime.date(2026, 9, 6)])
+def test_a_day_that_does_not_begin_at_midnight(self, monkeypatch, caplog,
+                                               day):
+    """In Chile the clocks go from midnight to one"""
+    monkeypatch.setenv("TZ", "America/Santiago")
+    time.tzset()
+
+    assert format_canvas_time(day) == "2026-09-06T04:00:00Z"
+    assert "2026-09-06 00:00 does not occur" in caplog.text
 @
 
 \subsection{Verifying that parsing does not depend on today}
