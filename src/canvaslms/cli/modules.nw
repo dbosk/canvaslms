@@ -55,6 +55,7 @@ from canvaslms.hacks.canvasapi import (
     refresh_after_miss,
     retry_after_miss,
 )
+import collections
 import csv
 import functools
 import re
@@ -656,17 +657,16 @@ arbitrary.
 A module with no matching item is reported and skipped rather than being an
 error, so that a pattern can be applied across several modules of which only
 some contain the item.
+But one of them must: [[items_to_change]] finds the items for this command and
+the others that change one, and has the reasons (\cref{sec:modules-to-change}).
 <<functions>>=
 def modules_move_command(config, canvas, args):
   """Move an item to a 1-based position within each matching module."""
   if args.position < 1:
     canvaslms.cli.err(1, "Position must be 1 or greater")
-  item_regex = re.compile(args.item)
-  course_list = courses_to_search(canvas, args)
   moved = []
-  for course in course_list:
-    for module in filter_modules(course, args.regex):
-      <<move the matching item in [[module]]>>
+  for module, item in items_to_change(canvas, args):
+    <<move [[item]] in [[module]]>>
   print_module_changes([], [], moved)
 @
 
@@ -674,21 +674,16 @@ An item already at the requested position is left alone, so that repeating
 a command is harmless; the move itself is [[move_module_item]]
 (\cref{sec:module-membership}), the same function the front-matter path
 uses, so both invalidate the module's cached items the same way.
-The item is located by [[find_unique_item]], shared with [[modules require]]
-(\cref{sec:modules-require}).
-<<move the matching item in [[module]]>>=
-item = find_unique_item(module, item_regex, args.item)
-if item is None or item.position == args.position:
+<<move [[item]] in [[module]]>>=
+if item.position == args.position:
   continue
-try:
+with canvaslms.cli.or_fail(f"move '{item.title}' in {module.name}"):
   move_module_item(module, item, args.position)
   moved.append(module.name)
-except Exception as e:
-  canvaslms.cli.warn(f"Could not move '{item.title}' in {module.name}: {e}")
 @
 
-Let's verify the three outcomes per module---moved, already there, not
-found---and that an ambiguous pattern stops the command.
+Let's verify the outcomes for a module that has the item---moved and already
+there---and that an ambiguous pattern stops the command.
 <<test functions>>=
 def run_modules_move(items, item_regex, position):
   """Run modules move on one module and return (module, captured stderr)."""
@@ -714,11 +709,6 @@ def test_move_leaves_item_already_in_place(capsys):
   run_modules_move([lab], "^Lab", 2)
   lab.edit.assert_not_called()
   assert "Moved" not in capsys.readouterr().err
-
-def test_move_skips_module_without_match():
-  intro = make_module_item(1, title="Intro")
-  run_modules_move([intro], "^Lab", 2)
-  intro.edit.assert_not_called()
 
 def test_move_refuses_ambiguous_match():
   items = [make_module_item(1, title="Lab 1"),
@@ -784,14 +774,24 @@ CONTENT_KINDS = ('page', 'assignment', 'quiz', 'file')
 def modules_add_item_command(config, canvas, args):
   """Add an item to each matching module, unless the module has it."""
   <<check that the options fit the kind of item>>
-  course_list = courses_to_search(canvas, args)
+  targets = modules_to_change(canvas, args)
+  <<describe the item for each course>>
   added = []
   moved = []
-  for course in course_list:
-    spec, title = resolve_item_spec(course, args)
-    for module in filter_modules(course, args.regex):
-      <<add or move the item in [[module]]>>
+  for course, module in targets:
+    spec, title = specs[course.id]
+    <<add or move the item in [[module]]>>
   print_module_changes(added, [], moved)
+@
+
+We describe the item for all the courses before we add it in any.
+A course that lacks the content ends the command, and then no other course has
+got the item already.
+<<describe the item for each course>>=
+specs = {}
+for course, _ in targets:
+  if course.id not in specs:
+    specs[course.id] = resolve_item_spec(course, args)
 @
 
 Which options a kind needs is checked before any course is touched, so
@@ -974,32 +974,41 @@ second request for [[--publish]].
 Every mutation invalidates the module's cached items
 (\cref{sec:module-membership}); a failure is reported per module and the
 command goes on, so that one module's problem does not stop the recipe
-for the others.
+for the others (\cref{sec:fail-and-go-on}).
+A module whose items cannot be read is such a failure: we cannot tell whether
+it has the item, and add nothing.
+
+The two requests can fail separately.
+If only the second does, the item is there but the students do not see it, and
+the message must say that and not that the item could not be added, or the user
+adds it by hand once more.
 <<add or move the item in [[module]]>>=
 existing = None
 if not args.allow_duplicate:
-  existing = find_existing_item(course, module, spec, title)
+  try:
+    existing = find_existing_item(course, module, spec, title)
+  except ModuleItemsError as e:
+    canvaslms.cli.fail(f"Did not add '{title}' to {module.name}: {e}")
+    continue
 if existing is not None:
   if args.position is not None and existing.position != args.position:
-    try:
+    with canvaslms.cli.or_fail(f"move '{title}' in {module.name}"):
       move_module_item(module, existing, args.position)
       moved.append(module.name)
-    except Exception as e:
-      canvaslms.cli.warn(f"Could not move '{title}' in {module.name}: {e}")
   continue
 new_item = dict(spec)
 if args.position is not None:
   new_item['position'] = args.position
 if args.indent is not None:
   new_item['indent'] = args.indent
-try:
+with canvaslms.cli.or_fail(f"add '{title}' to {module.name}"):
   item = module.create_module_item(new_item)
-  if args.publish:
-    item.edit(module_item={'published': True})
   invalidate_module_items(module)
   added.append(module.name)
-except Exception as e:
-  canvaslms.cli.warn(f"Could not add '{title}' to {module.name}: {e}")
+  if args.publish:
+    with canvaslms.cli.or_fail(f"publish '{title}' in {module.name}, where "
+                               "it is added"):
+      item.edit(module_item={'published': True})
 @
 
 <<add add-item arguments>>=
@@ -1200,9 +1209,9 @@ canvaslms modules remove-item -c prgi26 "^Vecka 3$" \
 \end{minted}
 
 The item is found as [[modules move]] and [[modules require]] find
-theirs (\cref{sec:modules-move}): by title or Canvas ID, uniquely within
+theirs (\cref{sec:modules-to-change}): by title or Canvas ID, uniquely within
 each module, with an ambiguous pattern an error and a module without a
-match a warning.
+match a warning, here also when no module has the item.
 Removing a module item is a delete of the \emph{item}: Canvas keeps the
 page, assignment or quiz it pointed at, and this is the whole point of
 the command, so its description says so and no confirmation is asked,
@@ -1217,21 +1226,12 @@ matters to a script that compares positions before and after.
 <<functions>>=
 def modules_remove_item_command(config, canvas, args):
   """Remove one item from each matching module; its content stays."""
-  item_regex = re.compile(args.item)
-  course_list = courses_to_search(canvas, args)
   removed = []
-  for course in course_list:
-    for module in filter_modules(course, args.regex):
-      item = find_unique_item(module, item_regex, args.item)
-      if item is None:
-        continue
-      try:
-        item.delete()
-        invalidate_module_items(module)
-        removed.append(module.name)
-      except Exception as e:
-        canvaslms.cli.warn(f"Could not remove '{item.title}' from "
-                           f"{module.name}: {e}")
+  for module, item in items_to_change(canvas, args, may_lack=True):
+    with canvaslms.cli.or_fail(f"remove '{item.title}' from {module.name}"):
+      item.delete()
+      invalidate_module_items(module)
+      removed.append(module.name)
   print_module_changes([], removed)
 @
 
@@ -1321,16 +1321,22 @@ def invalidate_course_modules(course):
 def modules_create_command(config, canvas, args):
   """Create a module in each selected course and print it as a list row."""
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
-  course_list = courses.process_course_option(canvas, args)
-  for course in course_list:
+  to_create = []
+  for course in courses.process_course_option(canvas, args):
     <<refuse to duplicate an existing module name>>
     <<build the module attributes from the options>>
-    module = canvaslms.cli.utils.ensure_module_attrs(
-        course.create_module(module_attrs))
-    invalidate_course_modules(course)
-    <<publish the new module if requested>>
-    <<write module information to output>>
+    to_create.append((course, module_attrs))
+  for course, module_attrs in to_create:
+    with canvaslms.cli.or_fail(f"create the module in {course.course_code}"):
+      module = canvaslms.cli.utils.ensure_module_attrs(
+          course.create_module(module_attrs))
+      invalidate_course_modules(course)
+      <<publish the new module if requested>>
+      <<write module information to output>>
 @
+
+All courses are checked before the module is created in the first, since the
+checks can end the command: the name may be taken, or a prerequisite missing.
 
 <<refuse to duplicate an existing module name>>=
 def modules_of_that_name():
@@ -1366,9 +1372,12 @@ if args.prerequisite:
 
 Canvas creates modules unpublished and accepts [[published]] only on
 update, hence the second request.
+If that one is refused, the module exists all the same, and is printed.
 <<publish the new module if requested>>=
 if args.publish:
-  module.edit(module={'published': True})
+  with canvaslms.cli.or_fail(f"publish '{module.name}' in "
+                             f"{course.course_code}, where it is created"):
+    module.edit(module={'published': True})
 @
 
 <<add create arguments>>=
@@ -1513,19 +1522,16 @@ listing and the question come before any deletion.
 <<functions>>=
 def modules_delete_command(config, canvas, args):
   """Delete the modules matching a regex, after confirmation."""
-  course_list = courses_to_search(canvas, args)
-  targets = [(course, module)
-             for course in course_list
-             for module in filter_modules(course, args.regex)]
-  if not targets:
-    raise canvaslms.cli.EmptyListError(f"No modules match '{args.regex}'")
+  targets = modules_to_change(canvas, args)
   <<list the modules about to be deleted>>
   <<ask for confirmation unless forced>>
   for course, module in targets:
-    module.delete()
-    invalidate_course_modules(course)
-    print(f"Deleted module '{module.name}' in {course.course_code}",
-          file=sys.stderr)
+    with canvaslms.cli.or_fail(f"delete module '{module.name}' in "
+                               f"{course.course_code}"):
+      module.delete()
+      invalidate_course_modules(course)
+      print(f"Deleted module '{module.name}' in {course.course_code}",
+            file=sys.stderr)
 @
 
 The item count is the most useful thing to show: an empty module is
@@ -1671,25 +1677,33 @@ def modules_edit_command(config, canvas, args):
   """Edit the modules matching a regex and print them as list rows."""
   <<require at least one edit option>>
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
-  course_list = courses_to_search(canvas, args)
-  for course in course_list:
-    matches = [canvaslms.cli.utils.ensure_module_attrs(m)
-               for m in filter_modules(course, args.regex)]
-    if not matches:
-      canvaslms.cli.warn(f"No module matches '{args.regex}' in "
-                         f"{course.course_code}")
-      continue
-    if args.name is not None and len(matches) > 1:
-      canvaslms.cli.err(1, f"--name needs exactly one matching module, but "
-                           f"'{args.regex}' matches {len(matches)} in "
-                           f"{course.course_code}")
-    for module in matches:
-      <<build the module changes from the options>>
+  to_edit = []
+  targets = modules_to_change(canvas, args)
+  <<refuse to give several modules of a course one name>>
+  for course, module in targets:
+    <<build the module changes from the options>>
+    to_edit.append((course, module, changes))
+  for course, module, changes in to_edit:
+    with canvaslms.cli.or_fail(f"edit module '{module.name}' in "
+                               f"{course.course_code}"):
       module = canvaslms.cli.utils.ensure_module_attrs(
           module.edit(module=changes))
       invalidate_course_modules(course)
       <<write module information to output>>
 @
+
+<<refuse to give several modules of a course one name>>=
+matches = collections.Counter(course.id for course, _ in targets)
+for course, _ in targets:
+  if args.name is not None and matches[course.id] > 1:
+    canvaslms.cli.err(1, f"--name needs exactly one matching module, but "
+                         f"'{args.regex}' matches {matches[course.id]} in "
+                         f"{course.course_code}")
+@
+
+The changes to all the modules are worked out before the first is edited, for
+the reason of \cref{sec:modules-to-change}: a prerequisite that is refused must
+not leave half of the modules edited.
 
 A call with no option would be a no-op that still lists modules, which is
 what [[modules list]] is for; we say so instead.
@@ -1872,46 +1886,20 @@ canvaslms modules require -c datintro26 "^Terminal pre-test$" -i "pre-test" --mu
 canvaslms modules require -c datintro26 "^Week 1$" -i "^Lab 1" --min-score 5
 canvaslms modules require -c datintro26 "^Week 1$" -i "^Reading" --none
 \end{minted}
-The item is found exactly as for [[modules move]] (unique match on title or
-ID per module, ambiguity is an error, no match is a warning), so the two
-commands share that search.
+The item is found exactly as for [[modules move]]
+(\cref{sec:modules-to-change}).
 <<functions>>=
-def find_unique_item(module, item_regex, pattern):
-  """Return the one item of `module` matching `item_regex`, or None.
-
-  `pattern` is the regex as the user wrote it, for messages. No match
-  warns and returns None; several matches exit with an error.
-  """
-  matches = [item for item in list_module_items(module)
-             if item_regex.search(item.title or "")
-             or item_regex.search(str(item.id))]
-  if not matches:
-    canvaslms.cli.warn(f"No item matching '{pattern}' in module {module.name}")
-    return None
-  if len(matches) > 1:
-    titles = ", ".join(repr(item.title) for item in matches)
-    canvaslms.cli.err(1, f"Several items match '{pattern}' in module "
-                         f"{module.name}: {titles}")
-  return matches[0]
-
 def modules_require_command(config, canvas, args):
   """Set (or remove) the completion requirement of an item in each module."""
   requirement = <<the requirement chosen by the flags>>
-  item_regex = re.compile(args.item)
-  course_list = courses_to_search(canvas, args)
   required = []
-  for course in course_list:
-    for module in filter_modules(course, args.regex):
-      item = find_unique_item(module, item_regex, args.item)
-      if item is None or requirement_matches(item.completion_requirement,
-                                             requirement):
-        continue
-      try:
-        set_item_requirement(module, item, requirement)
-        required.append(module.name)
-      except Exception as e:
-        canvaslms.cli.warn(f"Could not set requirement on '{item.title}' "
-                           f"in {module.name}: {e}")
+  for module, item in items_to_change(canvas, args):
+    if requirement_matches(item.completion_requirement, requirement):
+      continue
+    with canvaslms.cli.or_fail(f"set requirement on '{item.title}' in "
+                               f"{module.name}"):
+      set_item_requirement(module, item, requirement)
+      required.append(module.name)
   print_module_changes([], [], [], required)
 @
 
@@ -1974,6 +1962,232 @@ def test_require_is_a_no_op_when_already_set_and_none_clears():
   lab.edit.assert_not_called()
   run_modules_require([lab], "^Lab", requirement="none")
   lab.edit.assert_called_once_with(module_item={'completion_requirement': ''})
+@
+
+
+\section{Selecting what a command changes}
+\label{sec:modules-to-change}
+
+The commands above that change something, [[move]], [[add-item]],
+[[remove-item]], [[edit]], [[require]] and [[delete]], start by finding out
+what to change.
+They all do it here, for two reasons.
+
+The first is what they say when there is nothing to change.
+Most of them looped over the matching modules, and with no match a loop does
+nothing: a misspelled [[^Wek 3$]] changed nothing, printed nothing and exited
+with status 0.
+Now no match in any course is an [[EmptyListError]], as in the rest of
+canvaslms, and a course without a match, when another has one, is a warning.
+
+The second is when they find out that something is wrong.
+An item pattern that matches two items is refused, but when the search is part
+of the loop that makes the changes, the modules before the ambiguous one are
+changed already.
+So we find everything first.
+<<functions>>=
+def modules_to_change(canvas, args):
+  """Return the (course, module) pairs that `args.regex` selects.
+
+  Raises EmptyListError if there are none, and warns about a selected
+  course without any.
+  """
+  targets = []
+  lacking = []
+  for course in courses_to_search(canvas, args):
+    matches = [(course, module)
+               for module in filter_modules(course, args.regex)]
+    targets.extend(matches)
+    if not matches:
+      lacking.append(course.course_code)
+  if not targets:
+    raise canvaslms.cli.EmptyListError(f"No modules match '{args.regex}'")
+  if lacking:
+    canvaslms.cli.warn(f"No modules match '{args.regex}' in "
+                       + ", ".join(lacking))
+  return targets
+@
+
+Three commands change one item in each module.
+A module without the item is a warning, so that one pattern can be used for
+several modules of which only some have the item.
+But if none has it, nothing was moved or required, and that is not what the
+user asked for, so it is an [[EmptyListError]] too.
+For [[remove-item]] it is what the user asked for: the item is not there.
+A script that removes an old header can then be run twice, just like one that
+adds a new header (\cref{sec:modules-add-item}), so there it stays a warning.
+
+If the items of a module cannot be read we do not know whether it has the item.
+That is reported as a failure, and the other modules are still changed.
+<<functions>>=
+def items_to_change(canvas, args, may_lack=False):
+  """Return a (module, item) pair for each selected module with the item.
+
+  The modules are those matching `args.regex` and the item is the one
+  matching `args.item`. Several matches in a module exit with an error,
+  a module without one is warned about. If no module has it,
+  EmptyListError is raised unless `may_lack`.
+  """
+  item_regex = re.compile(args.item)
+  found = []
+  lacking = []
+  unread = False
+  for _, module in modules_to_change(canvas, args):
+    items = module_items_or_fail(module)
+    if items is None:
+      unread = True
+      continue
+    item = unique_item(module, items, item_regex)
+    if item is None:
+      lacking.append(module.name)
+    else:
+      found.append((module, item))
+  if lacking:
+    message = (f"No item matching '{args.item}' in module "
+               + ", ".join(lacking))
+    if not (found or unread or may_lack):
+      raise canvaslms.cli.EmptyListError(message)
+    canvaslms.cli.warn(message)
+  return found
+
+def unique_item(module, items, item_regex):
+  """Return the one of `items` matching `item_regex`, or None.
+
+  The title and the Canvas ID are searched. Several matches exit with an
+  error naming them.
+  """
+  matches = [item for item in items
+             if item_regex.search(item.title or "")
+             or item_regex.search(str(item.id))]
+  if len(matches) > 1:
+    titles = ", ".join(repr(item.title) for item in matches)
+    canvaslms.cli.err(1, f"Several items match '{item_regex.pattern}' in "
+                         f"module {module.name}: {titles}")
+  return matches[0] if matches else None
+@
+
+Let's verify this for each of the commands by running the program.
+Two modules have an item with the title Lab, and Canvas refuses each change
+in the first.
+<<test functions>>=
+CHANGES = {
+  "move": ["-i", "^Lab$", "-p", "2"],
+  "remove-item": ["-i", "^Lab$"],
+  "require": ["-i", "^Lab$", "--must-view"],
+  "add-item": ["-t", "subheader", "--title", "New"],
+  "edit": ["--publish"],
+  "delete": ["--force"],
+}
+
+def serve_changes(**items_of):
+  """Serve modules as `serve_modules` does; the first refuses changes."""
+  serve_modules(**items_of)
+  for module_id, status in ((11, 403), (12, 200)):
+    url = f"{API}/courses/1/modules/{module_id}"
+    item = item_json(10 * module_id, "Lab", "SubHeader", module_id=module_id)
+    responses.post(f"{url}/items", json=item, status=status)
+    for method in (responses.put, responses.delete):
+      method(f"{url}/items/{item['id']}", json=item, status=status)
+      method(url, json=module_json(module_id, "Week2"), status=status)
+
+def lab(module_id):
+  """Return the item Lab of module `module_id`."""
+  return item_json(10 * module_id, "Lab", "SubHeader", module_id=module_id)
+
+@responses.activate
+@pytest.mark.parametrize("command", CHANGES)
+def test_a_change_of_no_module_is_an_error(run_cli, caplog, command):
+  serve_changes(Week1=[lab(11)], Week2=[lab(12)])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Exam$",
+                 *CHANGES[command]) == (1, [])
+  assert "No modules match '^Exam$'" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+@pytest.mark.parametrize("command", CHANGES)
+def test_a_refused_change_is_reported_and_the_rest_done(
+    run_cli, caplog, command):
+  serve_changes(Week1=[lab(11)], Week2=[lab(12)])
+
+  status, _ = run_cli("modules", command, "-c", "CODE", "^Week",
+                      *CHANGES[command])
+
+  assert status == 1
+  assert [module for _, module in changes_sent()] == ["11", "12"]
+  assert caplog.text.count("Could not") == 1 and "Week1" in caplog.text
+
+@responses.activate
+@pytest.mark.parametrize("command, status", [
+  ("move", 1), ("require", 1), ("remove-item", 0)])
+def test_an_item_that_no_module_has(run_cli, caplog, command, status):
+  serve_changes(Week1=[], Week2=[])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Week",
+                 *CHANGES[command]) == (status, [])
+  assert "No item matching '^Lab$' in module Week1, Week2" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+@pytest.mark.parametrize("command", ["move", "require", "remove-item"])
+def test_an_item_that_one_module_lacks_is_a_warning(run_cli, caplog, command):
+  serve_changes(Week1=[], Week2=[lab(12)])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Week",
+                 *CHANGES[command]) == (0, [])
+  assert "No item matching '^Lab$' in module Week1" in caplog.text
+  assert [module for _, module in changes_sent()] == ["12"]
+
+@responses.activate
+@pytest.mark.parametrize("command", ["move", "require", "remove-item"])
+def test_an_ambiguous_item_stops_the_command_before_any_change(
+    run_cli, caplog, command):
+  serve_changes(Week1=[lab(11)], Week2=[lab(12), {**lab(12), "id": 121}])
+
+  assert run_cli("modules", command, "-c", "CODE", "^Week",
+                 *CHANGES[command]) == (1, [])
+  assert "Several items match '^Lab$' in module Week2" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+def test_an_item_added_but_not_published_is_not_called_not_added(
+    run_cli, caplog):
+  serve_changes(Week1=[], Week2=[])
+  item = lab(12)
+  responses.replace(responses.PUT, status=403, json={},
+                    url=f"{API}/courses/1/modules/12/items/{item['id']}")
+
+  status, _ = run_cli("modules", "add-item", "-c", "CODE", "^Week2$",
+                      *CHANGES["add-item"], "--publish")
+
+  assert status == 1
+  assert "publish 'New' in Week2, where it is added" in caplog.text
+  assert "Could not add" not in caplog.text
+
+@responses.activate
+def test_no_course_gets_the_module_if_one_has_it(run_cli, caplog):
+  serve_changes(Week1=[], Week2=[])
+  responses.replace(responses.GET, f"{API}/courses", json=[
+    {"id": 2, "name": "Other", "course_code": "CODE2"},
+    {"id": 1, "name": "Course", "course_code": "CODE"}])
+  responses.get(f"{API}/courses/2/modules", json=[])
+  responses.post(f"{API}/courses/2/modules", json=module_json(21, "Week1"))
+
+  assert run_cli("modules", "create", "-c", "CODE", "Week1") == (1, [])
+  assert "already exists in CODE;" in caplog.text
+  assert changes_sent() == []
+
+@responses.activate
+def test_a_course_without_the_module_is_named(run_cli, caplog):
+  serve_changes(Week1=[], Week2=[lab(12)])
+  other = {"id": 2, "name": "Other", "course_code": "CODE2"}
+  responses.replace(responses.GET, f"{API}/courses", json=[
+    {"id": 1, "name": "Course", "course_code": "CODE"}, other])
+  responses.get(f"{API}/courses/2/modules", json=[])
+
+  assert run_cli("modules", "delete", "-c", "CODE", "^Week2$",
+                 "--force") == (0, [])
+  assert "No modules match '^Week2$' in CODE2" in caplog.text
 @
 
 
