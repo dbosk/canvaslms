@@ -86,6 +86,8 @@ A course URL is rewritten as follows.
   likewise become the type followed by the quiz title, the topic title or
   the module name.
   Announcements are discussion topics.
+  Canvas's address for a module in the list, [[/modules#module_<id>]], becomes
+  the symbol of the module as well.
 \item[ [[/modules/items/<id>]] ] becomes
   [[$CANVAS_COURSE_REFERENCE$/modules/items/<module name>/<item title>]],
   since an item title is only unique within its module.
@@ -101,6 +103,8 @@ A course URL is rewritten as follows.
   [[/announcements]], [[/modules]], [[/grades]], [[/files]]), the syllabus
   ([[/assignments/syllabus]]), folder views ([[/files/folder/<path>]]) and
   the course front page.
+  If there is an id in it, as in [[/external_tools/<id>]], the link works in
+  this course only, and is reported (\cref{sec:links-untranslated}).
 \item[an id that no longer exists] becomes
   [[$CANVAS_COURSE_REFERENCE$/<type>/id:<id>]] and is reported.
   The number is kept so that nothing is lost, and the [[id:]] prefix keeps
@@ -149,8 +153,8 @@ reported as unresolvable rather than guessed at.
 The module is a library for the content commands, not a subcommand of its
 own.
 It depends on [[canvaslms.cli]] for the diagnostics helpers and on nothing
-else in the package: [[content.nw]] imports it, and the content modules
-import [[content.nw]], so a dependency back would be a cycle.
+else in the package when it is loaded: [[content.nw]] imports it, and the
+content modules import [[content.nw]], so a dependency back would be a cycle.
 For the same reason it talks to the [[canvasapi]] course object directly
 rather than through the filter functions of [[pages.nw]] or
 [[assignments.nw]]; those objects go through the caches described
@@ -210,6 +214,7 @@ from canvasapi.course import Course
 from canvasapi.folder import Folder
 from canvasapi.module import Module
 
+import canvaslms.cli.modules
 import canvaslms.cli.links as links
 from canvaslms.cli.links import *
 
@@ -597,13 +602,27 @@ A module item is named by its module and its title, so its table is the
 module table with every module's items fetched.
 Building it costs one request per module, which is why it is a table of
 its own that only a link to a module item pays for.
+
+Canvas may refuse one of those listings, and then we cannot tell what the link
+names.
+The [[modules]] commands have a function for that,
+[[list_module_items]], whose error names the module and ends the command with a
+message (\cref{sec:module-items-error}).
+We asked for the items ourselves at first, and the user got a traceback.
+[[modules.nw]] depends on this module by way of [[content.nw]], so we must wait
+until the function is called to import it.
+<<functions>>=
+def items_of_module(module):
+  """Return the items of `module`; raise ModuleItemsError if refused."""
+  from canvaslms.cli.modules import list_module_items
+  return list_module_items(module)
 <<course index methods>>=
 def module_items(self):
   """Return `{item id: (module, item)}` for every item in the course."""
   if "module_items" not in self._tables:
     by_id = {}
     for module in self.table("modules")[0].values():
-      for item in module.get_module_items():
+      for item in items_of_module(module):
         by_id[item.id] = (module, item)
     self._tables["module_items"] = by_id
   return self._tables["module_items"]
@@ -612,7 +631,7 @@ def module_item_candidates(self, module_name, title):
   """Return the items titled `title` in the modules named `module_name`."""
   return [item
           for module in self.candidates("modules", module_name)
-          for item in module.get_module_items()
+          for item in items_of_module(module)
           if item.title == title]
 @
 
@@ -877,6 +896,17 @@ def test_index_finds_module_items():
   assert [i.id for i in found] == [345]
   assert index.module_item_candidates("Week 2", "Lecture: Intro") == []
 
+@pytest.mark.parametrize("look_up", [
+  lambda index: index.module_items(),
+  lambda index: index.module_item_candidates("Week 1", "Lecture: Intro")])
+def test_index_names_the_module_it_cannot_read(look_up):
+  course = fake_course()
+  module = course.get_modules()[0]
+  module.get_module_items.side_effect = canvasapi.exceptions.Forbidden("no")
+  with pytest.raises(canvaslms.cli.modules.ModuleItemsError,
+                     match="items of module 'Week 1'"):
+    look_up(CourseIndex(course))
+
 def test_index_finds_pages_by_slug_then_by_title():
   index = CourseIndex(fake_course())
   assert index.page_candidates("setup")[0].title == "Setup"
@@ -1009,7 +1039,8 @@ def symbolize_links(body, course, server_url=None):
   Returns `(body, problems)`: the body with every link into `course`
   replaced by its symbol (see the chapter on course links in the
   manual), and a list of `LinkProblem` for links whose target no
-  longer exists or whose name is not unique. Links to other courses,
+  longer exists, whose name is not unique, or that hold an id which
+  stays and so leads astray in another course. Links to other courses,
   other sites and already symbolic links are left untouched.
   `server_url` is the base URL of the Canvas server, needed to
   recognise absolute links; without it only relative links are
@@ -1019,14 +1050,58 @@ def symbolize_links(body, course, server_url=None):
   problems = []
 
   def rewrite(attribute, url):
+    <<report a link without a course>>
     link = parse_course_url(url, server_url)
     if link is None or link.course_id != course.id:
       return None
+    <<read an anchor in the list of modules as a module>>
+    <<report ids that are not translated>>
     symbol, extra = symbolize_path(link.path, index, problems)
     query = drop_query_params(link.query, VOLATILE_PARAMS)
     return symbol + add_query_params(query, extra) + link.fragment
 
+  problems += links_in_other_attributes(body, course, server_url)
   return rewrite_link_attributes(body, rewrite), problems
+@
+
+A module has no page of its own.
+Canvas answers [[/modules/12]] with the list of modules, scrolled to that
+module, and what the browser then shows, and the author copies, is
+[[/modules#module_12]].
+The module's box in that list has an anchor too, [[#context_module_12]].
+The three are the same link, so we read them all as the first, which has a
+symbol.
+<<read an anchor in the list of modules as a module>>=
+anchor = MODULE_ANCHOR.match(link.fragment)
+if link.path == "/modules" and anchor:
+  link.path, link.fragment = f"/modules/{anchor['id']}", ""
+<<constants>>=
+MODULE_ANCHOR = re.compile(r'^#(?:context_)?module_(?P<id>\d+)$')
+@
+
+What we cannot translate is written as it is, but not in silence.
+Which links those are, and why they matter, is the subject of
+\cref{sec:links-untranslated}.
+The warning also comes when the user only looks at a page in the terminal, with
+[[pages view]], and no file is written that could go to another course.
+We keep it there, since the reader may be the author, but the words must be true
+in both cases: they say what the link \emph{would} do.
+<<report ids that are not translated>>=
+kept = untranslated_ids(link)
+if kept:
+  problems.append(LinkProblem(
+    link.path + link.query + link.fragment, "unsupported",
+    f"{', '.join(kept)} is written as it is and would name something else, "
+    "or nothing, in another course"))
+<<report a link without a course>>=
+found = courseless_link(url, server_url, course.id)
+if found:
+  address, target = found
+  problems.append(LinkProblem(
+    address, "unsupported",
+    f"it is written as it is and would lead to the same {target} from any "
+    "course"))
+  return None
 @
 
 \subsection{One mapping per object type}
@@ -1198,6 +1273,10 @@ def symbolize(url, course=None):
   ("/courses/59543/discussion_topics/57",
    "$CANVAS_COURSE_REFERENCE$/discussion_topics/Welcome"),
   ("/courses/59543/modules/12", "$CANVAS_COURSE_REFERENCE$/modules/Week%201"),
+  ("/courses/59543/modules#module_12",
+   "$CANVAS_COURSE_REFERENCE$/modules/Week%201"),
+  ("/courses/59543/modules#context_module_12",
+   "$CANVAS_COURSE_REFERENCE$/modules/Week%201"),
   ("/courses/59543/modules/items/345",
    "$CANVAS_COURSE_REFERENCE$/modules/items/Week%201/Lecture%3A%20Intro"),
   ("/courses/59543/files/789", "$IMS-CC-FILEBASE$/slides/intro%20a.pdf"),
@@ -1262,6 +1341,211 @@ def test_symbolize_reports_an_ambiguous_name_but_uses_it():
   assert symbol == "$CANVAS_COURSE_REFERENCE$/assignments/Lab%201"
   assert [p.kind for p in problems] == ["ambiguous"]
   assert "'Lab 1'" in problems[0].reason
+@
+
+\subsection{Ids we do not translate}
+\label{sec:links-untranslated}
+
+A course has more kinds of object than the ones we can name: an external tool
+has an id in its address, and so have a group, a rubric and a student's
+submission.
+Such a path is written as it is, number and all:
+[[$CANVAS_COURSE_REFERENCE$/external_tools/77]].
+Into the same course it is pushed back unchanged.
+Into another course it becomes a link to that course's tool~77, which is
+another tool, or none.
+Nothing on the way would complain, since the path has the form of a literal
+one, like [[/grades]].
+So the export says it, when the user has the file in front of them and can
+still look the target up.
+
+The number can be in three places.
+\begin{description}
+\item[In the path] every segment that is a number, after the one we translate:
+  [[/groups/5]], and the student in [[/assignments/123456/submissions/99]].
+  A page's slug and the path of a folder are names even when they look like
+  numbers, as in [[/files/folder/2026]].
+\item[In the query] every parameter that is called an id, and [[preview]],
+  which is how Canvas's file browser names the file it shows:
+  [[/files?preview=789]].
+  The calendar has the course's own ID in a parameter:
+  [[/calendar?include_contexts=course_59543]].
+\item[In the fragment] the anchors Canvas itself makes, for an item in the list
+  of modules and for an entry in a discussion.
+  Any other anchor is a heading that the author named, and
+  [[/pages/setup#2026]] is no id.
+\end{description}
+<<constants>>=
+ID_PARAM = re.compile(r'(?:^|_)ids?(?:\[\])?$|^preview$')
+ID_ANCHOR = re.compile(r'^#(?:context_module_item_|entry[-_])\d+$')
+<<functions>>=
+def shows_calendar_of(course_id, key, value):
+  """Tell whether the query parameter selects the course's calendar."""
+  return (key == "include_contexts" and
+          f"course_{course_id}" in value.split(","))
+
+def untranslated_ids(link):
+  """Return the parts of the `CourseLink` that hold an id we keep as it is."""
+  path = link.path
+  if path.startswith(("/pages/", "/files/folder/")):
+    path = ""
+  match = MODULE_ITEM_PATH.match(path) or OBJECT_PATH.match(path)
+  if match and match['id'].isdigit():
+    path = match.groupdict().get('tail') or ""
+  found = [segment for segment in path.split("/") if segment.isdigit()]
+  query = drop_query_params(link.query, VOLATILE_PARAMS)
+  found += [f"{key}={value}"
+            for key, value in urllib.parse.parse_qsl(query[1:])
+            if ID_PARAM.search(key) and value.isdigit()
+            or shows_calendar_of(link.course_id, key, value)]
+  if ID_ANCHOR.match(link.fragment):
+    found.append(link.fragment)
+  return found
+@
+
+There are also links that we never look at, because they are not where
+[[symbolize_links]] looks or do not name the course.
+\begin{description}
+\item[In other attributes] An image can have more addresses in [[srcset]], a
+  video a [[poster]], and a [[style]] a background image.
+  The first is a list and the last is a language of its own, so a translation
+  would take a parser for each.
+  We leave that until somebody needs it, and the message is how we learn that.
+\item[Without a course] An embedded video has the address
+  [[/media_attachments_iframe/<id>]], where the id is that of a file, and
+  Canvas also accepts [[/files/<id>/download]] for any file.
+  They always lead to the file of the old course, which the students of the new
+  one may not be allowed to open.
+  The pages of a group have the address [[/groups/<id>]], and a group belongs to
+  the old course in the same way.
+  The calendar is one for all courses, and names those to show in
+  [[include_contexts]], as in
+  [[/calendar?include_contexts=course_59543,course_1]].
+  We report it when this course is one of them; a link to another course's
+  calendar is meant to go there.
+  (The names are from Canvas's [[calendars_controller.rb]] and [[routes.rb]],
+  read 2026-12-24.)
+\end{description}
+They are left as they are too, and reported.
+<<constants>>=
+OTHER_ATTRIBUTE = re.compile(
+  r'\b(?P<name>srcset|poster|style)\s*=\s*(?P<quote>["\'])'
+  r'(?P<value>.*?)(?P=quote)', re.IGNORECASE | re.DOTALL)
+URL_IN_VALUE = re.compile(
+  r'(?:https?://[^/\s"\'()]+)?(?:/api/v1)?/courses/\d+[^\s,"\'()]*',
+  re.IGNORECASE)
+COURSELESS_LINK = re.compile(
+  r'^(?P<origin>https?://[^/?#]+)?'
+  r'(?P<path>/(?:(?P<type>media_attachments_iframe|files|groups)/\d+'
+  r'|calendar2?))(?![^/?#])[^?#]*(?:\?(?P<query>[^#]*))?',
+  re.IGNORECASE)
+<<functions>>=
+def courseless_link(url, server_url, course_id):
+  """Return (address, target) if `url` leads to a course not in its path.
+
+  The address is what to report, and the target says what the link leads
+  to. A calendar counts only if it shows the course `course_id`. Returns
+  None for any other URL.
+  """
+  match = COURSELESS_LINK.match(url)
+  if not match or (match['origin'] and not
+                   (server_url and same_host(match['origin'], server_url))):
+    return None
+  if match['type']:
+    return (match['path'],
+            "group" if match['type'].lower() == "groups" else "file")
+  if any(shows_calendar_of(course_id, key, value)
+         for key, value in urllib.parse.parse_qsl(match['query'] or "")):
+    return url, "course's calendar"
+  return None
+
+def links_in_other_attributes(body, course, server_url):
+  """Return a `LinkProblem` for each link into `course` that is not visited."""
+  problems = []
+  for attribute in OTHER_ATTRIBUTE.finditer(body):
+    for url in URL_IN_VALUE.findall(html.unescape(attribute['value'])):
+      link = parse_course_url(url, server_url)
+      if link is not None and link.course_id == course.id:
+        problems.append(LinkProblem(
+          url, "unsupported",
+          f"links in {attribute['name'].lower()} attributes are not "
+          "translated"))
+  return problems
+@
+
+Let's verify that each of them is reported, once and with nothing changed, and
+that numbers which are no ids are not.
+<<test functions>>=
+@pytest.mark.parametrize("path, named", [
+  ("/external_tools/77", "77"),
+  ("/groups/5", "5"),
+  ("/assignments/123456/submissions/99", "99"),
+  ("/files?preview=789", "preview=789"),
+  ("/gradebook/speed_grader?assignment_id=5&amp;student_id=99",
+   "assignment_id=5, student_id=99"),
+  ("/modules#context_module_item_345", "#context_module_item_345"),
+  ("/discussion_topics/56#entry-31", "#entry-31"),
+  ("/calendar?include_contexts=course_59543", "include_contexts=course_59543"),
+])
+def test_an_id_that_stays_is_reported(path, named):
+  symbol, problems = symbolize(f"/courses/59543{path}")
+  assert symbol.startswith("$CANVAS_COURSE_REFERENCE$/")
+  assert all(part in symbol for part in named.split(", "))
+  assert [p.kind for p in problems] == ["unsupported"]
+  assert problems[0].reason == (
+    f"{named} is written as it is and would name something else, or nothing, "
+    "in another course")
+
+@pytest.mark.parametrize("path", [
+  "/pages/2026", "/pages/setup#2026", "/files/folder/slides/2026",
+  "/assignments?page=2", "/modules/items/345",
+  "/assignments/123456?module_item_id=345",
+  "/external_tools/retrieve?display=borderless"])
+def test_a_number_that_is_no_foreign_id_is_not_reported(path):
+  assert symbolize(f"/courses/59543{path}")[1] == []
+
+@pytest.mark.parametrize("body, url", [
+  ('<img src="/x.png" srcset="/courses/59543/files/789/preview 1x, '
+   '/courses/59543/files/789/preview 2x">', "/courses/59543/files/789/preview"),
+  ('<p style="background: url(&quot;/courses/59543/files/789&quot;)">x</p>',
+   "/courses/59543/files/789"),
+  ('<iframe src="/media_attachments_iframe/789?type=video"></iframe>',
+   "/media_attachments_iframe/789"),
+  (f'<a href="{SERVER}/files/789/download?wrap=1">f</a>', "/files/789"),
+  ('<a href="/groups/5/discussion_topics">g</a>', "/groups/5"),
+  ('<a href="/calendar?include_contexts=course_1,course_59543#x">c</a>',
+   "/calendar?include_contexts=course_1,course_59543#x"),
+  (f'<a href="{SERVER}/calendar2?x=1&amp;include_contexts=course_59543">c</a>',
+   f"{SERVER}/calendar2?x=1&include_contexts=course_59543"),
+])
+def test_a_link_out_of_reach_is_reported_and_left(caplog, body, url):
+  out, problems = symbolize_links(body, fake_course(), SERVER)
+  assert out == body
+  assert {(p.kind, p.url) for p in problems} == {("unsupported", url)}
+  report_link_problems(problems, fake_course(), fatal=False)
+  assert "1 link(s) could not be translated" in caplog.text
+
+def test_the_report_of_a_link_without_a_course_says_where_it_leads():
+  _, problems = symbolize_links(
+    '<a href="/files/789">f</a><a href="/groups/5">g</a>'
+    '<a href="/calendar?include_contexts=course_59543">c</a>', fake_course())
+  assert [problem.reason for problem in problems] == [
+    f"it is written as it is and would lead to the same {what} from any course"
+    for what in ("file", "group", "course's calendar")]
+
+@pytest.mark.parametrize("body", [
+  '<img srcset="/courses/99999/files/789/preview 1x">',
+  '<p style="color: red">x</p>',
+  '<a href="https://other.example.com/files/789">f</a>',
+  '<a href="/files/789.html">f</a>',
+  '<a href="https://other.example.com/groups/5">g</a>',
+  '<a href="/calendar">c</a>',
+  '<a href="/calendar?include_contexts=course_595430,group_59543">c</a>',
+  '<a href="https://other.example.com/calendar?include_contexts=course_59543">'
+  'c</a>',
+])
+def test_a_link_to_elsewhere_is_not_reported(body):
+  assert symbolize_links(body, fake_course(), SERVER) == (body, [])
 @
 
 \section{From a symbol to a course}
