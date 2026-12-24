@@ -934,6 +934,27 @@ The `rubric_server` fixture (`tests/conftest.nw`) is a
 stateful fake Canvas with those rules; change it only after checking the rule in
 the sandbox.
 
+### Files with Front Matter
+
+Pages, assignments, announcements and the syllabus share the functions in
+`content.nw`. Content is carried through or the user hears what is not:
+- Every command that reads front matter passes it through
+  `content.attribute_errors` (a wrapper per type: `page_errors`,
+  `assignment_errors`, ...) before anything is written, both for `-f` and as
+  the `check` of the editor functions. A key that `difflib` finds close to a
+  known one, a field that would limit who sees the item, an unreadable date
+  or boolean is an error; any other unknown key is one warning. So a new
+  schema key needs its `type` if it is a date or boolean, and a key that
+  `view` writes but the schema lacks must be in `extra_keys`.
+- `title`, `name`, `regex` and `course` are taken as written, not as YAML
+  types them (`TEXT_KEYS`).
+- `-f` writes one item to one course: `content.one_course`.
+- Dates of an assignment that go to a file, to the editor, or into a
+  calculation come from `assignments.base_dates` or `with_base_dates`, never
+  from the assignment itself: with an override Canvas gives the override's.
+- Warnings that may repeat go through `content.warn_once`.
+- A command that does several items goes on after a failure and exits with 1.
+
 ### Error Handling
 
 - Raise `canvaslms.cli.EmptyListError` when no results match filters
