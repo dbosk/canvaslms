@@ -18713,8 +18713,8 @@ def add_new_quiz_items(course, assignment_id, requester, items):
 The [[ensure_uuids_in_entry]] function handles the UUID requirements described in
 \cref{sec:importable-flag}.  It gives every choice a UUID---keeping the ones
 that already are UUIDs, minting the rest---and, in the same pass, rewrites the
-references in [[scoring_data]] so that they still name the same choices
-afterwards.
+references in [[scoring_data]] and [[answer_feedback]] so that they still name
+the same choices afterwards.
 
 Those two steps cannot be separated, because a choice is always named from
 outside itself: by its position in a cleaned export, by its identifier in a
@@ -18736,7 +18736,7 @@ the answer key names them:
 
 We give each shape its own function, and let both return the same pair of
 translation tables: position to new UUID, and old identifier to new UUID.  With
-both tables at hand, one rule covers every reference and the interaction type
+both tables at hand, one rule covers the answer key and the interaction type
 need not be consulted at all: the shape of [[scoring_data.value]]---a scalar for
 [[choice]], a list for [[multi-answer]] and [[ordering]]---already says whether
 we translate one reference or many.
@@ -18746,8 +18746,8 @@ def ensure_uuids_in_entry(entry):
   """Ensures all choices have UUIDs, generating fresh ones if missing
 
   This allows importing from cleaned exports or manually created JSON.
-  The references in scoring_data are translated along with the choices,
-  whether they are positions (from a cleaned export) or identifiers (from a
+  The references in scoring_data and answer_feedback are translated along
+  with the choices, whether they are positions (from a cleaned export) or identifiers (from a
   hand-written or round-tripped one).
   """
   import copy
@@ -19958,9 +19958,13 @@ def clean_for_import(export, quiz_type='new_quiz'):
 
 \subsubsection{Cleaning New Quiz exports}
 
-For New Quizzes, we iterate through items and clean each entry.  Bank references
-are skipped since they cannot be imported directly---they reference questions in
-item banks that may not exist in the target course.
+For New Quizzes, we iterate through items and clean each entry.
+Two kinds of items are not questions and are left out.
+A bank reference names an item bank that may not exist in the target course,
+and Canvas refuses to create a stimulus, a text that questions refer to,
+through the API (\enquote{entry type not supported}, sandbox, December 2026).
+A copy of the quiz lacks them, so we say which ones they are.
+What tells a question from these is that it has an interaction type.
 
 The cleaning process preserves the essential fields ([[title]], [[item_body]],
 [[interaction_type_slug]], [[scoring_algorithm]], [[properties]]) while
@@ -19974,12 +19978,9 @@ def clean_new_quiz_for_import(export):
   clean_items = []
 
   for item in export.get('items', []):
-    # Skip bank references (can't import these directly)
-    if 'bank_reference' in item:
-      continue
-
-    entry = item.get('entry', {})
-    if not entry:
+    entry = item.get('entry') or {}
+    if 'interaction_type_slug' not in entry:
+      <<warn that the item is left out>>
       continue
 
     # Clean the entry
@@ -19991,7 +19992,7 @@ def clean_new_quiz_for_import(export):
         clean_entry[key] = entry[key]
 
     # Get original interaction_data before cleaning (need UUIDs for mapping)
-    original_interaction_data = entry.get('interaction_data', {})
+    original_interaction_data = entry.get('interaction_data') or {}
 
     # Clean interaction_data - remove UUIDs from choices
     if original_interaction_data:
@@ -20015,6 +20016,14 @@ def clean_new_quiz_for_import(export):
     })
 
   return {'items': clean_items}
+@
+
+<<warn that the item is left out>>=
+title = (item.get('bank_reference') or entry).get('title') or 'untitled'
+canvaslms.cli.warn(
+  f"Left out of the importable export: item {item.get('position')}, "
+  f"{title} ({item.get('entry_type') or 'unknown type'}); "
+  "it cannot be created through the API")
 @
 
 Most questions have neither feedback nor a calculator, but Canvas returns the
@@ -20114,7 +20123,8 @@ else:
 @
 
 A listed choice, in contrast, is reduced to what a human wants to read and
-edit---its position and its text.  A choice that is not a dictionary has no
+edit---its position and its text, whichever of its two spellings the text
+arrives under.  A choice that is not a dictionary has no
 field to strip, so it is passed through as it stands.
 
 <<replace the id of each listed choice with its position>>=
@@ -20124,8 +20134,9 @@ for i, choice in enumerate(clean['choices']):
     clean_choices.append(choice)
     continue
   clean_choice = {'position': choice.get('position', i + 1)}
-  if 'item_body' in choice:
-    clean_choice['item_body'] = choice['item_body']
+  text = choice.get('item_body', choice.get('itemBody'))
+  if text is not None:
+    clean_choice['item_body'] = text
   clean_choices.append(clean_choice)
 clean['choices'] = clean_choices
 @
@@ -20377,7 +20388,8 @@ def test_calculator_survives_export_and_import():
 
 def test_export_leaves_out_what_says_nothing():
   cleaned, _ = exported_and_imported(canvas_choice_entry(
-    feedback={'neutral': '', 'correct': None}))
+    feedback={'neutral': '', 'correct': None},
+    answer_feedback=dict.fromkeys(ANSWER_FEEDBACK, '')))
   assert set(cleaned) == {
     'title', 'item_body', 'interaction_type_slug', 'interaction_data',
     'scoring_data', 'scoring_algorithm', 'properties'}
@@ -20400,6 +20412,39 @@ def test_answer_feedback_follows_renamed_choices():
   assert cleaned['answer_feedback'] == {'a': '<p>Last</p>'}
   assert by_choice_text(imported, imported['answer_feedback']) == {
     'A': '<p>Last</p>'}
+
+def test_export_of_a_question_without_interaction_data():
+  cleaned, imported = exported_and_imported(canvas_choice_entry(
+    interaction_type_slug='essay', interaction_data=None,
+    scoring_data={'value': ''}))
+  assert cleaned['title'] == imported['title'] == 'Pick'
+
+def test_choice_texts_survive_in_either_spelling():
+  cleaned, _ = exported_and_imported(canvas_choice_entry(
+    interaction_data={'choices': [
+      {'id': 'a', 'position': 1, 'itemBody': '<p>one</p>'}]}))
+  assert cleaned['interaction_data']['choices'] == [
+    {'position': 1, 'item_body': '<p>one</p>'}]
+
+@pytest.mark.parametrize("item, named", [
+  ({'entry_type': 'Stimulus',
+    'entry': {'title': 'Read this', 'body': '<p>A text</p>'}}, 'Read this'),
+  ({'entry_type': 'Bank',
+    'bank_reference': {'bank_id': 7, 'title': 'My bank'}}, 'My bank'),
+  ({'entry_type': 'Bank', 'entry': {'id': 7, 'title': 'My bank'}},
+   'My bank')])
+def test_export_says_which_items_it_leaves_out(caplog, item, named):
+  question = {'position': 1, 'entry': canvas_choice_entry()}
+  with caplog.at_level(logging.WARNING):
+    cleaned = quizzes.clean_for_import(
+      {'items': [question, {'position': 2, **item}]})
+  assert [i['position'] for i in cleaned['items']] == [1]
+  assert named in caplog.text and item['entry_type'] in caplog.text
+
+def test_export_of_questions_only_warns_about_nothing(caplog):
+  with caplog.at_level(logging.WARNING):
+    exported_and_imported(canvas_choice_entry())
+  assert not caplog.records
 
 def test_a_choice_id_is_not_mistaken_for_a_position():
   """Ids written by hand may be numbers, in an order of their own."""
