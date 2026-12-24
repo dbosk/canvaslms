@@ -2233,60 +2233,139 @@ independently in the course's assignment list.
 When users want to work with assignments from a specific module, we need to
 cross-reference module items with the assignment list.
 
-The [[filter_assignments_by_module]] function takes a module and a list of
-assignments, yielding only those assignments that appear as items in the module.
-We build a set of assignment IDs from the module's items, then filter the
-assignment list to include only matching assignments.
+\subsection{The items that stand for an assignment}
+\label{sec:assignment-items}
 
-This is a generator function (using [[yield]]) to avoid building intermediate
-lists when processing large numbers of assignments.
+A module item says what it points at with a type and a [[content_id]], and one
+would expect an assignment to be an item of type [[Assignment]].
+It is, unless something else stands behind it.
+A Classic Quiz that is graded has an assignment, and so has a graded
+discussion, but Canvas lists both in a module under their own type and their
+own ID.
+This happens also when we ask for the assignment: Canvas replaces the
+assignment by what it calls its submittable object before it makes the item
+([[ContextModule#add_item]] in Canvas's source code, read 2026-12-24).
+So here are three assignments with the items that stand for them:
+\begin{itemize}
+\item assignment 1, a lab, is the item [[Assignment]] 1;
+\item assignment 2, for quiz 22, is the item [[Quiz]] 22;
+\item assignment 3, for discussion 33, is the item [[Discussion]] 33.
+\end{itemize}
+A New Quiz is an assignment and nothing else to the module, like the lab.
+
+We used to look for items of type [[Assignment]] only.
+[[results -M]] then summarized a module without its quiz, so that a student who
+had failed the quiz passed the module, without a word about it.
+The assignment knows both IDs, [[quiz_id]] and the [[id]] of its
+[[discussion_topic]], so this function answers the question for everyone who
+compares assignments with module items.
 <<functions>>=
-def filter_assignments_by_module(module, assignments):
-  """Returns elements in assignments that are part of module"""
-  # Get all module items that are assignments
-  assignment_ids = set()
-  try:
-    for item in list_module_items(module):
-      if item.type == "Assignment" and item.content_id is not None:
-        assignment_ids.add(item.content_id)
-  except AttributeError:
-    # Handle cases where module items don't have expected attributes
-    pass
-
-  for assignment in assignments:
-    if assignment.id in assignment_ids:
-      yield assignment
+def assignment_item_keys(assignment):
+  """Return the (type, content_id) pairs of module items for `assignment`."""
+  canvaslms.cli.utils.ensure_assignment_attrs(assignment)
+  keys = {("Assignment", assignment.id)}
+  if assignment.quiz_id is not None:
+    keys.add(("Quiz", assignment.quiz_id))
+  if assignment.discussion_topic:
+    keys.add(("Discussion", assignment.discussion_topic["id"]))
+  return keys
 @
 
-We also need a variant that filters by a \emph{list} of modules rather than a
-single module.
-This supports AND filtering in the assignments command: when [[-M]] matches
-multiple modules (via regex), we want assignments in \emph{any} of those
-modules, as long as they also match the other filters (assignment name and
-assignment group, if specified).
+\subsection{Filtering by one module and by several}
 
+The [[results]] command summarizes one module at a time, whereas [[-M]] in the
+other commands may match several modules, and then we want the assignments in
+\emph{any} of them, as long as they also match the other filters (assignment
+name and assignment group, if specified).
 For example, if [[-M "Module [12]"]] matches both Module 1 and Module 2, we
 return assignments from either module.
 But if we also specify [[-a "Quiz"]], we only return Quiz assignments from
 those modules.
 
-The implementation collects assignment IDs from all matching modules into a
-single set, then yields assignments whose IDs appear in that set.
+One module is a list of one, so the first function is the second with such a
+list.
+They cannot disagree about what is in a module that way.
+A module whose items cannot be read raises [[ModuleItemsError]]
+(\cref{sec:module-items-error}): a grade computed without it would be wrong.
 <<functions>>=
+def filter_assignments_by_module(module, assignments):
+  """Returns elements in assignments that are part of module"""
+  return filter_assignments_by_module_list([module], assignments)
+
 def filter_assignments_by_module_list(modules, assignments):
   """Returns elements in assignments that belong to any of the modules"""
-  all_assignment_ids = set()
-  for module in modules:
-    try:
-      for item in list_module_items(module):
-        if item.type == "Assignment" and item.content_id is not None:
-          all_assignment_ids.add(item.content_id)
-    except AttributeError:
-      pass
-
+  in_modules = {(item.type, item.content_id)
+                for module in modules
+                for item in list_module_items(module)}
   for assignment in assignments:
-    if assignment.id in all_assignment_ids:
+    if assignment_item_keys(assignment) & in_modules:
       yield assignment
+@
+
+Let's verify this where it did harm.
+A student has passed the lab of a module and failed its quiz, which must give
+an F, and the graded discussion must be listed among the assignments of the
+module.
+The numbers are chosen so that a comparison that ignores the types goes wrong:
+the ungraded survey in the other module has the quiz ID of the lab's assignment
+ID.
+<<test functions>>=
+GRADED = [
+  {"id": 1, "name": "Lab", "submission_types": ["online_upload"]},
+  {"id": 2, "name": "Test", "submission_types": ["online_quiz"],
+   "quiz_id": 22},
+  {"id": 3, "name": "Debate", "submission_types": ["discussion_topic"],
+   "discussion_topic": {"id": 33, "title": "Debate"}},
+]
+
+def serve_graded_module():
+  """Serve modules with the three kinds of assignment and a survey."""
+  serve_modules(
+    Week1=[item_json(101, "Lab", "Assignment", 1, content_id=1),
+           item_json(102, "Test", "Quiz", 2, content_id=22),
+           item_json(103, "Debate", "Discussion", 3, content_id=33)],
+    Week2=[item_json(104, "Survey", "Quiz", 1, content_id=1)])
+  responses.get(f"{API}/courses/1/assignments", json=[
+    {**assignment, "course_id": 1, "grading_type": "pass_fail",
+     "assignment_group_id": 1, "published": True} for assignment in GRADED])
+
+@responses.activate
+@pytest.mark.parametrize("module, names", [
+  ("Week1", ["Lab", "Test", "Debate"]), ("Week2", [])])
+def test_module_filter_keeps_quizzes_and_discussions(run_cli, module, names):
+  serve_graded_module()
+
+  status, rows = run_cli("assignments", "list", "-c", "CODE", "-M", module)
+
+  assert [row[2] for row in rows] == names
+
+@responses.activate
+def test_a_failed_quiz_fails_the_module(run_cli):
+  serve_graded_module()
+  course = f"{API}/courses/1"
+  responses.get(f"{course}/quizzes/22", json={
+    "id": 22, "title": "Test", "quiz_type": "assignment"})
+  student = {"id": 7, "name": "Test Student", "login_id": "student",
+             "enrollments": [{"type": "StudentEnrollment"}]}
+  responses.get(f"{course}/search_users", json=[student])
+  responses.get(f"{course}/users", json=[student])
+  graded = [
+    {"id": 70 + assignment_id, "user_id": 7, "assignment_id": assignment_id,
+     "grade": grade, "submitted_at": "2026-10-01T10:00:00Z",
+     "graded_at": "2026-10-02T10:00:00Z", "grader_id": 9,
+     "workflow_state": "graded", "submission_history": []}
+    for assignment_id, grade in ((1, "complete"), (2, "incomplete"),
+                                 (3, "complete"))]
+  responses.get(f"{course}/students/submissions", json=graded)
+  for submission in graded:
+    responses.get(f"{course}/assignments/{submission['assignment_id']}"
+                  "/submissions", json=[submission])
+    responses.get(f"{course}/assignments/{submission['assignment_id']}"
+                  "/submissions/7", json=submission)
+
+  status, rows = run_cli("results", "-c", "CODE", "-M", "Week1", "-F")
+
+  assert [(row[1], row[3]) for row in rows] == [("Week1", "F")]
 @
 
 \subsection{Filtering pages by module membership}
@@ -2297,15 +2376,10 @@ difference from assignments is that pages are identified by their URL slug
 <<functions>>=
 def filter_pages_by_module_list(modules, pages):
   """Returns elements in pages that belong to any of the modules"""
-  all_page_urls = set()
-  for module in modules:
-    try:
-      for item in list_module_items(module):
-        if item.type == "Page" and item.page_url:
-          all_page_urls.add(item.page_url)
-    except AttributeError:
-      pass
-
+  all_page_urls = {item.page_url
+                   for module in modules
+                   for item in list_module_items(module)
+                   if item.type == "Page"}
   for page in pages:
     if page.url in all_page_urls:
       yield page
