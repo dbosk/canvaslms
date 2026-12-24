@@ -47,9 +47,14 @@ The YAML front matter format is familiar from static site generators like
 Jekyll and Hugo, making it intuitive for developers to work with.
 
 What goes either way is kept, or the user hears what is not.
-What we write to a file can be read back without a warning and, unchanged,
-changes nothing in Canvas; what a file cannot hold is named when it is
-written.
+For the front matter this holds key by key: what we write to a file can be read
+back without a warning and, unchanged, changes none of those settings in
+Canvas.
+For the body it only holds with [[--html]], which keeps it as it is.
+Markdown has no words for much of what HTML can say, for example that a
+paragraph is centred or a table 80 percent wide, so an unchanged Markdown file
+can make the item look plainer.
+We warn when styles are lost that way (\cref{sec:lost-styles}).
 In the other direction we refuse what we cannot read before anything reaches
 Canvas, since a guess may publish something, or delete it
 (\cref{sec:content-schemas}).
@@ -1100,13 +1105,17 @@ def value_errors(key, value, value_type):
 
 A command may handle many items, but the user needs to hear a thing only
 once.
+A [[key]] makes messages that differ in their example count as the same thing.
 <<content constants>>=
 WARNED = set()
 <<schema functions>>=
-def warn_once(message):
-    """Warn with `message`, unless this run has already done so."""
-    if message not in WARNED:
-        WARNED.add(message)
+def warn_once(message, key=None):
+    """Warn with `message`, unless this run has already done so.
+
+    Messages with the same `key` count as the same message.
+    """
+    if (key or message) not in WARNED:
+        WARNED.add(key or message)
         canvaslms.cli.warn(message)
 @
 
@@ -1734,6 +1743,88 @@ class TestLinkTranslation:
 
 \section{Rendering Canvas objects to Markdown}
 
+\subsection{Styles that Markdown cannot hold}
+\label{sec:lost-styles}
+
+The editor in Canvas's web interface puts [[style]] attributes in the HTML.
+Pandoc's Markdown keeps them on some elements, such as [[span]] and [[div]],
+but not on paragraphs, lists or tables.
+Which ones is up to pandoc and may change between versions, so we don't list
+them.
+We convert the Markdown back, as a push would, and compare the styles before
+and after.
+That is an extra run of pandoc, so we only do it when there are styles to lose.
+
+Other things can be lost too, such as the [[class]] of a paragraph.
+We leave those to the documentation: pandoc gives program code classes of its
+own, so a comparison would warn about pages that look the same.
+<<content imports>>=
+from collections import Counter
+from html.parser import HTMLParser
+<<rendering functions>>=
+class StyleCounter(HTMLParser):
+    """Count the CSS declarations in the style attributes of some HTML."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.styles = Counter()
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        for style in (value for name, value in attrs
+                      if name == 'style' and value):
+            for declaration in style.lower().split(';'):
+                name, colon, value = declaration.partition(':')
+                if colon:
+                    self.styles[f"{name.strip()}: {value.strip()}"] += 1
+
+def lost_styles(html, markdown):
+    """Return the styles in `html` that are gone when `markdown` is pushed."""
+    styles = StyleCounter(html).styles
+    if not styles:
+        return []
+    return list(styles - StyleCounter(markdown_to_html(markdown)).styles)
+@
+
+Both the file that [[view]] writes and the editor get their Markdown from
+[[editable_markdown]], so that both warn.
+One example is enough to make the user look, and one warning per command: who
+exports a whole course should not get one for every page.
+If pandoc is missing, the HTML is used as it is, and nothing is lost.
+<<rendering functions>>=
+def editable_markdown(html, name, course=None):
+    """Return the body `html` of the item `name` as Markdown to edit.
+
+    Warns if styles are lost. Falls back to the HTML if it cannot be
+    converted. With `course`, links into it are made symbolic.
+    """
+    if not html:
+        return ''
+    try:
+        markdown = html_to_markdown(html, course)
+    except Exception as e:
+        logger.warning(f"Failed to convert HTML to Markdown: {e}")
+        return html
+    lost = lost_styles(html, markdown)
+    if lost:
+        warn_once(f"Markdown cannot hold all styles, for example "
+                  f"'{lost[0]}' in '{name}'. They are lost if the text is "
+                  f"pushed to Canvas; use --html to keep them",
+                  key="lost styles")
+    return markdown
+@
+
+The option is described in one place, for all commands that show content.
+<<content constants>>=
+KEEP_HTML_HELP = ("Output raw HTML instead of converting to Markdown. Only "
+                  "this keeps everything in the text: Markdown loses some "
+                  "styles, such as centred paragraphs and the width of "
+                  "tables")
+@
+
+\subsection{The whole file}
+
 The [[render_to_markdown]] function implements the Canvas-to-file direction.
 Given a Canvas object and schema, it produces a Markdown string with YAML
 front matter that can be saved to a file and version-controlled.
@@ -1766,15 +1857,9 @@ def render_to_markdown(obj, schema, content_attr='message',
     if extra_attributes:
         attributes.update(extra_attributes)
 
-    html_content = getattr(obj, content_attr, '') or ''
-    if html_content:
-        try:
-            markdown_content = html_to_markdown(html_content, course)
-        except Exception as e:
-            logger.warning(f"Failed to convert HTML to Markdown: {e}")
-            markdown_content = html_content
-    else:
-        markdown_content = ''
+    markdown_content = editable_markdown(
+        getattr(obj, content_attr, ''),
+        getattr(obj, 'title', None) or getattr(obj, 'name', ''), course)
 
     return format_yaml_front_matter(attributes, markdown_content)
 
@@ -1870,6 +1955,65 @@ class TestRenderToMarkdown:
         assert "modules:" in result
         assert "- Week 1" in result
         assert "- Week 2" in result
+
+
+@needs_pandoc
+class TestLostStyles:
+    """Tests for the warning about styles that Markdown cannot hold."""
+
+    TITLE_SCHEMA = {
+        'title': {'default': '', 'required': True, 'canvas_attr': 'title'}}
+    CENTRED = '<p style="text-align: center;">Text</p>'
+
+    def page(self, body, title="Notes"):
+        return type("Page", (), {"title": title, "body": body})()
+
+    @pytest.mark.parametrize("body, lost", [
+        (CENTRED, "text-align: center"),
+        ('<table style="width: 100%;"><tbody><tr><td>1</td></tr></tbody>'
+         '</table>', "width: 100%"),
+        ('<ul><li style="color: red;">a</li><li>b</li></ul>', "color: red")])
+    def test_a_lost_style_is_named(self, caplog, body, lost):
+        content.render_to_markdown(self.page(body), self.TITLE_SCHEMA, 'body')
+        (record,) = caplog.records
+        assert "'Notes'" in record.getMessage()
+        assert f"'{lost}'" in record.getMessage()
+        assert "--html" in record.getMessage()
+
+    @pytest.mark.parametrize("body", [
+        '<p>Text with <strong>bold</strong></p>',
+        '<table border="1"><tbody><tr><td>1</td></tr></tbody></table>',
+        '<p><span style="color: #ff0000;">Red</span></p>',
+        '<div style="COLOR:red">Red</div>',
+        '<p><img style="float: left;" src="/c/1" alt="" width="3" /></p>',
+        '<p><iframe style="width: 720px; height: 405px;" src="/u"></iframe>'
+        '</p>',
+        '<table><tbody><tr><td style="text-align: center;">1</td></tr>'
+        '</tbody></table>',
+        '<p><code>&lt;p style="color: red"&gt;</code></p>'])
+    def test_no_warning_when_the_styles_are_kept(self, caplog, body):
+        content.render_to_markdown(self.page(body), self.TITLE_SCHEMA, 'body')
+        assert caplog.records == []
+
+    def test_html_loses_nothing(self, caplog):
+        output = content.render_to_html(self.page(self.CENTRED),
+                                        self.TITLE_SCHEMA, 'body')
+        assert self.CENTRED in output and caplog.records == []
+
+    def test_many_items_give_one_warning(self, caplog):
+        for title in "AB":
+            content.render_to_markdown(self.page(self.CENTRED, title),
+                                       self.TITLE_SCHEMA, 'body')
+        assert len(caplog.records) == 1
+
+    def test_the_editor_loses_the_same_styles(self, caplog, monkeypatch):
+        monkeypatch.setattr("canvaslms.cli.utils.edit_text",
+                            lambda text, suffix=".txt": text)
+        for html_mode, warnings in ((True, 0), (False, 1)):
+            content.get_content_from_editor(
+                self.TITLE_SCHEMA, {"title": "Notes", "body": self.CENTRED},
+                content_attr='body', html_mode=html_mode)
+            assert len(caplog.records) == warnings
 
 
 class TestRenderToHtml:
@@ -2660,14 +2804,12 @@ def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
     body_content = ""
     if content_attr and content_attr in initial_attributes:
         raw_content = initial_attributes.get(content_attr, '') or ''
-        if raw_content:
-            if html_mode or content_is_markdown:
-                body_content = raw_content
-            else:
-                try:
-                    body_content = html_to_markdown(raw_content)
-                except Exception:
-                    body_content = raw_content
+        if html_mode or content_is_markdown:
+            body_content = raw_content
+        else:
+            body_content = editable_markdown(
+                raw_content, initial_attributes.get('title')
+                or initial_attributes.get('name', ''))
 
     # Build template: schema defaults + initial_attributes, minus content_attr
     template_attrs = create_schema_template(schema) if fill_in else {}
