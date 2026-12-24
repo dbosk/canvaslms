@@ -499,7 +499,6 @@ import argparse
 import contextlib
 import csv
 import difflib
-import functools
 import hashlib
 import io
 import json
@@ -8111,11 +8110,16 @@ been said for as long as the program runs is enough.
 
 <<constants>>=
 QUIZ_TYPES_A_NEW_QUIZ_IS = ('assignment', 'new')
+ALREADY_SAID = set()
 <<functions>>=
-@functools.lru_cache(maxsize=None)
-def warn_once(message):
-  """Warn with `message`, unless this run has already done so"""
-  canvaslms.cli.warn(message)
+def warn_once(message, about=None):
+  """Warn with `message`, unless this run has already done so
+
+  Messages with the same `about` count as the same, whatever they say.
+  """
+  if (about or message) not in ALREADY_SAID:
+    ALREADY_SAID.add(about or message)
+    canvaslms.cli.warn(message)
 
 def warn_classic_only_settings(settings):
   """Warn once about the Classic-only settings that `settings` sets"""
@@ -8236,7 +8240,7 @@ test of [[warn_once]] itself then applies one file to two quizzes.
 @pytest.fixture(autouse=True)
 def nothing_said_yet():
   """Let every test see the warnings that a run gives only once"""
-  quizzes.warn_once.cache_clear()
+  quizzes.ALREADY_SAID.clear()
 
 def test_a_warning_about_the_file_is_given_once(caplog):
   for _ in range(2):
@@ -12090,17 +12094,19 @@ refuse, and leave it to the user to delete it in the web interface first.
 
 A Classic Quiz has a counterpart that is harder to see: a question group that
 draws from a question bank.  Canvas does not list its questions, and so not the
-group either.  We could then neither delete it nor save it, and it would stay
-in the quiz beside the new questions.  But Canvas counts the questions it
-draws (\cref{sec:folding-classic-groups}), so a quiz with more questions
-than are listed is refused as well.  The count of a published quiz is another
-matter, since it is too high after every deletion that was not followed by a
-save.  Refusing would stop replacements that are fine, so there we warn.
+group either.  Then we can neither delete it nor save it.  All we have is that
+Canvas may count more questions than it lists, and that count is no reason to
+refuse, since it can be old (\cref{sec:folding-classic-groups}).  We did refuse
+an unpublished quiz for it, and after a replacement this stopped both the next
+one and the command that restores the backup (sandbox, December 2026).  Going on
+loses nothing: such a group is not deleted, but stays in the quiz beside the new
+questions, where the user can remove it.  The reading of the questions warns
+about that.
 
 To know, we must read the questions, and we need them for the backup anyway,
 so [[check_item_replacement]] returns them, with their IDs.  They must be read
-from Canvas and not from the cache, and so must the quiz with its count.  A
-quiz that cannot be read is not replaced.
+from Canvas and not from the cache, and so must the quiz, for its count and to
+know whether it is published.  A quiz that cannot be read is not replaced.
 <<functions>>=
 def exported_questions(export):
   """Return the list of questions in an export of either kind of quiz"""
@@ -12111,26 +12117,12 @@ def check_replaceable(quiz, export):
 
   `export` is an export of `quiz`, of the questions or all of it.
   """
-  questions = exported_questions(export)
-  lost = uncreatable_questions(questions, is_new_quiz(quiz))
+  lost = uncreatable_questions(exported_questions(export), is_new_quiz(quiz))
   if lost:
     raise ValueError(
       "the quiz has items that Canvas's API cannot create again: "
       f"{'; '.join(lost)}. Delete them in the web interface first if "
       "they are to be replaced")
-  if is_new_quiz(quiz):
-    return
-
-  counted = unlisted_classic_questions(quiz, questions)
-  if counted and counted.get('published'):
-    warn_once(f"{quiz.title}: if it has a question group that draws from a "
-              "question bank, that group stays in the quiz")
-  elif counted:
-    raise ValueError(
-      f"Canvas counts {counted['question_count']} questions in the quiz but "
-      "does not list all of them, so it has a question group that draws from "
-      "a question bank. Delete that group in the web interface first; if "
-      "there is none, save the quiz there to correct the count")
 
 def check_item_replacement(quiz, questions, requester):
   """Return an export of the quiz's questions if they can be replaced
@@ -12737,32 +12729,50 @@ def test_a_replacement_deletes_the_groups_too(
   assert ('delete question group 6' in caplog.text) is (status == 500)
 @
 
-If Canvas counts more questions than it lists, an unpublished quiz is
-refused.  A published one is replaced, with warnings: one about what may be
-left, and one that students keep the old version until the quiz is saved.
-Each is said once, although the questions are read twice.
+A count that is higher than the number of questions must not stop anything.
+The stand-in below never catches up, and while it is asked it even changes its
+mind.  We replace the questions and restore them directly afterwards, which is
+when Canvas's count is old and the user is in a hurry.  Each command says once
+what the count may mean, and for a published quiz that students keep the old
+version until it is saved.
 <<test functions>>=
 @responses.activate
 @pytest.mark.parametrize("published", [False, True])
-def test_questions_that_canvas_does_not_list(
+def test_a_stale_count_stops_neither_replacement_nor_restore(
     monkeypatch, tmp_path, caplog, questions_on_canvas, published):
   quiz, write = quiz_on_canvas("classic")
-  write.quiz.update(question_count=3, published=published)
-  responses.post(questions_on_canvas("classic", old_question("classic")),
-                 json={'id': 99, 'quiz_id': 5})
+  write.quiz.update(question_count=9, published=published)
+  def show(request):
+    write.quiz['question_count'] = max(3, write.quiz['question_count'] - 1)
+    return 200, {}, json.dumps(write.quiz)
+  responses.remove('GET', write.url)
+  responses.add_callback('GET', write.url, show)
+  url = questions_on_canvas("classic", old_question("classic"))
+  posted = responses.post(url, json={'id': 99, 'quiz_id': 5})
 
-  with contextlib.nullcontext() if published else pytest.raises(SystemExit):
-    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
-                       json.dumps(questions_file("classic", 'A')),
-                       replace_items=True)
+  def check_warnings():
+    assert caplog.text.count("Canvas counts") == 1
+    assert caplog.text.count("draws from a question bank") == 1
+    assert caplog.text.count("click Save It Now") == (1 if published else 0)
 
-  if published:
-    assert caplog.text.count("that group stays in the quiz") == 1
-    assert caplog.text.count("Canvas counts 3 questions") == 1
-    assert caplog.text.count("click Save It Now") == 1
-  else:
-    assert "Delete that group in the web interface first" in caplog.text
-    assert writes() == []
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps(questions_file("classic", 'A')),
+                     replace_items=True)
+  check_warnings()
+
+  [backup] = (tmp_path / 'my data').rglob('*.json')
+  responses.replace(responses.GET, url,
+                    json=[{**old_question("classic"), 'id': 99}])
+  responses.delete(f"{url}/99", json={})
+  caplog.clear()
+  quizzes.ALREADY_SAID.clear()
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'restore.json',
+                     backup.read_text(), replace_items=True)
+  check_warnings()
+
+  assert [name for method, name in writes() if method == 'DELETE'] == [
+    '1', '99']
+  assert 'Old' in str(posted.calls[-1].request.body)
 @
 
 A backup holds the feedback of a New Quiz's question, for the question as well
@@ -17835,18 +17845,14 @@ A backup is only worth taking if it is complete.  When Canvas cannot be
 read, [[export_full_classic_quiz]] raises rather than return a quiz without
 questions (\cref{sec:export-new-quiz-items}), and since the backup is the
 first thing written here, the exception leaves before the receipt says
-[[replacing]] and before anything is deleted.  The same goes for a quiz with
-questions that we could not bring back (\cref{sec:replacing-questions}).  The
-questions that we delete afterwards are those of this one reading, so that none
-is deleted without being in the backup.
+[[replacing]] and before anything is deleted.  The questions that we delete
+afterwards are those of this one reading, so that none is deleted without being
+in the backup.  The reading also warns if there may be a question group that we
+do not see and so leave in the quiz (\cref{sec:folding-classic-groups}).
 <<back up destination quiz>>=
 quiz, before = qti_check_target(course, receipt['target_id'])
 old_ids = {q['id'] for q in qti_snapshot(course, receipt['target_id'])[1]}
 old = export_full_classic_quiz(quiz)
-try:
-  check_replaceable(quiz, old)
-except ValueError as error:
-  raise QtiImportError(f"Quiz {quiz.id}: {error}") from error
 backup = path.with_suffix('.backup.json')
 qti_write_record(backup, {**old, **clean_for_import(old, 'classic')})
 print(f"Backup: {backup}; staging quiz: {staged.id}", file=sys.stderr)
@@ -18129,20 +18135,32 @@ def test_qti_replace_reports_a_lost_connection_with_restore(monkeypatch,
                      match="gone; restore it with: canvaslms quizzes edit"):
     quizzes.qti_replace(course, receipt, tmp_path / "1-42.json", {}, 60)
 
-def test_qti_replace_refuses_a_quiz_with_unlisted_questions(monkeypatch,
-                                                           tmp_path):
+def test_qti_replace_goes_on_when_canvas_counts_more_questions(
+    monkeypatch, tmp_path, caplog):
+  export_full_classic_quiz = quizzes.export_full_classic_quiz
+  export_classic_questions = quizzes.export_classic_questions
   course, receipt, after = mock_qti_replacement(monkeypatch)
-  fields = {'id': 20, 'question_count': 4, 'published': False}
-  destination = make_classic_quiz(course, **fields)
-  monkeypatch.setattr(quizzes, "qti_check_target",
-                      lambda course, quiz_id: (destination, fields))
-  delete = MagicMock()
-  monkeypatch.setattr(quizzes, "delete_classic_questions", delete)
+  mocked_export = quizzes.export_classic_questions
+  mocked_fresh_quiz = quizzes.qti_fresh_quiz
+  destination = make_classic_quiz(course, id=20, question_count=4)
+  _, before = mocked_fresh_quiz(course, 20)
+  def export(quiz):
+    if quiz is destination:
+      export_classic_questions(quiz)
+    return mocked_export(quiz)
+  for name, replacement in {
+      'qti_fresh_quiz': lambda course, quiz_id: (
+        (destination, before) if quiz_id == 20
+        else mocked_fresh_quiz(course, quiz_id)),
+      'export_full_classic_quiz': export_full_classic_quiz,
+      'export_classic_questions': export}.items():
+    monkeypatch.setattr(quizzes, name, replacement)
+  monkeypatch.setattr(quizzes.modules, "export_module_specs",
+                      lambda course, item_type, item_id: [])
 
-  with pytest.raises(quizzes.QtiImportError, match="question bank"):
-    quizzes.qti_replace(course, receipt, tmp_path / "1-42.json", {}, 60)
-  assert receipt['phase'] == 'submitted'
-  delete.assert_not_called()
+  assert quizzes.qti_replace(course, receipt, tmp_path / "1-42.json",
+                             {}, 60) == after
+  assert caplog.text.count("Canvas counts 4 questions but lists 0") == 1
 
 def test_qti_replace_reports_changed_settings(monkeypatch, tmp_path):
   course, receipt, after = mock_qti_replacement(
@@ -24464,32 +24482,46 @@ A group can also draw its questions from a question bank, which it names by
 [[assessment_question_bank_id]].
 Canvas does not list the questions of such a group, and since we find the
 groups through their questions, we do not see the group either.
-What gives it away is Canvas's own count of the questions, which includes
+What can give it away is Canvas's own count of the questions, which includes
 those that the group draws but no text-only questions.
-We then say that something is missing.
+We then say that something may be missing.
+
+We cannot say more than that, for the count can be wrong (sandbox, December
+2026).
+Canvas computes it in the background, and it is behind for an unpredictable
+time, in both directions: right after four questions had been added to an
+unpublished quiz it was 0, 1 or 2, and after all questions had been deleted it
+stayed at 3, in some quizzes for several commands.
+Neither saving the quiz nor adding a question reliably corrected it.
+The count of a published quiz is that of the version that students get, so it
+is also behind until the quiz is saved.
+Nothing in Canvas's answer tells these cases from a group that draws from a
+bank, so the warning mentions both, and nothing may be refused because of the
+count.
+If the count is too low, we miss such a group.
+
 If the count is too high we ask Canvas once more, since the quiz can come from
 our cache and be older than its questions.
-
-The count of a published quiz is that of the version that students get.
-If questions have been deleted but the quiz not saved since, it is too high as
-well, and nothing in Canvas's answer tells the two cases apart (sandbox,
-December 2026).
-So the warning mentions both.
-If instead questions have been added, the count is too low, and we may miss a
-group that draws from a bank.
+A command can read the questions several times, and the count can change
+meanwhile, so we warn once for each quiz and not once for each message.
+The warning must fit whatever the questions are read for, so it says what
+happens to the group both in an export and in a replacement of the questions
+(\cref{sec:replacing-questions}).
 <<warn if Canvas counts more questions>>=
 counted = unlisted_classic_questions(quiz, entries)
 if counted:
   warn_once(
-    f"{quiz.title}: Canvas counts {counted['question_count']} questions, "
-    f"but the export has {classic_question_count(entries)}; a question group "
-    "that draws from a question bank cannot be exported" + (
-      " (or questions were deleted and the quiz not saved since)"
-      if counted.get('published') else ""))
+    f"{quiz.title}: Canvas counts {counted['question_count']} questions but "
+    f"lists {classic_question_count(entries)}. Either Canvas has not caught up "
+    "with a recent change" + (
+      " (for a published quiz, not before the quiz is saved)"
+      if counted.get('published') else "") +
+    ", or the quiz has a question group that draws from a question bank. "
+    "Such a group is missing in an export, and stays in the quiz when the "
+    "questions are replaced",
+    about=('question count', quiz.course.id, quiz.id))
 @
 
-A replacement of the questions needs the same comparison, before it deletes
-them (\cref{sec:replacing-questions}).
 <<functions>>=
 def classic_question_count(entries):
   """Return how many questions a student gets of an export's `entries`"""
@@ -24626,6 +24658,7 @@ def test_export_says_that_canvas_counts_more_questions(caplog):
                make_question(2, question_type='text_only_question')]
   for cached, count, warned in ((1, 9, False), (2, 1, False), (2, 2, True)):
     caplog.clear()
+    quizzes.ALREADY_SAID.clear()
     quiz = make_classic_quiz(question_count=cached)
     quiz._requester.request.return_value.json.return_value = {
       'question_count': count}
@@ -24633,6 +24666,7 @@ def test_export_says_that_canvas_counts_more_questions(caplog):
     with caplog.at_level(logging.WARNING):
       quizzes.export_classic_questions(quiz)
     assert ('question bank' in caplog.text) is warned
+    assert ('has not caught up' in caplog.text) is warned
 
 def test_a_group_counts_as_the_questions_it_draws(caplog):
   quiz = make_classic_quiz(question_count=2)

@@ -951,6 +951,8 @@ silently (`src/canvaslms/cli/quizzes.nw`):
 - Questions are replaced only by `replace_quiz_items`, which refuses before the
   first deletion (`check_item_replacement`), saves a backup and deletes exactly
   the questions that are in it (never list them again before deleting).
+- Never refuse anything because of a Classic Quiz's `question_count`: Canvas
+  computes it in the background, and it can be wrong in both directions.
 - Write a file or fill an editor from `refresh_quiz`, not from the cached
   listing: a null for what the listing lacked would remove it from the quiz.
 - A null clears the settings in `clearable_settings` and `NEW_QUIZ_NULLS` (a
