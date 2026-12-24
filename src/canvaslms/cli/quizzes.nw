@@ -8392,7 +8392,7 @@ many seconds sit beside it, and Canvas does leave a stale [[0]] beside a
 switched-off timer.
 
 <<functions>>=
-def build_new_quiz_api_params(quiz_params):
+def build_new_quiz_api_params(quiz_params, cleared=()):
   """Converts quiz parameters to Canvas API format
 
   Handles nested structures like quiz_settings.multiple_attempts by
@@ -8403,8 +8403,12 @@ def build_new_quiz_api_params(quiz_params):
   New Quizzes API reads, and overrides a time limit stated in an
   explicit quiz_settings.
 
+  Null values are left out, except those that are to clear a setting.
+
   Args:
     quiz_params: Dictionary with quiz parameters, may include nested dicts
+    cleared: Paths of the nulls to send, such as
+      'quiz_settings.student_access_code'
 
   Returns:
     Dictionary from the documented bracketed parameter names to values,
@@ -8422,13 +8426,15 @@ def build_new_quiz_api_params(quiz_params):
     if key == 'quiz_settings' and isinstance(value, dict):
       # Handle nested quiz_settings structure
       for settings_key, settings_value in value.items():
-        if settings_value is None:
+        path = f'quiz_settings.{settings_key}'
+        if settings_value is None and path not in cleared:
           continue
 
         if isinstance(settings_value, dict):
           # Handle doubly-nested structures like multiple_attempts, result_view_settings
           for nested_key, nested_value in settings_value.items():
-            if nested_value is not None:
+            if (nested_value is not None
+                or f'{path}.{nested_key}' in cleared):
               param_key = f'quiz[quiz_settings][{settings_key}][{nested_key}]'
               params[param_key] = nested_value
         else:
@@ -11080,7 +11086,8 @@ def edit_quiz_interactive(quiz, requester, html_mode=False):
   <<reject invalid module specs before editing quiz>>
 
   # Apply the changes
-  api_attrs = convert_front_matter_units(final_attrs, is_new_quiz(quiz))
+  api_attrs = convert_front_matter_units(
+    without_untouched_nulls(final_attrs, current_attrs), is_new_quiz(quiz))
   success = apply_quiz_edit(quiz, api_attrs, final_body, requester, html_mode)
   if success:
     <<update quiz module membership interactively>>
@@ -12240,6 +12247,7 @@ def apply_quiz_edit(quiz, attributes, body, requester, html_mode=False,
   if args is not None and html_body:
     html_body = content.resolve_body_for(html_body, quiz.course, args)
 
+  warn_ignored_nulls(quiz, attributes)
   try:
     attributes = dict(settings_with_assignment_group_id(
       attributes, quiz.course, getattr(quiz, 'assignment_group_id', None)))
@@ -12258,7 +12266,9 @@ def apply_quiz_edit(quiz, attributes, body, requester, html_mode=False,
 
   # Update based on quiz type
   if is_new_quiz(quiz):
-    updated = update_new_quiz(quiz.course, quiz.id, requester, quiz_params)
+    updated = update_new_quiz(
+      quiz.course, quiz.id, requester, quiz_params,
+      cleared_quiz_settings(quiz, attributes, requester))
   else:
     updated = update_classic_quiz(quiz, quiz_params)
 
@@ -12490,13 +12500,26 @@ the one step that knows a null limit means switching the timer off
 instructor had just deleted.  [[quizzes create]] cleared correctly all along,
 because its settings go to that function directly, with the key still in them.
 
-We therefore forward a null for the attributes whose null a later step can act
-on, and name that list rather than special-casing one key in the middle of a
-loop.  It holds [[time_limit]] and the three dates.
+We therefore forward a null for the attributes that Canvas documents a way to
+clear, and name those lists rather than special-casing one key in the middle
+of a loop.  Both kinds of quiz have [[time_limit]] and the three dates.  A
+Classic Quiz has more of them: the Quizzes API says that a null
+[[access_code]] or [[ip_filter]] means no restriction, that a null
+[[hide_results]] lets students see their results, and that correct answers are
+shown without a time limit unless [[show_correct_answers_at]] or
+[[hide_correct_answers_at]] is set.  An access code that an instructor deleted
+from a file used to stay on the quiz, and nothing said so.
 
 <<constants>>=
 QUIZ_DATE_KEYS = ('due_at', 'unlock_at', 'lock_at')
 NULL_MEANS_CLEAR = ('time_limit',) + QUIZ_DATE_KEYS
+CLASSIC_NULL_MEANS_CLEAR = NULL_MEANS_CLEAR + (
+  'access_code', 'ip_filter', 'hide_results', 'show_correct_answers_at',
+  'hide_correct_answers_at')
+<<functions>>=
+def clearable_settings(is_new):
+  """Return the top-level settings that a null clears"""
+  return NULL_MEANS_CLEAR if is_new else CLASSIC_NULL_MEANS_CLEAR
 @
 
 Forwarding a null is not by itself enough to clear anything, because a
@@ -12505,8 +12528,7 @@ by [[build_new_quiz_api_params]], which skips null values of its own accord,
 and for a Classic Quiz by [[requests]], which leaves a parameter with no value
 out of the form body it builds from what [[canvasapi]] passes it.  Each key on
 the list therefore needs a spelling that survives and that Canvas reads as
-\enquote{clear}, and that spelling has to be confirmed against a live
-instance, one key at a time.  [[time_limit]] needs no new spelling: the
+\enquote{clear}.  A New Quiz's [[time_limit]] needs no new spelling: the
 parameters that clear it exist already, and the tests below exercise them.
 The dates are spelt as the empty string, as for assignments
 (\cref{clearing-a-date}), which survives both encoders: a Classic Quiz's form
@@ -12515,26 +12537,138 @@ carries it as [[quiz[due_at]=]], and a New Quiz's JSON body as
 The loop translates their null, and an empty string the user wrote, into it.
 Issue~\#527 showed that a date could not be removed from a file at all
 before, and Canvas was observed to clear a Classic Quiz's date and a New
-Quiz's date on receiving the empty string.
+Quiz's date on receiving the empty string.  The other Classic settings use the
+same spelling, since a form cannot carry a null.  That Canvas reads it as none
+we take from its source: the quiz model turns an empty [[hide_results]] and a
+blank [[ip_filter]] into none, and asks whether the access code and the time
+limit are blank (\texttt{app/models/quizzes/quiz.rb}).
 
-The remaining nullable schema keys---[[points_possible]], [[access_code]],
-[[allowed_attempts]]---stay off the list.  For them nobody has yet confirmed a
-spelling Canvas accepts as clearing (an empty string, a [[false]], a [[-1]]?),
-so forwarding their null would change no outcome.
+The remaining settings have no documented empty value.  A quiz always has
+[[points_possible]], [[allowed_attempts]] and an assignment group, and a
+[[null]] does not say which other value was meant.  For a setting that is on
+or off, [[false]] says it is off, and we do not read a null that way: an export
+also writes null for what Canvas left out of its answer, and turning
+[[only_visible_to_overrides]] off on such a guess would show a make-up exam to
+everybody.  These nulls are still left out, but the user is told, see below.
 
-Is the carve-out safe where the blanket rule was protective?  For a current
-file, yes, because the files that reach this function carry real values.  A
-New Quiz without a time limit arrives in the editor with [[time_limit: null]]
-in its front matter and now sends the switch-off pair on every edit, but
-switching off a timer that is already off is a no-op.  Dates behave the same
-way: [[extract_quiz_attributes]] and [[quizzes export]] both copy every date
-the quiz has, and the schema template refills only the dates the quiz lacks,
-so an untouched [[null]] date asks Canvas to remove a date that is not there.
-A file written by hand that says [[due_at: null]] means what it says.  A
-stale export is the one case that changes: if a date was set in the web
-interface after the file was exported, pushing the file now removes it, as
-it would overwrite a date the file did state.  The file is the authority over
-the attributes it names, as for assignments (\cref{sec:assignment-attributes-to-params}).
+Is the carve-out safe where the blanket rule was protective?  In a file, yes,
+because its null means what it says: [[quizzes export]] copies every value the
+quiz has.  A stale export is the one case that changes: if a date or an access
+code was set in the web interface after the file was exported, pushing the
+file removes it, as it would overwrite a value the file did state.  The file is
+the authority over the attributes it names, as for assignments
+(\cref{sec:assignment-attributes-to-params}).
+
+The editor is different, because there the null may be ours.  The template
+writes one for every setting that the quiz lacks, and what the quiz lacks we
+may know from a cached listing.  An access code set in the web interface since
+then would disappear with the next corrected typo.  So the editor's callers
+first take out every null that the user did not write.
+
+<<functions>>=
+def without_untouched_nulls(settings, original):
+  """Return `settings` without the nulls that `original` already had
+
+  `original` holds the settings shown to the user; one that it lacks
+  was shown as null.
+  """
+  return {key: value for key, value in settings.items()
+          if value is not None or original.get(key) is not None}
+@
+
+\subsubsection{Telling the user of a null without effect}
+
+A null that is left out matters only if the quiz has something there.  In a
+template or an untouched export it stands for what the quiz lacks, and a
+warning about that would come with every edit.  So we compare with the quiz.
+The body and our own keys are left to the functions that read them.
+
+<<functions>>=
+SAYS_NOTHING_SET = (None, '', False, 'none', [], {})
+
+def warn_ignored_nulls(quiz, attributes):
+  """Warn about each null setting that leaves the value `quiz` has"""
+  is_new = is_new_quiz(quiz)
+  passed_over = clearable_settings(is_new) + CANVASLMS_SETTINGS_KEYS + (
+    'instructions', 'description')
+  kept = []
+  for key, value in attributes.items():
+    if key in passed_over or value is not None:
+      continue
+    attribute = ('assignment_group_id' if key == 'assignment_group'
+                 else key)
+    if getattr(quiz, attribute, None) not in SAYS_NOTHING_SET:
+      kept.append(key)
+  warn_kept_settings(quiz, kept)
+
+def warn_kept_settings(quiz, kept):
+  """Warn that a null did not change the settings `kept` of `quiz`"""
+  if kept:
+    docs = (NEW_QUIZZES_API_DOCS if is_new_quiz(quiz)
+            else CLASSIC_QUIZZES_API_DOCS)
+    canvaslms.cli.warn(
+      f"{quiz.title}: null does not change {', '.join(kept)}; "
+      f"write the value the quiz should have, see {docs}")
+@
+
+\subsubsection{Nulls among the settings of a New Quiz}
+
+Inside [[quiz_settings]] a null used to be dropped as well, at every level.
+The New Quizzes API documents six settings where it means something: no
+calculator, no IP ranges, no access code, no time limit, unlimited attempts
+and no waiting period.  Its requests have a JSON body, which can carry the null
+itself.
+
+An export writes a null for each of these that the quiz lacks, and we would
+rather not depend on how Canvas treats a null where there is nothing to clear.
+So we ask Canvas for the settings the quiz has, when a file has a null among
+them, and send only those nulls that change something.  The same comparison
+tells which of the other nulls to warn about.  If Canvas does not answer, we
+send the documented ones.
+
+<<constants>>=
+NEW_QUIZ_NULL_MEANS_CLEAR = (
+  'quiz_settings.calculator_type', 'quiz_settings.filters.ips',
+  'quiz_settings.student_access_code',
+  'quiz_settings.session_time_limit_in_seconds',
+  'quiz_settings.multiple_attempts.max_attempts',
+  'quiz_settings.multiple_attempts.cooling_period_seconds')
+<<functions>>=
+def setting_at(settings, path):
+  """Return the value at `path` in nested `settings`, None if there is none"""
+  for key in path.split('.'):
+    if not isinstance(settings, dict):
+      return None
+    settings = settings.get(key)
+  return settings
+
+def cleared_quiz_settings(quiz, attributes, requester):
+  """Return the paths in a New Quiz's quiz_settings that a null clears
+
+  Warns about the nulls that have no effect although the quiz has a
+  value there.
+  """
+  stated = {'quiz_settings': attributes.get('quiz_settings') or {}}
+  nulls = [path for path in setting_paths(stated)
+           if setting_at(stated, path) is None]
+  if not nulls:
+    return []
+
+  current = fetch_new_quiz_settings(quiz, requester)
+  if current is None:
+    return [path for path in nulls if path in NEW_QUIZ_NULL_MEANS_CLEAR]
+
+  changing = [path for path in nulls
+              if setting_at({'quiz_settings': current}, path)
+              not in SAYS_NOTHING_SET]
+  warn_kept_settings(quiz, [path for path in changing
+                            if path not in NEW_QUIZ_NULL_MEANS_CLEAR])
+  return [path for path in changing if path in NEW_QUIZ_NULL_MEANS_CLEAR]
+@
+
+\subsubsection{Building the parameters}
+
+What is left is one pass over the attributes.
 
 <<functions>>=
 def quiz_attributes_to_api_params(attributes, is_new, html_body):
@@ -12545,9 +12679,10 @@ def quiz_attributes_to_api_params(attributes, is_new, html_body):
   for Classic Quizzes).
 
   Attributes with a null value are left out, since they are usually empty
-  schema fields rather than edits; the exceptions are listed in
-  NULL_MEANS_CLEAR, whose null is forwarded as an instruction to clear.
-  A null or empty date is sent as '', which Canvas reads as no date.
+  schema fields rather than edits; the exceptions are those of
+  clearable_settings, whose null is forwarded as an instruction to clear.
+  It is sent as '', which Canvas reads as none, except for the time limit
+  of a New Quiz.
 
   Args:
     attributes: Dictionary of attributes from YAML
@@ -12567,11 +12702,11 @@ def quiz_attributes_to_api_params(attributes, is_new, html_body):
     if key in CANVASLMS_SETTINGS_KEYS:
       continue
 
-    if value is None and key not in NULL_MEANS_CLEAR:
-      continue
-
-    if key in QUIZ_DATE_KEYS and (value is None or value == ''):
-      value = ''
+    if value is None:
+      if key not in clearable_settings(is_new):
+        continue
+      if not (is_new and key == 'time_limit'):
+        value = ''
 
     if key in CLASSIC_ONLY_SETTINGS and is_new:
       continue
@@ -12750,6 +12885,98 @@ def test_null_date_clears_a_classic_quiz_on_the_wire():
   assert "unlock_at" not in request.prepare().body
 @
 
+The Classic settings that a null clears must reach the wire as well.  We state
+them as an edit file would, on a quiz that has them all, together with three
+settings that have no empty value: those must not be sent, and must be named.
+The quiz has no [[locked]], so that null says nothing and is not named.
+<<test functions>>=
+@responses.activate
+def test_edit_clears_the_classic_settings_that_can_be_empty(
+    monkeypatch, tmp_path, caplog):
+  quiz, write = quiz_on_canvas("classic")
+  settings = {'time_limit': 60, 'access_code': 'x1', 'ip_filter': '10.0.0.0/8',
+              'hide_results': 'always',
+              'show_correct_answers_at': '2027-01-13T12:00:00Z',
+              'hide_correct_answers_at': '2027-01-20T12:00:00Z'}
+  kept = {'allowed_attempts': 2, 'only_visible_to_overrides': True,
+          'assignment_group_id': 3}
+  for key, value in {**settings, **kept}.items():
+    setattr(quiz, key, value)
+  nulls = [*settings, 'allowed_attempts', 'only_visible_to_overrides',
+           'assignment_group', 'locked']
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps({'title': 'Exam', **dict.fromkeys(nulls)}))
+
+  assert fields_sent(write) == {'title': 'Exam', **dict.fromkeys(settings, '')}
+  [record] = caplog.records
+  assert ("null does not change allowed_attempts, only_visible_to_overrides, "
+          "assignment_group;" in record.getMessage())
+@
+
+For a New Quiz we let Canvas state the settings the quiz has.  A null over a
+value is sent if the API documents it and named if not; a null over nothing is
+neither, which is what an untouched export holds.
+<<test functions>>=
+@responses.activate
+def test_edit_clears_the_new_quiz_settings_that_can_be_empty(
+    monkeypatch, tmp_path, caplog):
+  quiz, write = quiz_on_canvas("new")
+  responses.get(f"{NEW_QUIZZES_API}/courses/1/quizzes/7", json={
+    'id': '7', 'quiz_settings': {
+      'student_access_code': 'abc', 'calculator_type': 'none',
+      'one_at_a_time_type': 'question',
+      'multiple_attempts': {'max_attempts': 3,
+                            'cooling_period_seconds': None}}})
+  stated = {'student_access_code': None, 'calculator_type': None,
+            'one_at_a_time_type': None, 'shuffle_answers': True,
+            'multiple_attempts': {'max_attempts': None,
+                                  'cooling_period_seconds': None}}
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json',
+                     json.dumps({'title': 'Exam', 'quiz_settings': stated}))
+
+  assert fields_sent(write)['quiz_settings'] == {
+    'student_access_code': None, 'shuffle_answers': True,
+    'multiple_attempts': {'max_attempts': None}}
+  [record] = caplog.records
+  assert ("null does not change quiz_settings.one_at_a_time_type;"
+          in record.getMessage())
+
+@responses.activate
+def test_documented_nulls_are_sent_when_the_settings_cannot_be_read(
+    monkeypatch, tmp_path):
+  quiz, write = quiz_on_canvas("new")
+  responses.get(f"{NEW_QUIZZES_API}/courses/1/quizzes/7", status=500)
+
+  run_edit_from_file(
+    monkeypatch, tmp_path, quiz, 'quiz.json', json.dumps(
+      {'title': 'Exam', 'quiz_settings': {'student_access_code': None,
+                                          'one_at_a_time_type': None}}))
+
+  assert fields_sent(write)['quiz_settings'] == {'student_access_code': None}
+@
+
+In the editor, the nulls that were there from the start are not sent, while
+one that the user wrote is.
+<<test functions>>=
+def test_editor_sends_only_the_nulls_the_user_wrote(monkeypatch):
+  quiz, requester = classic_quiz_in_course([])
+  quiz.access_code = 'x1'
+  quiz.description = ''
+  monkeypatch.setattr(quizzes.canvaslms.cli.utils, "edit_text",
+                      lambda text, suffix=".txt":
+                        text.replace("access_code: x1", "access_code:"))
+  monkeypatch.setattr("builtins.input", lambda prompt="": "a")
+
+  assert quizzes.edit_quiz_interactive(quiz, requester) == 'updated'
+
+  sent = dict(requester.request.call_args.kwargs['_kwargs'])
+  assert sent['quiz[access_code]'] == ''
+  assert not {'quiz[due_at]', 'quiz[time_limit]',
+              'quiz[hide_results]'} & set(sent)
+@
+
 The front-matter path must still reach Canvas in seconds, and it must reach it
 with the number Canvas started from.  This test walks the whole loop for a New
 Quiz: extraction into the editor buffer, conversion back, and the API
@@ -12792,7 +13019,8 @@ Updating a New Quiz uses the same nested parameter structure as creation.
 We reuse the [[build_new_quiz_api_params]] function to handle the conversion.
 
 <<functions>>=
-def update_new_quiz(course, assignment_id, requester, quiz_params):
+def update_new_quiz(course, assignment_id, requester, quiz_params,
+                    cleared=()):
   """Updates a New Quiz via the New Quizzes API
 
   Args:
@@ -12800,12 +13028,13 @@ def update_new_quiz(course, assignment_id, requester, quiz_params):
     assignment_id: The quiz/assignment ID
     requester: Canvas API requester
     quiz_params: Dictionary of parameters to update, may include nested quiz_settings
+    cleared: Paths of the nulls in quiz_settings to send as null
 
   Returns:
     True on success, False on failure
   """
   endpoint = f"courses/{course.id}/quizzes/{assignment_id}"
-  params = build_new_quiz_api_params(quiz_params)
+  params = build_new_quiz_api_params(quiz_params, cleared)
 
   try:
     response = new_quizzes_json_request(requester, 'PATCH', endpoint,
