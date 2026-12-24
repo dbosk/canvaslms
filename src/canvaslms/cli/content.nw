@@ -143,6 +143,7 @@ The [[parse_yaml_front_matter]] function extracts the YAML section from content
 and returns both the parsed attributes and the remaining content. If no front
 matter is present, it returns an empty dictionary and the original content
 unchanged.
+If there is front matter that it cannot read, it raises [[ValueError]].
 
 The delicate part is deciding where the front matter ends, and it is easy to
 get subtly wrong. The tempting reading of the format is \enquote{split the
@@ -189,6 +190,37 @@ else means the [[---]] lines we found are prose, such as a Markdown
 horizontal rule further down the document. This test is stricter than the
 [[content.strip().startswith('---')]] check it replaces, which also accepted
 a first line of, say, [[---title]] and then split in the middle of the text.
+A byte order mark, which some editors put first in a file, is not text either.
+
+What if the file opens as front matter but we cannot read it as such?
+This function once handed everything back as the body then, with a warning.
+The commands went on and published it, [[published: false]] and all, to the
+students from whom it should have been hidden.
+A forgotten second delimiter did the same without the warning.
+So front matter that we cannot read is an error, and nothing is written.
+
+We must then tell broken front matter from a body that begins with a
+horizontal rule, which Markdown also writes as \texttt{---}.
+What tells them apart is what follows: front matter is made of keys.
+\begin{description}
+\item[Two delimiters] If YAML reads the block between them as a mapping, it is
+  front matter.
+  If YAML reads it as something else, such as a sentence or a list, it is text
+  between two rules.
+  If YAML cannot read it, a line that begins with a key decides.
+\item[One delimiter] It is front matter that was never closed if the very next
+  line, comments aside, begins with a key.
+  A rule is usually followed by an empty line, and then it is a rule.
+\end{description}
+A paragraph such as \enquote{Note: bring a pen} directly below a rule is
+still taken for front matter, so the message says how to write the rule
+instead.
+<<content constants>>=
+FRONT_MATTER_KEY = re.compile(r"""^(["']?)[\w-]+\1[ \t]*:(?:\s|$)""",
+                              re.MULTILINE)
+FRONT_MATTER_COMMENTS = re.compile(r"(?:#.*\n)*")
+RULE_HINT = ("If the text is to begin with a horizontal rule, write the "
+             "rule as ***")
 <<yaml front matter functions>>=
 def parse_yaml_front_matter(content):
     """Parse YAML front matter from content.
@@ -201,19 +233,85 @@ def parse_yaml_front_matter(content):
 
     Returns:
         Tuple of (attributes dict, content string without front matter)
+
+    Raises:
+        ValueError: If the content opens with front matter that cannot be
+            read. The message begins with the line, as "line 3: ...".
     """
-    parts = FRONT_MATTER_DELIMITER.split(content, maxsplit=2)
-    if len(parts) < 3 or parts[0].strip():
+    content = content.removeprefix("\ufeff")
+    opening = FRONT_MATTER_DELIMITER.search(content)
+    if not opening or content[:opening.start()].strip():
+        return {}, content
+    first_line = content.count("\n", 0, opening.start()) + 1
+
+    closing = FRONT_MATTER_DELIMITER.search(content, opening.end())
+    if not closing:
+        start = FRONT_MATTER_COMMENTS.match(content, opening.end()).end()
+        if FRONT_MATTER_KEY.match(content, start):
+            raise ValueError(
+                f"line {first_line}: the front matter that begins here is "
+                f"never closed, a line with only --- must follow the last "
+                f"key. {RULE_HINT}")
         return {}, content
 
+    block = content[opening.end():closing.start()]
     try:
-        yaml_str = parts[1]
-        attributes = yaml.safe_load(yaml_str) or {}
-        message_content = parts[2].lstrip('\n')
-        return attributes, message_content
-    except yaml.YAMLError as e:
-        logger.warning(f"Failed to parse YAML front matter: {e}")
+        attributes = front_matter_attributes(block, first_line + 1)
+    except ValueError:
+        if FRONT_MATTER_KEY.search(block):
+            raise
+        attributes = None
+    if attributes is None:
         return {}, content
+    return attributes, content[closing.end():].lstrip('\n')
+@
+
+The block itself is read by YAML, in two steps.
+[[yaml.safe_load]] would do both at once, but the nodes in between know on
+which line each key is.
+We need that for two mistakes that YAML does not report itself.
+A key given twice is one: YAML takes the last, so a [[published: false]] is
+lost if a [[published: true]] follows further down.
+The other is a date that does not exist, such as 2026-02-30, which YAML
+recognises as a date and then fails to make one of.
+<<yaml front matter functions>>=
+def front_matter_attributes(block, first_line):
+    """Return the attributes in the YAML of `block`.
+
+    `first_line` is the line of the file on which `block` begins.
+    Returns None if `block` is YAML but not a mapping. Raises ValueError
+    naming the line if it is not YAML, gives a key twice or has a value
+    that cannot be read.
+    """
+    def problem(mark, message):
+        line = first_line + (mark.line if mark else 0)
+        return ValueError(f"line {line}: {message}. {RULE_HINT}")
+    try:
+        loader = yaml.SafeLoader(block)
+        node = loader.get_single_node()
+        if node is None:
+            return {}
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        seen = set()
+        for key, value in node.value:
+            name = str(key.value)
+            if name in seen:
+                raise problem(key.start_mark,
+                              f"the key '{name}' is given twice")
+            seen.add(name)
+            try:
+                loader.construct_object(value, deep=True)
+            except ValueError as e:
+                raise problem(value.start_mark,
+                              f"cannot read the value of '{name}': {e}")
+        return loader.construct_document(node)
+    except yaml.YAMLError as e:
+        raise problem(
+            getattr(e, "problem_mark", None),
+            f"the front matter is not valid YAML, "
+            f"{getattr(e, 'problem', None) or e} (a value with a colon in it "
+            f"needs quotes)") from e
 
 @
 
@@ -317,6 +415,31 @@ Body text"""
         attrs, result = content.parse_yaml_front_matter(original)
         assert attrs == {}
         assert result == original
+
+    @pytest.mark.parametrize("text, line", [
+        ("---\ntitle: Week 1: Intro\n---\nBody\n", 2),
+        ("---\ntitle: A\n\npublished: [\n---\nBody\n", 5),
+        ("---\npublished: false\ntitle: A\n\nBody\n", 1),
+        ("\n---\ntitle: A\nregex: b\nBody\n", 2),
+        ("---\npublished: true\npublished: false\n---\nBody\n", 3),
+        ("---\ntitle: A\ndue_at: 2026-02-30\n---\nBody\n", 3)])
+    def test_front_matter_that_cannot_be_read_is_an_error(self, text, line):
+        """Taking it for the body would publish it."""
+        with pytest.raises(ValueError, match=f"^line {line}: "):
+            content.parse_yaml_front_matter(text)
+
+    @pytest.mark.parametrize("text", [
+        "---\n\nText after a rule\n",
+        "---\n\nNote: bring your laptop\n",
+        "---\nText between rules\n---\n\nEnd\n",
+        "---\n**Obs!** Read: this\n---\n\nEnd\n",
+        "---\n- a\n- b\n\n---\n\nEnd\n"])
+    def test_a_body_may_begin_with_a_horizontal_rule(self, text):
+        assert content.parse_yaml_front_matter(text) == ({}, text)
+
+    def test_a_byte_order_mark_does_not_hide_the_front_matter(self):
+        assert content.parse_yaml_front_matter(
+            "\ufeff---\ntitle: A\n---\nBody") == ({"title": "A"}, "Body")
 
 
 class TestFormatYamlFrontMatter:
@@ -1406,6 +1529,7 @@ class TestRenderToHtml:
 The [[read_content_from_file]] function implements the file-to-Canvas
 direction. It reads a Markdown file with YAML front matter and returns the
 parsed attributes and content.
+Front matter that cannot be read is an error that names the file and the line.
 <<file input functions>>=
 def read_content_from_file(file_path):
     """Read content from a Markdown file with YAML front matter.
@@ -1426,9 +1550,21 @@ def read_content_from_file(file_path):
     with open(file_path, 'r', encoding='utf-8') as f:
         file_content = f.read()
 
-    attributes, markdown_content = parse_yaml_front_matter(file_content)
-    return attributes, markdown_content
+    try:
+        return parse_yaml_front_matter(file_content)
+    except ValueError as e:
+        raise ValueError(f"{file_path}, {e}") from e
 
+@
+
+Let's verify that the error for a file that cannot be read says where to look.
+<<test file input functions>>=
+def test_unreadable_front_matter_names_file_and_line(tmp_path):
+    file = tmp_path / "page.md"
+    file.write_text("---\npublished: false\ntitle: Week 1: Intro\n---\nBody\n")
+    with pytest.raises(ValueError) as error:
+        content.read_content_from_file(file)
+    assert str(error.value).startswith(f"{file}, line 3: ")
 @
 
 \subsection{The file option}
@@ -1985,6 +2121,13 @@ example, in the edit-again loop of [[interactive_confirm_and_edit]]), we pass
 [[content_is_markdown=True]] to skip the HTML-to-Markdown conversion---since
 the content is already in the target format. Without this, pypandoc would
 parse the Markdown as HTML and produce garbled output.
+
+What the user saved may have front matter that we cannot read.
+It must not be taken for the text, for the reason given with
+[[parse_yaml_front_matter]], and it must not be thrown away either, since the
+user may have written a page or more below it.
+So we say what is wrong and offer to open the editor again, on exactly what
+was saved.
 <<editor functions>>=
 def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
                             extra_attributes=None, html_mode=False,
@@ -2036,18 +2179,45 @@ def get_content_from_editor(schema, initial_attributes=None, content_attr=None,
     template_content = format_yaml_front_matter(template_attrs, body_content)
 
     file_suffix = '.html' if html_mode else '.md'
-    try:
-        file_content = canvaslms.cli.utils.edit_text(template_content,
-                                                     suffix=file_suffix)
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Editor exited with error code {e.returncode}")
-        return None
-    except OSError as e:
-        logger.error(f"Error opening editor: {e}")
-        return None
+    text = template_content
+    while True:
+        try:
+            text = canvaslms.cli.utils.edit_text(text, suffix=file_suffix)
+        except subprocess.CalledProcessError as e:
+            logger.error(f"Editor exited with error code {e.returncode}")
+            return None
+        except OSError as e:
+            logger.error(f"Error opening editor: {e}")
+            return None
 
-    attributes, content = parse_yaml_front_matter(file_content)
-    return attributes, content.strip()
+        try:
+            attributes, content = parse_yaml_front_matter(text)
+            return attributes, content.strip()
+        except ValueError as e:
+            problems = [str(e)]
+        if not wants_to_edit_again(problems):
+            return None
+
+def wants_to_edit_again(problems):
+    """Show what is wrong with a saved text; return whether to correct it."""
+    print("\nThis cannot be used as it is:", file=sys.stderr)
+    for problem in problems:
+        print(f"  {problem}", file=sys.stderr)
+    print("Options:", file=sys.stderr)
+    print("  [e] Edit again, nothing is lost", file=sys.stderr)
+    print("  [d] Discard and cancel", file=sys.stderr)
+    while True:
+        try:
+            choice = input("Your choice (e/d): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.", file=sys.stderr)
+            return False
+        if choice in ('e', 'edit'):
+            return True
+        if choice in ('d', 'discard', 'cancel'):
+            return False
+        print(f"Invalid choice '{choice}'. Please enter 'e' or 'd'.",
+              file=sys.stderr)
 @
 
 Let us verify that an editor setting with arguments now works (issue~\#496),
@@ -2066,6 +2236,44 @@ def test_editor_setting_with_arguments(monkeypatch):
 
     assert attributes["title"] == "Final"
     assert body == "Text"
+@
+
+Let us also verify that front matter that cannot be read costs the user
+nothing: the editor opens again on the very text that was saved.
+Only the editor and the prompt are replaced.
+<<test editor functions>>=
+PLAIN_SCHEMA = {"title": {"default": "", "required": True,
+                          "canvas_attr": "title", "description": "Title"}}
+
+def edited(monkeypatch, texts, answers, **options):
+    """Save `texts` in turn; return the result and what the editor showed."""
+    shown, texts, answers = [], iter(texts), iter(answers)
+    def editor(text, suffix=".txt"):
+        shown.append(text)
+        return next(texts)
+    monkeypatch.setattr(canvaslms.cli.utils, "edit_text", editor)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    return content.get_content_from_editor(PLAIN_SCHEMA, **options), shown
+
+def test_unreadable_front_matter_can_be_edited_again(monkeypatch, capsys):
+    broken = "---\ntitle: Week 1: Intro\n---\nA long text\n"
+    result, shown = edited(
+        monkeypatch, [broken, broken.replace("1: I", "1 I")], ["x", "e"])
+
+    assert shown[1] == broken
+    assert result == ({"title": "Week 1 Intro"}, "A long text")
+    assert "line 2: " in capsys.readouterr().err
+
+@pytest.mark.parametrize("answer", ["d", EOFError, KeyboardInterrupt])
+def test_unreadable_front_matter_can_be_discarded(monkeypatch, answer):
+    def reply(prompt=""):
+        if isinstance(answer, str):
+            return answer
+        raise answer
+    monkeypatch.setattr(canvaslms.cli.utils, "edit_text",
+                        lambda text, suffix="": "---\ntitle: a: b\n---\n")
+    monkeypatch.setattr("builtins.input", reply)
+    assert content.get_content_from_editor(PLAIN_SCHEMA) is None
 @
 
 
