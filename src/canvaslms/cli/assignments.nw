@@ -26,17 +26,19 @@ We outline the module:
 <<[[assignments.py]]>>=
 import argparse
 import canvasapi
+import canvasapi.assignment
 from canvasapi.exceptions import CanvasException
 import canvaslms.cli
 import canvaslms.cli.content
 import canvaslms.cli.courses as courses
 import canvaslms.cli.links
 import canvaslms.cli.modules as modules
-from canvaslms.hacks.canvasapi import refresh_after_miss
+from canvaslms.hacks.canvasapi import refresh_after_miss, retry_after_miss
 import canvaslms.cli.rubrics as rubrics
 import canvaslms.cli.submissions as submissions
 import canvaslms.cli.utils
 import canvaslms.hacks.canvasapi
+import copy
 import csv
 from datetime import datetime
 import json
@@ -683,7 +685,7 @@ def add_html_option(parser):
   """Adds the --html output option to argparse parser"""
   parser.add_argument("--html",
     action="store_true",
-    help="Output raw HTML instead of converting to Markdown")
+    help=canvaslms.cli.content.KEEP_HTML_HELP)
 @
 
 Note that [[assignments edit]] also has a [[--html]] flag, but it is a different
@@ -698,6 +700,8 @@ view_parser = assignments_subp.add_parser("view",
     description="Views detailed information about assignments. "
       "When piped (not a TTY), outputs YAML front matter with a 'regex' field "
       "for stable identification, followed by the description as Markdown. "
+      "The file leaves out what is only set in the web interface: "
+      f"{', '.join(ASSIGNMENT_WEB_SETTINGS)}. "
       "Use --html to preserve HTML instead of converting to Markdown.")
 view_parser.set_defaults(func=assignments_view_command)
 add_assignment_option(view_parser)
@@ -763,6 +767,10 @@ edit_parser = assignments_subp.add_parser("edit",
       "is worth the highest of them. rubric_settings has the rubric's title, "
       "free_form_criterion_comments, hide_score_total and hide_points, and "
       "use_rubric_for_grading lets the rubric set the grade. "
+      "A file does not have all settings for how students submit and review "
+      "each other. Missing are: "
+      f"{', '.join(ASSIGNMENT_WEB_SETTINGS)}. Editing leaves them as they "
+      "are, but after --create you must set them in the web interface. "
       "Use --html to read/edit HTML directly without Markdown conversion.")
 edit_parser.set_defaults(func=assignments_edit_command)
 add_assignment_option(edit_parser, ungraded=False, required=True)
@@ -885,12 +893,24 @@ def assignments_list_command(config, canvas, args):
 We then simply get the filtered list from the processing of the assignment 
 options, stored in [[assignment_list]] above.
 Then we will print the most useful attributes.
+
+The dates are those of the whole class (\cref{sec:base-dates}).
+Canvas gives us those of an override instead, and a list that shows one
+student's deadline as everyone's would be wrong.
+The help says so, and that some students may have other dates; a warning would
+come on every run in a course where a student has a longer deadline.
+It costs one request for each assignment with overrides, and none for the
+others.
 <<assignments help on output format>>=
 "Output, CSV-format: "
 "<course> <assignment group> <assignment name> "
-"<due date> <unlock at> <lock at>"
+"<due date> <unlock at> <lock at>. "
+"The dates are those of the whole class. Students, sections or groups that "
+"have been given other dates are not shown; if only they have dates, the "
+"dates are empty."
 <<write assignments by assignment group to output>>=
 for assignment in assignment_list:
+  assignment = with_base_dates_or_stop(assignment, warn=False)
   # Get assignment group name safely
   if hasattr(assignment, 'assignment_group') and assignment.assignment_group:
     group_name = assignment.assignment_group.name
@@ -1054,6 +1074,13 @@ The export goes the other way: from the [[assignment_group_id]] of an
 assignment or quiz to the spec a file carries.
 An ID that names no group of the course (a group deleted since) gives no spec
 rather than an error, because a view should still show the rest of the item.
+It gives a warning too, or else the file would seem to say that the item has
+no group.
+Pushing such a file leaves the group as it is
+(\cref{sec:assignment-attributes-to-params}), which the warning says, so that
+the user knows what the [[null]] means.
+Before we say that the course lacks a group we look at Canvas once more, as
+above.
 We compare the IDs as strings, because the two APIs disagree on their type:
 the Assignments and Classic Quizzes APIs give [[assignment_group_id]] as a
 number, but the New Quizzes API gives it as a string ([["37658"]]), and a
@@ -1071,14 +1098,29 @@ def named_item_spec(items, item_id, name_attr='name'):
       return '^' + re.escape(getattr(item, name_attr, None) or '') + '$'
   return None
 
+def warn_unlisted(course, key, item_type, item_id):
+  """Warn that `key` of a file is null, although Canvas has `item_id`."""
+  canvaslms.cli.content.warn_once(
+      f"{key}: {course.course_code} does not list the {item_type} with ID "
+      f"{item_id}, so the file says null. Pushing the file leaves the "
+      f"{item_type} as it is")
+
 def assignment_group_spec(course, group_id):
   """Return an anchored regex naming assignment group `group_id`.
 
-  Returns None when `group_id` is None or names no group of `course`.
+  Returns None when `group_id` is None and, after a warning, when it names
+  no group of `course`.
   """
   if group_id is None:
     return None
-  return named_item_spec(course.get_assignment_groups(), group_id)
+  def found():
+    spec = named_item_spec(course.get_assignment_groups(), group_id)
+    return [] if spec is None else [spec]
+  for spec in retry_after_miss(found, [(course, "assignment_group")],
+                               pattern=str(group_id)):
+    return spec
+  warn_unlisted(course, 'assignment_group', 'assignment group', group_id)
+  return None
 @
 
 Let's verify both directions on real [[AssignmentGroup]] objects.
@@ -1134,10 +1176,14 @@ class TestAssignmentGroupSpec:
     course = course_with_groups((31, "Labs"), (32, "Surveys"))
     assert assignment_group_spec(course, "32") == "^Surveys$"
 
-  def test_unknown_group_has_no_spec(self):
+  def test_unknown_group_has_no_spec_but_a_warning(self, caplog):
     course = course_with_groups((31, "Labs"))
-    assert assignment_group_spec(course, 99) is None
+    course.course_code = "CODE"
     assert assignment_group_spec(course, None) is None
+    assert caplog.records == []
+    assert assignment_group_spec(course, 99) is None
+    (record,) = caplog.records
+    assert "99" in record.getMessage() and "CODE" in record.getMessage()
 @
 
 The stand-in course above has no cache, so let's verify the refresh with a
@@ -1197,6 +1243,14 @@ def test_only_no_match_makes_the_file_lookup_ask_canvas(spec, message):
   with pytest.raises(ValueError, match=message):
     resolve_assignment_group(course, spec)
   assert listing.call_count == 0
+
+@responses.activate
+def test_an_export_names_a_group_canvas_has_got_since(caplog):
+  course, listing = course_with_a_group_since()
+
+  assert assignment_group_spec(course, 32) == "^Exams$"
+  assert listing.call_count == 1
+  assert caplog.records == []
 
 @responses.activate
 def test_a_failed_refresh_leaves_the_answer_of_the_cache(caplog):
@@ -1371,6 +1425,8 @@ halfway through a list of files.
 An export warns and writes no spec, so that a view or a quiz export still
 shows the rest of the item; pushing that file back then leaves the scheme
 alone.
+It does the same for a scheme that the course does not list, which the
+assignment can still use.
 <<functions>>=
 def course_grading_standards(course):
   """Return the grading standards of `course` as a list.
@@ -1399,8 +1455,8 @@ def resolve_grading_standard(course, spec, current=None):
 def grading_standard_spec(course, standard_id):
   """Return an anchored regex naming grading standard `standard_id`.
 
-  Returns None when `standard_id` is None or names no standard of `course`,
-  and, after a warning, when the standards cannot be listed.
+  Returns None when `standard_id` is None and, after a warning, when it names
+  no standard of `course` or the standards cannot be listed.
   """
   if standard_id is None:
     return None
@@ -1409,7 +1465,10 @@ def grading_standard_spec(course, standard_id):
   except ValueError as e:
     canvaslms.cli.warn(str(e))
     return None
-  return named_item_spec(standards, standard_id, name_attr='title')
+  spec = named_item_spec(standards, standard_id, name_attr='title')
+  if spec is None:
+    warn_unlisted(course, 'grading_standard', 'grading standard', standard_id)
+  return spec
 @
 
 Let's verify both directions on real [[GradingStandard]] objects, through a
@@ -1456,12 +1515,18 @@ class TestGradingStandardSpec:
     assert spec == r"^P/F/Fx\ \(lab\)$"
     assert resolve_grading_standard(course, spec) == 101
 
-  def test_no_standard_has_no_spec_and_costs_no_request(self):
+  def test_no_standard_has_no_spec_and_costs_no_request(self, caplog):
     course = course_with_standards((101, "P/F"))
-    assert grading_standard_spec(course, 99) is None
-    course.get_grading_standards.reset_mock()
     assert grading_standard_spec(course, None) is None
     course.get_grading_standards.assert_not_called()
+    assert caplog.records == []
+
+  def test_an_unlisted_standard_has_no_spec_but_a_warning(self, caplog):
+    course = course_with_standards((101, "P/F"))
+    course.course_code = "CODE"
+    assert grading_standard_spec(course, 99) is None
+    (record,) = caplog.records
+    assert "99" in record.getMessage() and "CODE" in record.getMessage()
 
   def test_refused_listing_fails_a_write_and_warns_an_export(self, caplog):
     from canvasapi.exceptions import Unauthorized
@@ -1471,6 +1536,162 @@ class TestGradingStandardSpec:
       resolve_grading_standard(course, "^P/F$")
     assert grading_standard_spec(course, 101) is None
     assert "cannot list" in caplog.text
+@
+
+
+\section{The dates of the whole class}
+\label{sec:base-dates}
+
+A teacher can give one student, group or section other dates, with an
+\emph{override}.
+Canvas then does something unexpected: when a teacher asks for the assignment,
+the fields [[due_at]], [[unlock_at]] and [[lock_at]] have the dates of the
+override, not those of the class (sandbox, December 2026).
+Writing the same fields sets the dates of the class.
+So one student with a longer deadline was enough for an unchanged round trip,
+[[assignments view]] and then [[assignments edit -f]], to move the deadline of
+everyone.
+
+With [[override_assignment_dates]] set to false, Canvas answers with the dates
+of the class.
+We could always ask that way, but the listing of the assignments is cached and
+shared by all commands, and arguments like this one bypass the cache
+(\cref{sec:refresh-on-miss}).
+Canvas marks the few assignments that are concerned with [[has_overrides]], so
+we ask again only for them.
+
+Whatever writes the dates to a file, shows them for editing or computes a new
+date from the old one must use [[base_dates]].
+It takes an ID too, for a quiz, which only knows the ID of its assignment.
+<<functions>>=
+def base_dates(course, assignment):
+  """Return the dates that `assignment` has for the whole class.
+
+  Args:
+    course: The course of the assignment
+    assignment: An Assignment object or the ID of one
+
+  Returns:
+    Dict with due_at, unlock_at and lock_at, as Canvas gives them
+
+  Raises:
+    canvasapi.exceptions.CanvasException: If Canvas does not answer
+  """
+  if not isinstance(assignment, canvasapi.assignment.Assignment):
+    assignment = canvaslms.cli.utils.ensure_assignment_attrs(
+        course.get_assignment(assignment))
+  if assignment.has_overrides:
+    assignment = canvaslms.cli.utils.ensure_assignment_attrs(
+        course.get_assignment(assignment.id, override_assignment_dates=False))
+  return {field: getattr(assignment, field)
+          for field in ASSIGNMENT_DATE_ATTRIBUTES}
+
+def with_base_dates(assignment, warn=True):
+  """Return `assignment` with the dates of the whole class.
+
+  Warns if it has overrides, since they are not shown, unless `warn` is
+  false. The object given may be the cached one, so it is not changed: the
+  result is then a copy.
+  """
+  if not assignment.has_overrides:
+    return assignment
+  dates = base_dates(assignment.course, assignment)
+  if warn:
+    canvaslms.cli.content.warn_once(
+        f"'{assignment.name}' in {assignment.course.course_code} has other "
+        f"dates for some students or sections. Only the dates of the whole "
+        f"class are shown here, the others are in the web interface: "
+        f"{assignment.html_url}")
+  assignment = copy.copy(assignment)
+  for field, value in dates.items():
+    setattr(assignment, field, value)
+  return assignment
+@
+
+A command that only shows assignments stops if Canvas does not answer.
+The dates we do have are those of an override, and printing them would be the
+mistake that we are here to avoid.
+<<functions>>=
+def with_base_dates_or_stop(assignment, warn=True):
+  """Like with_base_dates, but end the command if Canvas does not answer."""
+  try:
+    return with_base_dates(assignment, warn)
+  except CanvasException as e:
+    canvaslms.cli.err(1, f"Cannot get the dates of '{assignment.name}': {e}")
+@
+
+Let's verify that the cached object keeps what Canvas said, that an
+assignment without overrides costs no request, and that an ID does as well as
+the object.
+An override is for some students, for a section or for a group.
+The difference is in its other fields, which we don't look at, so the dates of
+the class must come out the same for all three.
+<<test functions>>=
+CLASS_DATES = {"unlock_at": "2026-12-01T07:00:00Z",
+               "due_at": "2026-12-10T22:59:00Z",
+               "lock_at": "2026-12-20T22:59:00Z"}
+
+STUDENT, SECTION, GROUP = ({"student_ids": [1]}, {"course_section_id": 7},
+                           {"group_id": 8})
+
+def lab_with_override(server, whom=STUDENT):
+  """Add an assignment that `whom` may hand in later; return its ID."""
+  category = {"group_category_id": 9} if whom is GROUP else {}
+  number = server.add_assignment("Lab", published=True, **CLASS_DATES,
+                                 **category)
+  server.overrides[number] = {**whom, "due_at": "2027-01-15T22:59:00Z",
+                              "lock_at": None}
+  return number
+
+@pytest.mark.parametrize("whom", [STUDENT, SECTION, GROUP])
+def test_the_dates_of_the_class_are_not_those_of_an_override(
+    rubric_server, caplog, whom):
+  number = lab_with_override(rubric_server, whom)
+  course = rubric_server.course
+  (listed,) = list_assignments([course])
+  assert listed.due_at == "2027-01-15T22:59:00Z"
+  for assignment in (listed, number):
+    assert base_dates(course, assignment) == CLASS_DATES
+  shown = with_base_dates(listed)
+  assert {field: getattr(shown, field) for field in CLASS_DATES} == CLASS_DATES
+  assert listed.due_at == "2027-01-15T22:59:00Z"
+  assert "other dates for some students" in caplog.text
+
+def test_an_assignment_without_overrides_is_not_fetched_again(
+    rubric_server, caplog):
+  rubric_server.add_assignment("Lab", **CLASS_DATES)
+  (listed,) = list_assignments([rubric_server.course])
+  rubric_server.assignments.clear()
+  assert base_dates(rubric_server.course, listed) == CLASS_DATES
+  assert with_base_dates(listed) is listed
+  assert caplog.records == []
+
+def test_the_list_has_the_dates_of_the_class(rubric_server, capsys, caplog):
+  rubric_server.add_assignment("Exam", due_at="2026-12-15T22:59:00Z")
+  number = lab_with_override(rubric_server)
+  with patch.object(rubric_server.course, "get_assignment",
+                    wraps=rubric_server.course.get_assignment) as fetched:
+    rows = [line.split("\t") for line in exported(
+        rubric_server, capsys, command="list").splitlines()]
+  shown = {row[2]: row[3:] for row in rows}
+  local = canvaslms.cli.utils.format_local_time
+  assert shown == {
+      "Exam": [local("2026-12-15T22:59:00Z"), local(None), local(None)],
+      "Lab": [local(CLASS_DATES[field])
+              for field in ("due_at", "unlock_at", "lock_at")]}
+  assert [call.args[0] for call in fetched.call_args_list] == [number]
+  assert caplog.records == []
+
+def test_the_list_never_has_the_dates_of_an_override(rubric_server, capsys,
+                                                     caplog):
+  lab_with_override(rubric_server)
+  with patch.object(rubric_server.course, "get_assignment",
+                    side_effect=CanvasException("Unavailable")), \
+       pytest.raises(SystemExit) as exit_info:
+    exported(rubric_server, capsys, command="list")
+  assert exit_info.value.code == 1
+  assert "Cannot get the dates of 'Lab'" in caplog.text
+  assert "Lab" not in capsys.readouterr().out
 @
 
 
@@ -1490,7 +1711,9 @@ def assignments_view_command(config, canvas, args):
   console = rich.console.Console()
 
   assignment_list = process_assignment_option(canvas, args)
+  canvaslms.cli.content.warn_several_items(assignment_list, "assignments")
   for assignment in assignment_list:
+    <<show the dates of the whole class>>
     if sys.stdout.isatty():
       if args.html:
         <<output assignment html in tty>>
@@ -1509,6 +1732,13 @@ def assignments_view_command(config, canvas, args):
         <<output assignment in editable format>>
 @ Note that we use the theme [[manni]] for the code, as this works in both dark
 and light terminals.
+
+All these forms show the dates of the whole class (\cref{sec:base-dates}).
+If Canvas doesn't give us those, we stop: a file with other dates would change
+the deadline when it is pushed.
+<<show the dates of the whole class>>=
+assignment = with_base_dates_or_stop(assignment)
+@
 
 \subsection{Check if we should use styles}
 
@@ -1536,6 +1766,8 @@ When output is piped (not a TTY), we output the assignment in an editable
 format: YAML front matter with attributes followed by the description
 converted to Markdown. This format can be saved to a file, edited, and
 pushed back to Canvas using [[assignments edit -f]].
+That only takes a file with one assignment, so we warn when several are
+written.
 
 The front matter includes a [[modules]] field listing which modules currently
 contain this assignment, each as a mapping with an anchored regex and the
@@ -1627,8 +1859,11 @@ Let's verify that both editable outputs carry the spec, by running
 Module membership is patched to none, as scenery; captured output is not a
 terminal, so the command takes the editable path.
 <<test functions>>=
-def view_output(capsys, assignment_json, html):
-  """Run `assignments view` on one assignment; return what it prints."""
+def view_output(capsys, assignment_json, html, copies=1):
+  """Run `assignments view` on one assignment; return what it prints.
+
+  With `copies`, -a matches that many assignments, all alike.
+  """
   requester = MagicMock()
   course = Course(requester, {"id": 1, "course_code": "CODE"})
   course.get_assignment_groups = lambda: [
@@ -1647,11 +1882,17 @@ def view_output(capsys, assignment_json, html):
   args = parser.parse_args(["assignments", "view", "-c", "CODE"]
                            + (["--html"] if html else []))
   with patch("canvaslms.cli.assignments.process_assignment_option",
-             return_value=[assignment]), \
+             return_value=[assignment] * copies), \
        patch("canvaslms.cli.assignments.modules.export_module_specs",
              return_value=[]):
     assignments_view_command({}, MagicMock(), args)
   return capsys.readouterr().out
+
+@pytest.mark.parametrize("html", [False, True])
+def test_viewing_several_assignments_to_a_file_warns(capsys, caplog, html):
+  out = view_output(capsys, {}, html, copies=2)
+  assert out.count("name: Survey") == 2
+  assert "one item" in caplog.text
 
 @pytest.mark.parametrize("html", [False, True])
 def test_view_exports_the_assignment_group(capsys, html):
@@ -2145,8 +2386,8 @@ assignment_data = {}
 <<parse lock date argument>>
 
 if not assignment_data:
-  logger.error("No date options provided. Use --due-at, --unlock-at, or --lock-at.")
-  return
+  canvaslms.cli.err(1, "No date options provided. "
+                       "Use --due-at, --unlock-at, or --lock-at.")
 
 # Wrap the assignment data in the structure Canvas expects
 updates = {"assignment": assignment_data}
@@ -2163,27 +2404,26 @@ many human-readable formats the rest of the tool accepts and, in addition,
 understands a request to clear the date. That second job turns out to be
 subtler than it looks, so it gets its own discussion in
 \cref{clearing-a-date}.
+A date that cannot be read ends the command with an error, before any
+assignment has been changed.
 <<parse due date argument>>=
 if args.due_at is not None:
   try:
     assignment_data['due_at'] = canvaslms.cli.utils.parse_date(args.due_at)
   except ValueError as e:
-    logger.error(f"Error parsing due date: {e}")
-    return
+    canvaslms.cli.err(1, f"Error parsing due date: {e}")
 <<parse unlock date argument>>=
 if args.unlock_at is not None:
   try:
     assignment_data['unlock_at'] = canvaslms.cli.utils.parse_date(args.unlock_at)
   except ValueError as e:
-    logger.error(f"Error parsing unlock date: {e}")
-    return
+    canvaslms.cli.err(1, f"Error parsing unlock date: {e}")
 <<parse lock date argument>>=
 if args.lock_at is not None:
   try:
     assignment_data['lock_at'] = canvaslms.cli.utils.parse_date(args.lock_at)
   except ValueError as e:
-    logger.error(f"Error parsing lock date: {e}")
-    return
+    canvaslms.cli.err(1, f"Error parsing lock date: {e}")
 @
 
 \subsection{Clearing a date}%
@@ -2239,7 +2479,12 @@ This subcommand once declared a [[-v]]/[[--verbose]] of its own alongside the
 date options above, which no code ever read; all it accomplished was to
 overwrite the global count with its own [[False]] default and thereby suppress
 the very messages it was named after (\cref{sec:global-options-are-global}).
+
+An assignment that Canvas refuses to update doesn't stop the others.
+A script must be able to tell that some dates were not set, so the command
+then fails when it is done.
 <<update assignment dates>>=
+failed_count = 0
 for assignment in assignment_list:
   logger.info(f"Updating assignment '{assignment.name}' (ID: {assignment.id})")
   for field, value in assignment_data.items():
@@ -2254,6 +2499,9 @@ for assignment in assignment_list:
     logger.info(f"Updated dates for assignment '{assignment.name}'")
   except Exception as e:
     logger.error(f"Error updating assignment '{assignment.name}' (ID: {assignment.id}): {e}")
+    failed_count += 1
+if failed_count > 0:
+  canvaslms.cli.err(1, f"{failed_count} assignment(s) could not be updated")
 @
 
 \subsection{Updating the cache after editing}
@@ -2363,9 +2611,35 @@ This mode is script-friendly and does not require user interaction.
 <<update assignment with new content>>
 @
 
-We read the file using the content module's infrastructure, then validate the
-attributes against the assignment schema. The body content may be Markdown
-(default) or HTML (when [[--html]] is specified).
+We read the file using the content module's infrastructure, then check what
+its front matter says. The body content may be Markdown (default) or HTML (when
+[[--html]] is specified).
+
+The interactive path has to refuse the same mistakes as this one, so the
+check is a function.
+Some fields of the Assignments API are left out of the schema on purpose
+(\cref{sec:content-schemas}).
+A file that has them all the same is told that they do nothing, and the help
+of [[view]] and [[edit]] names them.
+<<constants>>=
+ASSIGNMENT_WEB_SETTINGS = ('submission_types', 'allowed_extensions',
+                           'group_category_id',
+                           'grade_group_students_individually',
+                           'anonymous_grading', 'peer_review_count',
+                           'peer_reviews_assign_at',
+                           'intra_group_peer_reviews',
+                           'anonymous_peer_reviews')
+<<functions>>=
+def assignment_errors(attributes):
+  """Return what is wrong with the front matter of an assignment.
+
+  The modules and the rubric have checks of their own.
+  """
+  return canvaslms.cli.content.attribute_errors(
+      attributes, canvaslms.cli.content.ASSIGNMENT_SCHEMA, 'description',
+      'assignments.html', extra_keys=('modules',),
+      not_written=ASSIGNMENT_WEB_SETTINGS)
+@
 
 The [[modules]] list is not part of the schema, so we validate it separately
 with [[validate_module_specs]] (\cref{sec:module-positions}) and fold its
@@ -2383,8 +2657,7 @@ except FileNotFoundError:
 except Exception as e:
   canvaslms.cli.err(1, f"Error reading file: {e}")
 
-errors = canvaslms.cli.content.validate_attributes(
-    attributes, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
+errors = assignment_errors(attributes)
 if 'modules' in attributes:
   errors += modules.validate_module_specs(attributes['modules'])
 errors += rubrics.validate_rubric(attributes)
@@ -2392,6 +2665,105 @@ if errors:
   for error in errors:
     logger.error(f"Validation error: {error}")
   canvaslms.cli.err(1, "File validation failed")
+@
+
+Let's verify that neither a file nor the editor can get a mistake past the
+check, and that a field we do not write is only a warning.
+The helper that edits a file is defined in
+\cref{sec:assignment-attributes-to-params}, and the server that plays Canvas
+for the editor is that of \cref{sec:rubric-server}.
+<<test functions>>=
+@pytest.mark.parametrize("mistake", [
+    "publishd: false", "due_date: 2026-12-01", "due_at: next Fridy",
+    "grading_standard_id: 77", "description: Text"])
+def test_a_file_with_a_mistake_writes_nothing(tmp_path, caplog, mistake):
+  with patch("canvasapi.assignment.Assignment.edit") as edit, \
+       pytest.raises(SystemExit) as exit_info:
+    edit_assignment_from_file(tmp_path, f"name: Lab\n{mistake}\n")
+  assert exit_info.value.code == 1
+  assert mistake.split(":")[0] in caplog.text
+  edit.assert_not_called()
+
+@pytest.mark.parametrize("key", [
+    "peer_review_count", "peer_reviews_assign_at",
+    "intra_group_peer_reviews", "anonymous_peer_reviews"])
+def test_a_peer_review_setting_is_no_misspelling(caplog, key):
+  assert assignment_errors({"name": "Lab", key: 2}) == []
+  assert f"'{key}'" in caplog.text
+
+def test_a_field_set_on_the_web_is_named_and_the_rest_written(
+    tmp_path, caplog):
+  sent = edit_assignment_from_file(
+      tmp_path, "name: Lab\nsubmission_types: [on_paper]\n"
+                "allowed_extensions: [pdf]\npoints_possible: 2\n")
+  assert "submission_types" in caplog.text
+  assert "allowed_extensions" in caplog.text
+  assert sent["assignment[points_possible]"] == 2
+  assert "assignment[submission_types]" not in sent
+
+def test_a_mistake_in_the_editor_can_be_corrected(rubric_server, user_who):
+  number = rubric_server.add_assignment("Lab")
+  wrong = "---\nname: Lab\npublishd: false\n---\nText\n"
+  right = "---\nname: Exam\npublished: false\n---\nText\n"
+  shown = user_who(saves=[wrong, right, wrong, right],
+                   answers=["y", "e", "e", "e", "a"])
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert shown[1] == wrong and shown[3] == wrong
+  assert rubric_server.assignments[number]["name"] == "Exam"
+
+def exported(server, capsys, *arguments, command="view"):
+  """Return what `assignments view`, or another command, writes to a file."""
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  args = parser.parse_args(["assignments", command, "-c", "SBX101",
+                            *arguments])
+  args.delimiter, args.no_link_translation = "\t", True
+  with patch("canvaslms.cli.assignments.courses.process_course_option",
+             return_value=[server.course]):
+    args.func({}, MagicMock(), args)
+  return capsys.readouterr().out
+
+def test_no_file_is_written_without_the_dates_of_the_class(rubric_server,
+                                                           capsys, caplog):
+  lab_with_override(rubric_server)
+  with patch.object(rubric_server.course, "get_assignment",
+                    side_effect=CanvasException("Unavailable")), \
+       pytest.raises(SystemExit) as exit_info:
+    exported(rubric_server, capsys)
+  assert exit_info.value.code == 1
+  assert "Cannot get the dates of 'Lab'" in caplog.text
+  assert capsys.readouterr().out == ""
+
+@pytest.mark.parametrize("html", [[], ["--html"]])
+@pytest.mark.parametrize("whom", [STUDENT, SECTION, GROUP])
+def test_a_round_trip_keeps_the_dates_of_the_class(rubric_server, tmp_path,
+                                                   capsys, html, whom):
+  number = lab_with_override(rubric_server, whom)
+  path = tmp_path / "lab.md"
+  path.write_text(exported(rubric_server, capsys, "-a", "^Lab$", *html))
+  run_edit(rubric_server, "-f", str(path), *html)
+  assert len(rubric_server.writes) == 1
+  lab = rubric_server.assignments[number]
+  assert {field: lab[field] for field in CLASS_DATES} == CLASS_DATES
+
+def test_an_unchanged_edit_keeps_the_dates_of_the_class(rubric_server,
+                                                        monkeypatch):
+  number = lab_with_override(rubric_server)
+  monkeypatch.setenv("EDITOR", "true")
+  answers = iter(["y", "a"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert len(rubric_server.writes) == 1
+  lab = rubric_server.assignments[number]
+  assert {field: lab[field] for field in CLASS_DATES} == CLASS_DATES
+
+@pytest.mark.parametrize("html", [False, True])
+def test_an_exported_assignment_has_no_mistake(capsys, caplog, html):
+  out = view_output(capsys, {"due_at": "2026-12-01T10:00:00Z",
+                             "published": True, "peer_reviews": False}, html)
+  attributes, _ = canvaslms.cli.content.parse_yaml_front_matter(out)
+  assert assignment_errors(attributes) == []
+  assert caplog.records == []
 @
 
 \subsection{Updating assignment with new content}
@@ -2450,11 +2822,8 @@ If Canvas cannot be asked, the command fails with that error and creates
 nothing.
 <<update or create assignment by regex>>=
 regex_pattern = attributes['regex']
-course_list = courses.process_course_option(canvas, args)
-if not course_list:
-  canvaslms.cli.err(1, "No courses found matching criteria")
-
-course = course_list[0]
+course = canvaslms.cli.content.one_course(
+    courses.process_course_option(canvas, args))
 
 try:
   assignment = canvaslms.cli.content.match_after_refresh(
@@ -2531,12 +2900,28 @@ try:
   <<add the new assignment to the assignment cache>>
   logger.info(f"Created assignment: {new_assignment.name} "
     f"(id: {new_assignment.id})")
+  <<say which settings Canvas chose>>
   write_planned_rubric(
       new_assignment, rubric_change,
       keep_points=attributes.get('points_possible') is not None)
   <<update new assignment module membership>>
 except Exception as e:
   canvaslms.cli.err(1, f"Error creating assignment: {e}")
+@
+
+The settings that a file does not have ([[ASSIGNMENT_WEB_SETTINGS]]) do no
+harm when we edit, since the assignment keeps its own.
+A new one gets what Canvas chooses, and the choice for the submission type is
+[[none]]: the students cannot hand anything in.
+A course built from exported files would look right and not work, so we say
+what was chosen and where to change it.
+<<say which settings Canvas chose>>=
+chosen = ", ".join(getattr(new_assignment, 'submission_types', None) or [])
+canvaslms.cli.warn(
+    f"Canvas gave the new assignment '{new_assignment.name}' "
+    f"submission_types: {chosen or 'none'}. That and "
+    f"{', '.join(ASSIGNMENT_WEB_SETTINGS[1:])} are not in the file, set them "
+    f"in the web interface: {getattr(new_assignment, 'html_url', '')}")
 @
 
 The course's assignment listing is cached across runs, and once it has
@@ -2704,17 +3089,16 @@ When no [[regex]] is specified in the YAML but a [[name]] is present, we use
 [[match_item_by_name]] from the content module for exact name matching. This
 avoids the catastrophic scenario where the default [[-a '.*']] pattern matches
 all assignments and overwrites them all with the file content.
+For the same reason [[-c]] must match only one course
+(\cref{sec:one-course}).
 
 If exactly one assignment matches, we update it. If none match and [[--create]]
 is specified, we create a new assignment. If multiple assignments share the same
 name, the exception tells the user to add a [[regex]] field to disambiguate.
 <<update or create assignment by name>>=
 name = attributes['name']
-course_list = courses.process_course_option(canvas, args)
-if not course_list:
-  canvaslms.cli.err(1, "No courses found matching criteria")
-
-course = course_list[0]
+course = canvaslms.cli.content.one_course(
+    courses.process_course_option(canvas, args))
 
 try:
   assignment = canvaslms.cli.content.match_after_refresh(
@@ -2913,12 +3297,11 @@ def test_creating_leaves_empty_dates_out():
 def test_empty_points_possible_is_left_out():
   assert assignment_attributes_to_params({'points_possible': None}) == {}
 
-def test_empty_grading_standard_leaves_the_scheme_alone():
+@pytest.mark.parametrize("key", ["grading_standard", "assignment_group"])
+@pytest.mark.parametrize("empty", ["", None])
+def test_an_empty_scheme_or_group_leaves_it_alone(key, empty):
   course = course_with_standards((101, "P/F"))
-  assert assignment_attributes_to_params(
-      {'grading_standard': ''}, course) == {}
-  assert assignment_attributes_to_params(
-      {'grading_standard': None}, course) == {}
+  assert assignment_attributes_to_params({key: empty}, course) == {}
 
 def test_grading_settings_are_sent_as_the_api_names_them():
   params = assignment_attributes_to_params(
@@ -3092,15 +3475,32 @@ rubric:
 Body
 """
 
-def run_edit(server, *arguments):
-  """Run `assignments edit` with `arguments` on the server's course."""
+def run_edit(server, *arguments, courses=None):
+  """Run `assignments edit` with `arguments` on the server's course.
+
+  Or on `courses`, if given.
+  """
   parser = argparse.ArgumentParser()
   add_command(parser.add_subparsers())
   args = parser.parse_args(["assignments", "edit", "-c", "SBX101",
                             "--no-link-translation", *arguments])
   with patch("canvaslms.cli.assignments.courses.process_course_option",
-             return_value=[server.course]):
+             return_value=courses or [server.course]):
     assignments_edit_command({}, MagicMock(), args)
+
+@pytest.mark.parametrize("create", [[], ["--create"]])
+@pytest.mark.parametrize("name", ["name: Lab", "name: L\nregex: ^Lab$"])
+def test_a_file_is_for_one_course(rubric_server, tmp_path, caplog, create,
+                                  name):
+  rubric_server.add_assignment("Lab")
+  path = tmp_path / "lab.md"
+  path.write_text(f"---\n{name}\n---\nBody\n")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(rubric_server, "-f", str(path), *create,
+             courses=[rubric_server.course] * 2)
+  assert exit_info.value.code == 1
+  assert "for one course" in caplog.text
+  assert rubric_server.writes == []
 
 def works(rating="Pass"):
   """Return the criteria of LAB_FILE as a rubric has them."""
@@ -3117,6 +3517,30 @@ def test_edit_creates_the_rubric_with_the_assignment(rubric_server,
   assert rubric_server.rubric_of(number)["data"][0]["description"] == "Works"
   assert rubric_server.association_of(number)["use_for_grading"]
   assert lab["points_possible"] == 0.5
+
+def test_creating_says_which_settings_canvas_chose(rubric_server, tmp_path,
+                                                   caplog):
+  path = tmp_path / "lab.md"
+  path.write_text("---\nname: Lab\n---\n\nBody\n")
+  run_edit(rubric_server, "-f", str(path), "--create")
+  (record,) = caplog.records
+  shown = record.getMessage()
+  assert "submission_types: none" in shown and "allowed_extensions" in shown
+  (lab,) = rubric_server.assignments.values()
+  assert lab["html_url"] in shown
+
+  caplog.clear()
+  run_edit(rubric_server, "-f", str(path), "--create")
+  assert caplog.records == []
+
+@pytest.mark.parametrize("command", ["view", "edit"])
+def test_the_help_names_the_settings_that_a_file_lacks(capsys, command):
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  with pytest.raises(SystemExit):
+    parser.parse_args(["assignments", command, "--help"])
+  shown = capsys.readouterr().out
+  assert all(setting in shown for setting in ASSIGNMENT_WEB_SETTINGS)
 
 def test_new_assignment_without_points_is_worth_its_rubric(rubric_server,
                                                            tmp_path):
@@ -3205,11 +3629,69 @@ def test_an_unreadable_assignment_does_not_stop_the_others(
   monkeypatch.setenv("EDITOR", "sed -i 's/^name: Lab 2$/name: Exam/'")
   answers = iter(["y", "a"])
   monkeypatch.setattr("builtins.input", lambda *_: next(answers))
-  run_edit(rubric_server, "-a", "^Lab")
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(rubric_server, "-a", "^Lab")
+  assert exit_info.value.code == 1
   assert rubric_server.assignments[number]["name"] == "Exam"
-  shown = capsys.readouterr().err
-  assert "Cannot read assignment 'Lab 1'" in shown
-  assert "Skipped 1 assignment" in shown
+  assert "Cannot read assignment 'Lab 1'" in capsys.readouterr().err
+
+def test_a_refused_assignment_fails_after_the_others(rubric_server,
+                                                     monkeypatch, caplog):
+  refused, number = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.failing = lambda _, path: path == f"/assignments/{refused}"
+  monkeypatch.setenv("EDITOR", "sed -i 's/^name: Lab/name: Exam/'")
+  answers = iter(["y", "a", "a"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  with pytest.raises(SystemExit) as exit_info:
+    run_edit(rubric_server, "-a", "^Lab")
+  assert exit_info.value.code == 1
+  assert "1 assignment(s) could not be updated" in caplog.text
+  assert rubric_server.assignments[number]["name"] == "Exam 2"
+
+def test_a_discarded_assignment_is_no_failure(rubric_server, monkeypatch):
+  rubric_server.add_assignment("Lab")
+  monkeypatch.setenv("EDITOR", "true")
+  answers = iter(["y", "d"])
+  monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+  run_edit(rubric_server, "-a", "^Lab$")
+  assert rubric_server.writes == []
+
+def test_editing_no_assignment_is_an_error(rubric_server):
+  with pytest.raises(canvaslms.cli.EmptyListError):
+    run_edit(rubric_server, "-a", "^No such assignment$")
+
+def set_dates(server, *arguments):
+  """Run `assignments set-dates` on the assignments called Lab."""
+  parser = argparse.ArgumentParser()
+  add_command(parser.add_subparsers())
+  args = parser.parse_args(["assignments", "set-dates", "-c", "SBX101",
+                            "-a", "^Lab", *arguments])
+  with patch("canvaslms.cli.assignments.courses.process_course_option",
+             return_value=[server.course]):
+    assignments_set_dates_command({}, MagicMock(), args)
+
+@pytest.mark.parametrize("arguments, message", [
+    ([], "No date options"),
+    (["--due-at", "2026-12-01", "--lock-at", "soonish"], "lock date"),
+    (["--unlock-at", "soonish"], "unlock date"),
+    (["--due-at", "soonish"], "due date")])
+def test_set_dates_with_nothing_to_set_is_an_error(rubric_server, caplog,
+                                                   arguments, message):
+  rubric_server.add_assignment("Lab")
+  with pytest.raises(SystemExit) as exit_info:
+    set_dates(rubric_server, *arguments)
+  assert exit_info.value.code == 1
+  assert message in caplog.text
+  assert rubric_server.writes == []
+
+def test_a_refused_date_fails_after_the_others(rubric_server, caplog):
+  refused, number = [rubric_server.add_assignment(f"Lab {i}") for i in (1, 2)]
+  rubric_server.failing = lambda _, path: path == f"/assignments/{refused}"
+  with pytest.raises(SystemExit) as exit_info:
+    set_dates(rubric_server, "--due-at", "2026-12-01T10:00:00Z")
+  assert exit_info.value.code == 1
+  assert "Error updating assignment 'Lab 1'" in caplog.text
+  assert rubric_server.assignments[number]["due_at"] == "2026-12-01T10:00:00Z"
 
 @pytest.mark.parametrize("description", ["", "<p>Do it.</p>"])
 @pytest.mark.parametrize("mistake, message", [
@@ -3293,12 +3775,9 @@ assignments with a regex and then review each one before committing changes.
 
 First we fetch the matching assignments. We use [[process_assignment_option]]
 which handles the course and assignment filtering.
+If there are none, its [[EmptyListError]] ends the command with an error.
 <<get assignments for interactive editing>>=
-try:
-  assignment_list = process_assignment_option(canvas, args)
-except canvaslms.cli.EmptyListError as e:
-  print(f"Error: {e}", file=sys.stderr)
-  return
+assignment_list = process_assignment_option(canvas, args)
 @
 
 Before starting the edit loop, we show the user what will be edited and ask for
@@ -3328,9 +3807,13 @@ Now we edit each assignment one by one. For each assignment, we:
 \item Show preview and enter accept/edit/discard loop
 \item On accept, update the assignment in Canvas
 \end{enumerate}
+We count the assignments that could not be edited by themselves, apart from
+the ones that the user chose to skip, since they make the command fail in the
+end.
 <<edit each assignment interactively>>=
 updated_count = 0
 skipped_count = 0
+failed_count = 0
 
 for assignment in assignment_list:
   course_code = assignment.course.course_code if hasattr(assignment, 'course') else "?"
@@ -3353,17 +3836,20 @@ the web interface since.
 The user leaves the rubric as it is shown, but what is shown is written: a
 rubric that differs from the one in Canvas would undo that change.
 So we get the rubric from Canvas before we show it.
+The dates are written as they are shown too, so we show those of the whole
+class (\cref{sec:base-dates}).
 An assignment that has been deleted since cannot be read, which must not stop
 the user from editing the others.
 <<render current assignment content>>=
 try:
   rubrics.refresh_rubric(assignment.course, assignment)
+  shown = with_base_dates(assignment)
 except (ValueError, CanvasException) as e:
   print(f"Cannot read assignment '{assignment.name}': {e}", file=sys.stderr)
-  skipped_count += 1
+  failed_count += 1
   continue
 current_attrs = canvaslms.cli.content.extract_attributes_from_object(
-    assignment, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
+    shown, canvaslms.cli.content.ASSIGNMENT_SCHEMA)
 current_attrs['description'] = getattr(
     assignment, 'description', '') or ''
 <<get current modules for assignment>>
@@ -3391,7 +3877,7 @@ result = canvaslms.cli.content.get_content_from_editor(
                       'rubric_settings': assignment_rubric_settings,
                       'assignment_group': assignment_group,
                       'grading_standard': grading_standard},
-    html_mode=args.html)
+    html_mode=args.html, check=assignment_errors)
 if result is None:
   print("Editor cancelled. Skipping this assignment.", file=sys.stderr)
   skipped_count += 1
@@ -3416,7 +3902,8 @@ while True:
   result = canvaslms.cli.content.interactive_confirm_and_edit(
       title, body_content, attributes,
       canvaslms.cli.content.ASSIGNMENT_SCHEMA, "Assignment",
-      content_attr='description', require_content=False)
+      content_attr='description', require_content=False,
+      check=assignment_errors)
   if result is None:
     break
   attributes, body_content = final_attrs, final_content = result
@@ -3476,8 +3963,7 @@ try:
   updated_count += 1
 except Exception as e:
   logger.error(f"Error updating assignment '{assignment.name}': {e}")
-  print(f"Error updating assignment '{assignment.name}': {e}", file=sys.stderr)
-  skipped_count += 1
+  failed_count += 1
 @
 
 Let's verify that the editor round trip keeps the assignment's grading
@@ -3505,9 +3991,10 @@ def test_editor_round_trip_keeps_an_equally_named_scheme():
   assignment.course = course
 
   def save_unchanged(schema, attrs, content_attr, extra_attributes,
-                     html_mode):
+                     html_mode, check):
     shown = {**attrs, **extra_attributes}
-    del shown['modules']
+    del shown['modules'], shown['description']
+    assert check(shown) == []
     return shown, ''
 
   parser = argparse.ArgumentParser()
@@ -3534,4 +4021,6 @@ Finally, we report a summary of what was done.
 print(f"\nDone. Updated {updated_count}/{len(assignment_list)} assignment(s).", file=sys.stderr)
 if skipped_count > 0:
   print(f"Skipped {skipped_count} assignment(s).", file=sys.stderr)
+if failed_count > 0:
+  canvaslms.cli.err(1, f"{failed_count} assignment(s) could not be updated")
 @
