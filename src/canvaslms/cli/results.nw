@@ -36,7 +36,7 @@ import argparse
 import csv
 import canvasapi.exceptions
 import canvasapi.submission
-import datetime as dt
+import arrow
 import importlib
 import importlib.machinery
 import importlib.util
@@ -59,6 +59,8 @@ functionality it verifies.
 <<test [[results.py]]>>=
 """Tests for the canvaslms.cli.results module."""
 import argparse
+import datetime as dt
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -127,6 +129,9 @@ Lists results of a course for export, for instance to the `ladok report`
 command. Output format, CSV:
 
   <course code> <component code> <student identifier> <grade> <grade date> <graders ...>
+
+The grade date is the day, in the local timezone, when the student submitted
+or, if nothing was submitted, when the grade was set.
 
 The graders are everyone who graded a version of the submission. When Canvas
 cannot give a submission's history, for instance for a student who has left
@@ -548,7 +553,7 @@ for submission in submissions_list:
         submission.assignment.name,
         result_identifier(submission.user, args),
         submission.grade,
-        round_to_day(submission.submitted_at or submission.graded_at),
+        grade_day(submission),
         *all_graders(submission)
       ]
 @
@@ -955,12 +960,114 @@ def test_missing_assignments_honours_optional_assignments():
 
 We want the grade date to be a date, not the timestamp supplied by Canvas.
 For instance, LADOK wants dates, not timestamps.
+
+Canvas gives its timestamps in UTC, so the date must not be cut out of the
+text.
+We used to do that, and a student who submitted half an hour past midnight on
+25 August in Sweden, [[2026-08-24T22:30:00Z]] to Canvas, had the result dated
+the 24th.
+The day that counts is the one at the course, which we take to be the one
+where the command is run; [[local_timezone]] knows whether that day has
+daylight saving time (\cref{sec:utils:local-zone}).
 <<functions>>=
 def round_to_day(timestamp):
   """
-  Takes a Canvas timestamp and returns the corresponding datetime.date object.
+  Takes a Canvas timestamp and returns the corresponding datetime.date object,
+  the day it was in the local timezone.
   """
-  return dt.date.fromisoformat(timestamp.split("T")[0])
+  return arrow.get(timestamp).to(
+    canvaslms.cli.utils.local_timezone()).date()
+@
+
+Which of its timestamps a submission is dated by is the same everywhere: the
+submission date, which says when the student did the work, or else the grading
+date, as for an oral presentation with nothing to submit.
+Every summary module had a copy of that choice and of the conversion, so each
+of them had the wrong date.
+Now they ask this function.
+
+A submission can have a grade but neither date, since Canvas does not promise
+any for grades that were entered by other means.
+That is no reason to lose the results of a whole course, so the answer is then
+[[None]], which the listing of single assignments prints as an empty date.
+<<functions>>=
+def grade_day(submission):
+  """
+  Returns the day (a datetime.date, in the local timezone) that the result of
+  submission is dated: when it was submitted, or else graded. None if neither.
+  """
+  timestamp = submission.submitted_at or submission.graded_at
+  return round_to_day(timestamp) if timestamp else None
+@
+
+Let us verify this in a zone that is two hours ahead of UTC in the summer and
+one hour in the winter: half past ten in the evening is the next day in
+August, but not in January.
+<<test functions>>=
+@pytest.fixture
+def stockholm(monkeypatch):
+  """Pin the local timezone"""
+  monkeypatch.setenv("TZ", "Europe/Stockholm")
+  time.tzset()
+  yield
+  monkeypatch.undo()
+  time.tzset()
+
+@pytest.mark.parametrize("submitted_at, graded_at, day", [
+  ("2026-08-24T22:30:00Z", "2026-08-30T10:00:00Z", dt.date(2026, 8, 25)),
+  ("2026-08-24T21:30:00Z", None, dt.date(2026, 8, 24)),
+  ("2026-01-24T22:30:00Z", None, dt.date(2026, 1, 24)),
+  (None, "2026-12-31T23:30:00Z", dt.date(2027, 1, 1)),
+  (None, None, None),
+])
+def test_grade_day_is_local(stockholm, grading_objects, submitted_at,
+                            graded_at, day):
+  assert results_module.grade_day(grading_objects.submission(
+    "P", submitted_at=submitted_at, graded_at=graded_at)) == day
+@
+
+All the grading modules must agree, so we ask each one that the package offers
+to summarize a single assignment, including those written after this test.
+<<test functions>>=
+@pytest.mark.parametrize(
+  "name", [name for name, _ in results_module.list_grading_modules()])
+def test_every_grading_module_dates_by_the_local_day(
+    stockholm, grading_objects, name):
+  module = results_module.load_module(f"canvaslms.grades.{name}")
+  assignment = grading_objects.graded(grading_objects.submission(
+    "P", submitted_at="2026-08-24T22:30:00Z"))
+
+  [(_, _, day, *_)] = module.summarize_group(
+    [assignment], [grading_objects.user()])
+
+  assert day == dt.date(2026, 8, 25)
+@
+
+The listing of single assignments uses the same function.
+A grade without any date gets an empty field instead of stopping the export.
+<<test functions>>=
+def test_assignment_results_are_dated_by_the_local_day(
+    stockholm, grading_objects, monkeypatch):
+  submissions = [
+    grading_objects.submission("P", submitted_at="2026-08-24T22:30:00Z"),
+    grading_objects.submission("P")]
+  for submission in submissions:
+    submission.user = SimpleNamespace(id=1, integration_id="i1")
+    submission.assignment = grading_objects.graded(submission)
+    submission.assignment.course.course_code = "XX1000"
+  monkeypatch.setattr(results_module.assignments, "process_assignment_option",
+                      lambda canvas, args: [])
+  monkeypatch.setattr(results_module.users, "process_user_or_group_option",
+                      lambda canvas, args: [])
+  monkeypatch.setattr(results_module.submissions, "list_submissions",
+                      lambda *args, **kwargs: submissions)
+  monkeypatch.setattr(results_module.submissions, "filter_submissions",
+                      lambda submissions, users: submissions)
+
+  rows = results_module.summarize_assignments(None, argparse.Namespace(
+    missing=False, identifier=None, filter_grades=""))
+
+  assert [row[4] for row in rows] == [dt.date(2026, 8, 25), None]
 @
 
 \section{Getting all graders for a submission}
