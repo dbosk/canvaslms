@@ -8663,7 +8663,8 @@ def create_classic_quiz(course, quiz_params):
     Quiz object on success, None on failure
   """
   try:
-    quiz = course.create_quiz(quiz=quiz_params)
+    quiz = keep_settings_of_unlimited_attempts(
+      course.create_quiz(quiz=quiz_params), quiz_params)
     return {'id': quiz.id, 'title': quiz.title,
             'assignment_id': getattr(quiz, 'assignment_id', None)}
   except Exception as e:
@@ -8674,6 +8675,105 @@ def create_classic_quiz(course, quiz_params):
 We return the [[assignment_id]] as well, because the quiz's grading settings
 are sent to that assignment once the quiz exists
 (\cref{sec:quiz-assignment-settings}).
+
+\paragraph{Unlimited attempts.}
+Canvas ignores two settings when a quiz has unlimited attempts, [[-1]]: which
+attempt counts, [[scoring_policy]], and hiding the results until the last
+attempt.
+It ignores them silently, both when the quiz is created and when it is edited,
+so a quiz whose last attempt should count gives the best one.
+Yet a quiz can have them, for it keeps them if it gets them while the attempts
+are limited and is made unlimited afterwards (sandbox, December 2026).
+So we compare Canvas's answer with what we asked for, and take that way only
+if something is missing.
+Most writes then need no extra request.
+The quiz has a limit of two attempts for the moment between the two requests.
+If the second one fails, the limit stays, and the user must know that.
+<<functions>>=
+def keep_settings_of_unlimited_attempts(quiz, quiz_params):
+  """Set what Canvas ignored since `quiz` has unlimited attempts
+
+  Args:
+    quiz: the Quiz that Canvas returned when it was sent `quiz_params`
+    quiz_params: Dictionary of quiz parameters
+
+  Returns:
+    The Quiz as it is afterwards
+  """
+  ignored = {key: quiz_params[key] for key in SETTINGS_OF_LIMITED_ATTEMPTS
+             if quiz_params.get(key) is not None
+             and getattr(quiz, key, None) != quiz_params[key]}
+  if getattr(quiz, 'allowed_attempts', None) != -1 or not ignored:
+    return quiz
+
+  try:
+    quiz.edit(quiz={'allowed_attempts': 2, **ignored})
+    return quiz.edit(quiz={'allowed_attempts': -1})
+  except CanvasException as e:
+    canvaslms.cli.warn(
+      f"{quiz.title}: could not set {' and '.join(ignored)} ({e}); check the "
+      "quiz in Canvas, it may be limited to 2 attempts instead of unlimited")
+    return quiz
+<<constants>>=
+SETTINGS_OF_LIMITED_ATTEMPTS = ('scoring_policy', 'hide_results')
+@
+
+Let's verify this against a stand-in that ignores the settings as Canvas
+does, through both functions that write a Classic Quiz.
+We cannot use Canvas itself in a test, and it is this behaviour that matters.
+<<test functions>>=
+def canvas_with_unlimited_attempts(requests, fail_at=None):
+  """A Classic Quiz that ignores settings as Canvas does"""
+  state = {'allowed_attempts': 1, 'scoring_policy': 'keep_highest',
+           'hide_results': None}
+  def write(quiz):
+    requests.append(quiz)
+    if len(requests) == fail_at:
+      raise CanvasException("down")
+    unlimited = quiz.get('allowed_attempts', state['allowed_attempts']) == -1
+    state.update({key: value for key, value in quiz.items() if not (
+      unlimited and key in ('scoring_policy', 'hide_results'))})
+    answer = make_classic_quiz(**state)
+    answer.edit.side_effect = write
+    return answer
+  return write, state
+
+UNLIMITED = {'allowed_attempts': -1, 'scoring_policy': 'keep_latest',
+             'hide_results': 'until_after_last_attempt'}
+
+@pytest.mark.parametrize("creating", [True, False])
+def test_unlimited_attempts_keep_the_scoring_policy(creating):
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests)
+  quiz, course = make_classic_quiz(), make_course()
+  quiz.edit.side_effect = write
+  stub_canvas_method(course, "create_quiz").side_effect = write
+  def send():
+    if creating:
+      return quizzes.create_classic_quiz(course, UNLIMITED)
+    return quizzes.update_classic_quiz(quiz, UNLIMITED)
+
+  assert send() and state == UNLIMITED and len(requests) == 3
+  assert send() and state == UNLIMITED and len(requests) == 4
+
+def test_a_limited_quiz_is_written_once():
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests)
+  quiz = make_classic_quiz()
+  quiz.edit.side_effect = write
+  settings = {**UNLIMITED, 'allowed_attempts': 3}
+  assert quizzes.update_classic_quiz(quiz, settings)
+  assert state == settings and len(requests) == 1
+
+def test_the_user_is_told_if_the_attempts_stay_limited(caplog):
+  requests = []
+  write, state = canvas_with_unlimited_attempts(requests, fail_at=3)
+  course = make_course()
+  stub_canvas_method(course, "create_quiz").side_effect = write
+  with caplog.at_level(logging.WARNING):
+    assert quizzes.create_classic_quiz(course, UNLIMITED)['id'] == 5
+  assert 'limited to 2 attempts' in caplog.text
+@
 
 
 \subsection{Settings of the quiz's assignment}
@@ -12286,7 +12386,8 @@ def update_classic_quiz(quiz, quiz_params):
     True on success, False on failure
   """
   try:
-    edited = quiz.edit(quiz=quiz_params)
+    edited = keep_settings_of_unlimited_attempts(
+      quiz.edit(quiz=quiz_params), quiz_params)
     quiz.assignment_id = getattr(edited, 'assignment_id',
                                  getattr(quiz, 'assignment_id', None))
     return True
