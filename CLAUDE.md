@@ -989,7 +989,7 @@ silently (`src/canvaslms/cli/quizzes.nw`):
 - Update a New Quiz only through `update_new_quiz`: Canvas replaces
   `multiple_attempts` and `result_view_settings` as a whole, so it merges them
   over a fresh read, and Canvas refuses `published` alone, so it adds the title.
-- Warnings about the file go through `warn_once`, since one file can be applied
+- Warnings about the file go through `content.warn_once`, since one file is applied
   to many quizzes.
 
 ### Cache Freshness
