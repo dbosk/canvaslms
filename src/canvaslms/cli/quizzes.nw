@@ -7334,9 +7334,7 @@ def create_command(config, canvas, args):
   items = content.resolve_tree_for(quiz_data['items'] or [], course, args)
 
   if quiz_type == "new" and items:
-    print(f"Adding {len(items)} question(s)...")
-    success, failed = add_new_quiz_items(course, quiz_id, requester, items)
-    print(f"Added {success} question(s), {failed} failed")
+    <<add the questions of the created New Quiz>>
   elif quiz_type == "classic" and items:
     # For classic quizzes, we need to get the quiz object to add questions
     try:
@@ -7346,6 +7344,19 @@ def create_command(config, canvas, args):
       print(f"Added {success} question(s), {failed} failed")
     except Exception as e:
       canvaslms.cli.warn(f"Failed to add questions: {e}")
+@
+
+A New Quiz whose questions Canvas refused is there, but it is not the quiz the
+file describes.  Each refused question is reported as it fails, and since a
+script reads the exit status rather than those lines, the command then ends
+with an error that names the quiz to look at.
+<<add the questions of the created New Quiz>>=
+print(f"Adding {len(items)} question(s)...")
+success, failed = add_new_quiz_items(course, quiz_id, requester, items)
+print(f"Added {success} question(s), {failed} failed")
+if failed:
+  canvaslms.cli.err(1, f"{failed} of {len(items)} questions could not be "
+                       f"added to quiz {quiz_id}")
 @
 
 Without [[-f]] the structure is the one [[read_quiz_from_file]] would have
@@ -7579,7 +7590,8 @@ def create_quiz_from_file(monkeypatch, tmp_path, name, contents,
   args = argparse.Namespace(example=False, course=["datintro26"],
                             file=str(path), title=None, type=quiz_type)
 
-  quizzes.create_command({}, MagicMock(), args)
+  quizzes.create_command(
+    {}, Canvas("https://canvas.example.invalid", "token"), args)
 
   return sent
 @
@@ -18746,7 +18758,14 @@ def items_add_command(config, canvas, args):
 
   <<forget the cached listings the items changed>>
   print(f"Added {success} question(s), {failed} failed")
+  if failed:
+    canvaslms.cli.err(1, f"{failed} question(s) could not be added to "
+                         f"{quiz.title}")
 @
+
+A question that could not be added makes the command fail, after the others
+have been added, so that a script which fills a quiz can tell that it is not
+complete.
 
 
 \subsection{Adding New Quiz items}
@@ -18760,6 +18779,14 @@ bracket notation.
 When adding items, we automatically generate fresh UUIDs for any choices that
 are missing IDs.  This allows importing questions from exports where UUIDs were
 stripped (via [[--importable]]) or from manually created JSON files.
+
+When Canvas refuses a question it says why, and that explanation is what the
+user needs to correct the file.  We take it from the response with
+[[canvas_error_message]] (\cref{sec:new-quiz-json-body}).  The response must
+not be tested for truth first: [[requests]] makes a [[Response]] with an error
+status false, so [[if e.response]] is false for exactly the responses that
+carry an explanation.  That test left the user with \enquote{400 Client Error}
+and the URL.
 
 <<functions>>=
 def add_new_quiz_items(course, assignment_id, requester, items):
@@ -18810,9 +18837,8 @@ def add_new_quiz_items(course, assignment_id, requester, items):
       success += 1
     except req_lib.exceptions.HTTPError as e:
       entry = item.get('entry', {})
-      error_msg = e.response.text if e.response else str(e)
-      print(f"  Failed: {entry.get('title', f'Question {i}')} - {error_msg}",
-            file=sys.stderr)
+      print(f"  Failed: {entry.get('title', f'Question {i}')} - "
+            f"{canvas_error_message(e.response)}", file=sys.stderr)
       failed += 1
     except Exception as e:
       entry = item.get('entry', {})
@@ -18821,9 +18847,71 @@ def add_new_quiz_items(course, assignment_id, requester, items):
       failed += 1
 
   return success, failed
-
-
 @
+
+Let's verify, with a Canvas that accepts the first question and refuses the
+second, that both commands that add questions pass on Canvas's explanation,
+say how many failed and end with an error, although the first question was
+added.
+<<test functions>>=
+def question_item(title, position=1):
+  """A New Quiz question as an export states it"""
+  return {'position': position, 'points_possible': 1, 'entry_type': 'Item',
+          'entry': {'title': title, 'item_body': f'<p>{title}?</p>',
+                    'interaction_type_slug': 'essay',
+                    'interaction_data': {}, 'scoring_data': {'value': ''},
+                    'scoring_algorithm': 'None'}}
+
+def refuse_second_question(quiz_id):
+  """Let Canvas take the first question of a New Quiz and refuse the next"""
+  url = f"{NEW_QUIZZES_API}/courses/1/quizzes/{quiz_id}/items"
+  responses.post(url, json={"id": "1"})
+  responses.post(url, status=400,
+                 json={"errors": [{"message": "item_body is missing"}]})
+
+TWO_QUESTIONS = json.dumps({
+  'quiz_type': 'new', 'settings': {'title': 'Exam'},
+  'items': [question_item('First'), question_item('Second', 2)]})
+
+@responses.activate
+def test_create_fails_when_canvas_refuses_a_question(monkeypatch, tmp_path,
+                                                     capsys, caplog):
+  refuse_second_question(394105)
+  course = wrapped_course()
+  stub_canvas_method(course, "get_assignment_groups")
+
+  with pytest.raises(SystemExit) as exit_info:
+    create_quiz_from_file(monkeypatch, tmp_path, 'quiz.json', TWO_QUESTIONS,
+                          course=course)
+
+  assert exit_info.value.code == 1
+  assert "item_body is missing" in capsys.readouterr().err
+  assert "1 of 2 questions" in caplog.text
+
+@responses.activate
+def test_items_add_fails_when_canvas_refuses_a_question(monkeypatch, tmp_path,
+                                                        capsys, caplog):
+  refuse_second_question(7)
+  quiz, _ = quiz_on_canvas("new")
+  monkeypatch.setattr(quizzes.courses, "process_course_option",
+                      lambda canvas, args: [quiz.course])
+  monkeypatch.setattr(quizzes, "selected_quizzes",
+                      lambda course_list, args: [quiz])
+  path = tmp_path / "items.json"
+  path.write_text(TWO_QUESTIONS)
+  args = argparse.Namespace(example=False, course="SBX", assignment="Exam",
+                            file=str(path))
+
+  with pytest.raises(SystemExit) as exit_info:
+    quizzes.items_add_command(
+      {}, Canvas("https://canvas.example.invalid", "token"), args)
+
+  assert exit_info.value.code == 1
+  output = capsys.readouterr()
+  assert "item_body is missing" in output.err
+  assert "Added 1 question(s), 1 failed" in output.out
+@
+
 The [[ensure_uuids_in_entry]] function handles the UUID requirements described in
 \cref{sec:importable-flag}.  It gives every choice a UUID---keeping the ones
 that already are UUIDs, minting the rest---and, in the same pass, rewrites the
