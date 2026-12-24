@@ -945,6 +945,37 @@ The `rubric_server` fixture (`tests/conftest.nw`) is a
 stateful fake Canvas with those rules; change it only after checking the rule in
 the sandbox.
 
+### Files with Front Matter
+
+Pages, assignments, announcements and the syllabus share the functions in
+`content.nw`. Quizzes use its editor functions, `value_errors` and `warn_once`,
+but check their keys themselves (`quiz_front_matter_errors`, and
+`warn_unknown_settings`, which warns about a misspelt key and sends it, since
+Canvas takes quiz settings that it does not document); see Quiz Files. Content
+is carried through or the user hears what is not:
+- Their commands pass front matter through `content.attribute_errors` (a
+  wrapper per type: `page_errors`, `assignment_errors`, ...) before anything
+  is written, both for `-f` and as the `check` of the editor functions. A key
+  that `difflib` finds close to a known one, a field that would limit who sees
+  the item, an unreadable date or boolean is an error; any other unknown key
+  is one warning. So a new schema key needs its `type` if it is a date or
+  boolean, and a key that `view` writes but the schema lacks must be in
+  `extra_keys`. Ordinary metadata that resembles a key (`subtitle`, `date`)
+  is in `METADATA_KEYS`: check it when adding a schema key.
+- Exported Markdown loses some styles of the HTML; `editable_markdown` warns,
+  `--html` keeps them.
+- `title`, `name`, `regex` and `course` are taken as written, not as YAML
+  types them (`TEXT_KEYS`).
+- `-f` takes a file with one item. Pages, assignments and the syllabus write it
+  to one course (`content.one_course`); `discussions announce -f` posts to every
+  course that `-c` matches, and `discussions edit -f` updates the one
+  announcement that matches in them.
+- Dates of an assignment that are listed, go to a file, to the editor, or into
+  a calculation come from `assignments.base_dates` or `with_base_dates`, never
+  from the assignment itself: with an override Canvas gives the override's.
+- Warnings that may repeat go through `content.warn_once`.
+- A command that does several items goes on after a failure and exits with 1.
+
 ### Error Handling
 
 - Raise `canvaslms.cli.EmptyListError` when no results match filters
@@ -967,6 +998,36 @@ the sandbox.
   item, with a failure: versions up to 6.30 exported that list for them
 - Find everything a command will change before changing anything
   (`modules_to_change`, `items_to_change`)
+
+### Quiz Files
+
+A quiz file (`quizzes create`/`edit -f`/`--full-json`) must not lose content
+silently (`src/canvaslms/cli/quizzes.nw`):
+- A setting that an export writes or a user may set must be in
+  `NEW_QUIZ_SETTINGS`, `NEW_QUIZ_QUIZ_SETTINGS` (or the two nested schemas) or
+  `CLASSIC_QUIZ_SETTINGS`, or every use of it gives a warning.
+- An edit writes through `apply_quiz_changes`: questions first, then the
+  settings, so that `published` comes last and is left out if a question failed.
+- Questions are replaced only by `replace_quiz_items`, which refuses before the
+  first deletion (`check_item_replacement`), saves a backup and deletes exactly
+  the questions that are in it (never list them again before deleting).
+- Never refuse anything because of a Classic Quiz's `question_count`: Canvas
+  computes it in the background, and it can be wrong in both directions.
+- Write a file or fill an editor from `refresh_quiz`, not from the cached
+  listing: a null for what the listing lacked would remove it from the quiz.
+- A null clears the settings in `clearable_settings` and `NEW_QUIZ_NULLS` (a
+  limit only when its switch in `NEW_QUIZ_SWITCHES` is off); for the others it
+  is named in a warning.
+- Update a New Quiz only through `update_new_quiz`: Canvas replaces
+  `multiple_attempts` and `result_view_settings` as a whole, so it merges them
+  over a fresh read, and Canvas refuses `published` alone, so it adds the title.
+- Dates are read where the settings enter (`read_setting_values`, called by
+  `quiz_settings_from_dict` and by the front matter readers), like those of an
+  assignment: a time without a zone is local, an unreadable date is an error
+  before anything is written. A new date setting goes in `QUIZ_DATES`.
+  `published` is read there too: the string "false" is false.
+- Warnings about the file go through `content.warn_once`, since one file is applied
+  to many quizzes.
 
 ### Cache Freshness
 
