@@ -47,6 +47,7 @@ items in modules.
 
 We outline the module structure:
 <<[[modules.py]]>>=
+import canvasapi.exceptions
 import canvaslms.cli
 import canvaslms.cli.utils
 import canvaslms.cli.courses as courses
@@ -171,6 +172,8 @@ from canvasapi.module import Module, ModuleItem
 from canvasapi.page import Page
 from canvasapi.quiz import Quiz
 
+import canvaslms.cli
+import canvaslms.cli.login
 import canvaslms.hacks.canvasapi
 import canvaslms.cli.modules as modules
 from canvaslms.cli.modules import *
@@ -328,9 +331,8 @@ Unlike [[modules list]] which shows module-level metadata, [[modules view]]
 enumerates every item within matching modules, including their type (Assignment,
 Page, File, etc.), title, and completion requirements.
 
-We must handle several edge cases:
-modules with no items, API errors when fetching items, and optional inclusion
-of Canvas IDs based on the [[--show-id]] flag.
+We must handle modules with no items, modules whose items Canvas will not give
+us, and optional inclusion of Canvas IDs based on the [[--show-id]] flag.
 <<functions>>=
 def modules_view_command(config, canvas, args):
   output = csv.writer(sys.stdout, delimiter=args.delimiter)
@@ -339,52 +341,42 @@ def modules_view_command(config, canvas, args):
   for course in course_list:
     modules = filter_modules(course, args.regex)
     for module in modules:
-      <<process module items with error handling>>
+      <<write the items of [[module]]>>
 @
 
-Canvas modules can be in various states:
-some may contain no items (empty modules used as headers), while others may
-have permissions or API issues preventing item access.
-We handle these cases gracefully to ensure users see all matching modules, even
-if we cannot retrieve their contents.
+An empty module gets a row saying \enquote{No items}, since a module without a
+row would look as if it did not exist.
 
-For empty modules, we output a row indicating \enquote{No items}.
-For modules where item retrieval fails (due to API errors, permissions, or
-network issues), we output an \enquote{Error loading items} message.
-This approach ensures the user knows which modules exist and that we attempted
-to process them, even when complete information is unavailable.
-
-The bare [[except]] clause catches all exceptions because the Canvas API can
-raise various exception types (network errors, permission errors, malformed
-responses), and we want robust output rather than a failed command.
-
-<<process module items with error handling>>=
-try:
-  items = list_module_items(module)
-  if not items:
-    message = "No items"
-    <<write placeholder row for module>>
-  else:
-    for item in items:
-      <<write module item information to output>>
-except:
-  message = "Error loading items"
-  <<write placeholder row for module>>
+A module whose items cannot be read is another matter.
+It used to get a row as well, saying \enquote{Error loading items} where the
+other rows have the type of an item, and the command exited with status 0.
+A person reading the table understood that, but a script that counts items, or
+looks for one, took the row for an item and the table for complete.
+So the error goes to standard error, like all others, through [[fail]]
+(\cref{sec:fail-and-go-on}): the other modules are still printed, and the exit
+status says that something is missing.
+<<write the items of [[module]]>>=
+items = module_items_or_fail(module)
+if items is None:
+  continue
+if not items:
+  <<write placeholder row for the empty module>>
+for item in items:
+  <<write module item information to output>>
 @
 
-Both placeholder rows must have exactly as many columns as an item row, or
+The placeholder row must have exactly as many columns as an item row, or
 the output stops being a table: a consumer doing [[cut -f]] would read the
 message as a title in one row and as a type in the next.
 The item row has two optional columns, so the placeholder has to pad for
 each flag that is on.
-Producing both placeholders from one chunk keeps the padding in one place;
-the message sits in the item-type column, where a reader scanning the
+The message sits in the item-type column, where a reader scanning the
 table expects to learn what kind of row this is.
-<<write placeholder row for module>>=
+<<write placeholder row for the empty module>>=
 row = [course.course_code, module.name]
 if args.show_position:
   row.append("")
-row += [message, ""]
+row += ["No items", ""]
 if args.show_id:
   row.append("")
 row.append("")
@@ -403,13 +395,15 @@ module:
 \item Item count (number of items in the module)
 \end{enumerate}
 
+We count the items ourselves, from the cached listing that [[modules view]]
+prints.
+When they cannot be read, the count is unknown, and we write [[?]], as the
+listing before a deletion does (\cref{sec:modules-delete}).
+A zero, which is what we once wrote, is an answer, and a wrong one: a module
+with thirty items looked as if it were empty.
 <<write module information to output>>=
-# Get module items count
-try:
-  items = list_module_items(module)
-  item_count = len(items)
-except:
-  item_count = 0
+items = module_items_or_fail(module)
+item_count = "?" if items is None else len(items)
 
 <<format progress mode descriptively>>
 
@@ -558,18 +552,80 @@ def test_view_without_position_flag_keeps_old_layout(capsys):
 
 @pytest.mark.parametrize("show_id", [False, True])
 @pytest.mark.parametrize("show_position", [False, True])
-def test_view_placeholder_rows_match_item_width(capsys, show_id, show_position):
+def test_view_placeholder_row_matches_item_width(capsys, show_id,
+                                                 show_position):
   item_rows = run_modules_view([make_module_item(1)], capsys,
                                show_id=show_id, show_position=show_position)
   empty_rows = run_modules_view([], capsys,
                                 show_id=show_id, show_position=show_position)
-  error_rows = run_modules_view(RuntimeError("boom"), capsys,
-                                show_id=show_id, show_position=show_position)
   width = len(item_rows[0])
   assert [len(r) for r in empty_rows] == [width]
-  assert [len(r) for r in error_rows] == [width]
   assert "No items" in empty_rows[0]
-  assert "Error loading items" in error_rows[0]
+@
+
+The exit status is the business of the main program, so we verify the
+unreadable module by running that, on a course that [[responses]] serves.
+Of its two modules the first cannot be read; the second must be printed all the
+same, nothing on standard output may pass for an item of the first, and the
+command must exit with status 1.
+<<test functions>>=
+@pytest.fixture
+def run_cli(monkeypatch, tmp_path, capsys):
+  """Return a function running canvaslms as a new process would.
+
+  The function returns the exit status and the rows on standard output.
+  """
+  monkeypatch.setattr(canvaslms.cli.login, "load_credentials",
+                      lambda config: (SERVER, "token"))
+
+  def run(*arguments):
+    monkeypatch.setattr("sys.argv", [
+      "canvaslms", "--no-cache", "--config-file", str(tmp_path / "config"),
+      *arguments])
+    status = 0
+    try:
+      canvaslms.cli.main()
+    except SystemExit as e:
+      status = e.code
+    printed = capsys.readouterr()
+    return status, [row.split("\t") for row in printed.out.splitlines()]
+
+  return run
+
+def serve_modules(**items_of):
+  """Serve course 1, whose modules hold the item lists `items_of`.
+
+  A module's items are a list of JSON items, or an HTTP status to refuse
+  the listing with. The first module has ID 11, the next 12, and so on.
+  """
+  responses.get(f"{API}/courses", json=[
+    {"id": 1, "name": "Course", "course_code": "CODE"}])
+  listed = []
+  for number, (name, items) in enumerate(items_of.items()):
+    module = {**module_json(11 + number, name), "position": 1 + number}
+    listed.append(module)
+    answer = ({"json": items} if isinstance(items, list) else
+              {"json": {"errors": "refused"}, "status": items})
+    responses.get(f"{API}/courses/1/modules/{module['id']}/items", **answer)
+  responses.get(f"{API}/courses/1/modules", json=listed)
+
+def item_json(item_id, title, item_type, position=1, **fields):
+  """Return a module item as Canvas sends it."""
+  return {"id": item_id, "title": title, "type": item_type, "indent": 0,
+          "position": position, "published": True, **fields}
+
+@responses.activate
+@pytest.mark.parametrize("command, printed", [
+  ("view", [["CODE", "Week2", "SubHeader", "Labs", ""]]),
+  ("list", [["CODE", "Week1", "", "any-order", "?"],
+            ["CODE", "Week2", "", "any-order", "1"]]),
+])
+def test_unreadable_items_are_an_error_not_an_answer(
+    run_cli, caplog, command, printed):
+  serve_modules(Week1=403, Week2=[item_json(5, "Labs", "SubHeader")])
+
+  assert run_cli("modules", command, "-c", "CODE") == (1, printed)
+  assert "Could not read the items of module 'Week1'" in caplog.text
 @
 
 
@@ -1478,11 +1534,13 @@ def modules_delete_command(config, canvas, args):
 
 The item count is the most useful thing to show: an empty module is
 harmless to delete, one with thirty items deserves a second look.
+A count we cannot get is no failure of the deletion, so here a [[?]] says
+enough.
 <<list the modules about to be deleted>>=
 for course, module in targets:
   try:
     item_count = len(list_module_items(module))
-  except Exception:
+  except ModuleItemsError:
     item_count = "?"
   print(f"{course.course_code}\t{module.name}\t{item_count} item(s)",
         file=sys.stderr)
@@ -1948,13 +2006,56 @@ commands already iterate over the selected courses.
 All of these read module items through [[list_module_items]], the single
 ingress that normalizes the attributes the CLI relies on
 (\cref{sec:caching-module-items} for where the items come from).
+
+\subsection{Items that cannot be read}
+\label{sec:module-items-error}
+
+Canvas can refuse a module's item listing, or fail to answer.
+What must not happen is that this passes for an answer.
+Most readers of the items ask whether something is in the module, and to them a
+failed listing looks exactly like a listing without it.
+The conclusions they draw are then wrong and sometimes destructive: an
+assignment that is \enquote{not there} is added a second time, or left out of
+the exported [[modules]] list, whose next push then removes it.
+
+So a listing that fails is an exception of its own, which says in words what
+could not be read.
+It is a [[CanvasException]], since the commands that already handle those, such
+as [[quizzes export]] (\cref{sec:export-or-exit}), handle this one in the same
+way.
+Any other error of the request, a lost connection for instance, is turned into
+it as well.
+A command that does not catch it ends there, before it has printed or changed
+anything on a wrong assumption, and the main program prints the message
+(\cref{sec:run-subcommand}).
 <<functions>>=
+class ModuleItemsError(canvasapi.exceptions.CanvasException):
+  """What a module contains could not be found out."""
+
 def list_module_items(module):
-  """Return module items with the CLI's expected attributes ensured."""
-  return [
-      canvaslms.cli.utils.ensure_module_item_attrs(item)
-      for item in module.get_module_items()
-  ]
+  """Return module items with the CLI's expected attributes ensured.
+
+  Raises ModuleItemsError if Canvas does not give us the items.
+  """
+  try:
+    items = list(module.get_module_items())
+  except Exception as e:
+    raise ModuleItemsError(
+      f"Could not read the items of module '{module.name}': {e}") from e
+  return [canvaslms.cli.utils.ensure_module_item_attrs(item)
+          for item in items]
+@
+
+A command that works through several modules and can do something useful with
+the others goes on instead (\cref{sec:fail-and-go-on}).
+<<functions>>=
+def module_items_or_fail(module):
+  """Return the items of `module`, or None after reporting a failure."""
+  try:
+    return list_module_items(module)
+  except ModuleItemsError as e:
+    canvaslms.cli.fail(str(e))
+    return None
 @
 
 
