@@ -18533,6 +18533,10 @@ def print_full_quiz_example_json():
   print("  Use position numbers (1, 2, 3...) to reference correct answers.")
   print("  UUIDs are generated automatically during import.")
   print()
+  print("FEEDBACK (optional, in the 'entry' of a question):")
+  print("  feedback: {'neutral': HTML, 'correct': HTML, 'incorrect': HTML}")
+  print("  answer_feedback: {'1': HTML, '2': HTML, ...}, by choice position")
+  print()
   print(json.dumps(EXAMPLE_FULL_NEW_QUIZ_JSON, indent=2))
   print()
   print()
@@ -18764,25 +18768,56 @@ def ensure_uuids_in_entry(entry):
   interaction_data['choices'] = choices
   entry['interaction_data'] = interaction_data
 
-  if scoring_data and 'value' in scoring_data:
-    <<translate the answer key to the new UUIDs>>
-    entry['scoring_data'] = scoring_data
+  <<translate the references to the choices>>
 
   return entry
 @
 
-A single reference is translated for [[choice]], a whole list for the types
-whose answer key is a set or a sequence of choices.
+The choices are named in the answer key and, if the question has them, in the
+points and in the feedback for each answer.
+The feedback is a mapping with the choices as keys, and a key in JSON is always
+a string: position~1 is written [["1"]] there.
+A choice may have such an identifier too, in a file written by hand, so we read
+a key as an identifier first and as a position only if no choice has it.
 
-<<translate the answer key to the new UUIDs>>=
-value = scoring_data['value']
-if isinstance(value, list):
-  scoring_data['value'] = [
-    remap_choice_reference(reference, position_to_uuid, id_to_uuid)
-    for reference in value]
-else:
-  scoring_data['value'] = remap_choice_reference(
-    value, position_to_uuid, id_to_uuid)
+<<translate the references to the choices>>=
+if scoring_data:
+  entry['scoring_data'] = translate_scoring_data(
+    scoring_data, lambda reference: remap_choice_reference(
+      reference, position_to_uuid, id_to_uuid))
+if entry.get('answer_feedback'):
+  names = {str(name): choice_id
+           for table in (position_to_uuid, id_to_uuid)
+           for name, choice_id in table.items()}
+  entry['answer_feedback'] = {
+    names.get(key, key): text
+    for key, text in entry['answer_feedback'].items()}
+@
+
+The export makes the same translation in the other direction
+(\cref{sec:cleaning-export}), so both use one function that knows where
+[[scoring_data]] names choices.
+The value is a single reference for [[choice]], and a list for the types whose
+answer key is a set or a sequence of choices.
+A question that gives different points for different answers also has
+[[values]], a list with the points of each choice.
+What does not name a choice is kept as it is.
+
+<<functions>>=
+def translate_scoring_data(scoring_data, translate):
+  """Return `scoring_data` with `translate` applied to each choice named"""
+  translated = dict(scoring_data)
+  value = scoring_data.get('value')
+  if isinstance(value, list):
+    translated['value'] = [translate(reference) for reference in value]
+  elif value is not None:
+    translated['value'] = translate(value)
+  if isinstance(scoring_data.get('values'), list):
+    translated['values'] = [
+      dict(answer, value=translate(answer['value']))
+      if isinstance(answer, dict) and 'value' in answer else answer
+      for answer in scoring_data['values']]
+  return translated
 @
 
 An ordering question is the shape the export must not flatten
@@ -19809,10 +19844,22 @@ Now it is clear that position 1 (the first choice) is correct.  This format is
 both human-readable and editable---you can reorder choices, add new ones, or
 change which positions are correct.
 
+Feedback for each answer, [[answer_feedback]] in the API, names the choices in
+the same way.
+Its keys are strings, since JSON has no other keys:
+\begin{minted}{json}
+{
+  "feedback": {"neutral": "<p>Shown whatever the answer is.</p>"},
+  "answer_feedback": {
+    "1": "<p>Shown to those who chose answer A.</p>"
+  }
+}
+\end{minted}
+
 \subparagraph{UUID regeneration on import}
 When [[items add]] processes this cleaned JSON, the [[ensure_uuids_in_entry]]
-function generates fresh UUIDs for each choice and maps the position-based
-[[scoring_data.value]] back to the new UUIDs.  This enables the full round-trip
+function generates fresh UUIDs for each choice and maps the positions in
+[[scoring_data]] and [[answer_feedback]] back to the new UUIDs.  This enables the full round-trip
 workflow: export a quiz, edit the questions, and import them to a different
 quiz without UUID conflicts.
 
@@ -19878,8 +19925,9 @@ For New Quizzes, we remove:
 \item Top-level metadata: [[quiz_type]], [[course_id]], [[assignment_id]],
   [[export_date]], [[item_count]], [[bank_count]], [[banks]]
 \item Per-item metadata: [[id]], [[entry_type]], [[source]], [[bank_reference]]
-\item Entry metadata: [[calculator_type]], [[answer_feedback]], [[feedback]]
-  (when empty)
+\item Entry metadata: [[id]], dates and tags, and also [[feedback]],
+  [[answer_feedback]] and [[calculator_type]] when they say nothing, that is
+  when there is no text or no calculator
 \item Choice IDs: the identifiers of choice and multi-answer choices are
   replaced by positions; the identifiers that an answer key names---ordering
   choices and matching stems---are kept, and fresh UUIDs are generated for them
@@ -19916,9 +19964,9 @@ item banks that may not exist in the target course.
 
 The cleaning process preserves the essential fields ([[title]], [[item_body]],
 [[interaction_type_slug]], [[scoring_algorithm]], [[properties]]) while
-stripping Canvas-generated metadata.  The [[interaction_data]] and
-[[scoring_data]] require special handling to convert UUID references to
-position-based indices (see \cref{sec:importable-flag}).
+stripping Canvas-generated metadata.  The [[interaction_data]],
+[[scoring_data]] and [[answer_feedback]] require special handling to convert
+UUID references to position-based indices (see \cref{sec:importable-flag}).
 
 <<functions>>=
 def clean_new_quiz_for_import(export):
@@ -19958,6 +20006,8 @@ def clean_new_quiz_for_import(export):
           original_interaction_data,
           entry.get('interaction_type_slug', ''))
 
+    <<keep the feedback and the calculator>>
+
     clean_items.append({
       'position': item.get('position'),
       'points_possible': item.get('points_possible'),
@@ -19965,6 +20015,32 @@ def clean_new_quiz_for_import(export):
     })
 
   return {'items': clean_items}
+@
+
+Most questions have neither feedback nor a calculator, but Canvas returns the
+fields for all of them, so we keep them only when they say something.
+They must not disappear otherwise: the file would look complete, and the hints
+would be gone from any quiz made from it (issue~683).
+The feedback for each answer names the choices by their identifiers, which a
+question with a list of choices loses, so there it is the positions that must
+be the keys.
+<<keep the feedback and the calculator>>=
+feedback = {kind: text
+            for kind, text in (entry.get('feedback') or {}).items() if text}
+if feedback:
+  clean_entry['feedback'] = feedback
+
+names = {}
+if not isinstance(original_interaction_data.get('choices'), dict):
+  names = choice_positions(original_interaction_data)
+answer_feedback = {
+  str(names.get(key, key)): text
+  for key, text in (entry.get('answer_feedback') or {}).items() if text}
+if answer_feedback:
+  clean_entry['answer_feedback'] = answer_feedback
+
+if entry.get('calculator_type') not in (None, 'none'):
+  clean_entry['calculator_type'] = entry['calculator_type']
 @
 
 The [[clean_interaction_data]] function decides which identifiers may go.  The
@@ -20073,10 +20149,10 @@ clean['questions'] = clean_questions
 @
 
 The [[clean_scoring_data]] function converts UUID references in
-[[scoring_data.value]] to position indices.  It builds a mapping from the
+[[scoring_data]] to position indices.  It builds a mapping from the
 original UUIDs to positions, then replaces each UUID in the scoring data with
 the corresponding position.  This is the inverse of what [[ensure_uuids_in_entry]]
-does on import.
+does on import, and [[translate_scoring_data]] finds the references for both.
 
 Only the types whose identifiers we dropped need this treatment, which is why
 the conversion is guarded by the interaction type.  Ordering and matching
@@ -20094,31 +20170,10 @@ def clean_scoring_data(scoring_data, original_interaction_data, interaction_type
   if not scoring_data:
     return scoring_data
 
-  # For types that use UUID references in scoring_data.value,
-  # we convert to position indices
   if interaction_type in ('choice', 'multi-answer'):
-    value = scoring_data.get('value')
-    if value is None:
-      return scoring_data
-
-    <<map each choice identifier to its position>>
-
-    # Convert value(s) from UUIDs to position indices
-    if interaction_type == 'choice':
-      # Single correct answer
-      if value in uuid_to_position:
-        return {'value': uuid_to_position[value]}
-      return scoring_data
-    elif interaction_type == 'multi-answer':
-      # Multiple correct answers
-      if isinstance(value, list):
-        new_value = []
-        for v in value:
-          if v in uuid_to_position:
-            new_value.append(uuid_to_position[v])
-          else:
-            new_value.append(v)
-        return {'value': new_value}
+    positions = choice_positions(original_interaction_data)
+    return translate_scoring_data(
+      scoring_data, lambda reference: positions.get(reference, reference))
 
   return scoring_data
 @
@@ -20136,12 +20191,14 @@ renderers ask: the question of what shape [[choices]] is in gets one answer in
 this file, and answering it here also lets an export of bare identifier strings
 through, exactly as [[uuidify_choice_list]] lets one back in.
 
-<<map each choice identifier to its position>>=
-uuid_to_position = {}
-for index, (choice_id, choice) in enumerate(new_quiz_choice_pairs(
-    original_interaction_data.get('choices', [])), 1):
-  if choice_id:
-    uuid_to_position[choice_id] = new_quiz_choice_position(choice, index)
+<<functions>>=
+def choice_positions(interaction_data):
+  """Return the position of each choice, by the choice's identifier"""
+  return {
+    choice_id: new_quiz_choice_position(choice, index)
+    for index, (choice_id, choice) in enumerate(
+      new_quiz_choice_pairs(interaction_data.get('choices', [])), 1)
+    if choice_id}
 @
 
 Let's verify that on the structure this branch does not expect.  We hand it the
@@ -20243,6 +20300,115 @@ def test_multi_answer_survives_export_and_import():
 
   assert cleaned['scoring_data']['value'] == [1, 2, 4]
   assert choice_answer_texts(imported) == expected_texts
+@
+
+Feedback, partial points and the calculator must survive too (issue~683).
+We take a question as Canvas returned it for a quiz in a sandbox course, with
+short texts, and let it pass through JSON, as it does in a file.
+What must agree is which text and which points each choice has, whatever the
+choice is called.
+<<test functions>>=
+def canvas_choice_entry(**fields):
+  """A choice question in the form Canvas returns it."""
+  return {
+    'id': '229212', 'title': 'Pick', 'item_body': '<p>q</p>',
+    'interaction_type_slug': 'choice', 'calculator_type': 'none',
+    'interaction_data': {'choices': [
+      {'id': '11111111-0000-4000-8000-000000000001', 'position': 1,
+       'item_body': '<p>one</p>'},
+      {'id': '22222222-0000-4000-8000-000000000002', 'position': 2,
+       'item_body': '<p>two</p>'}]},
+    'scoring_data': {'value': '11111111-0000-4000-8000-000000000001'},
+    'scoring_algorithm': 'Equivalence', 'properties': {},
+    'feedback': {}, 'answer_feedback': {}, 'tag_associations': [],
+    'created_at': '2026-12-24T08:16:34.787Z', **fields}
+
+ANSWER_FEEDBACK = {'11111111-0000-4000-8000-000000000001': '<p>Yes</p>',
+                   '22222222-0000-4000-8000-000000000002': '<p>No</p>'}
+
+def exported_and_imported(entry):
+  """What --importable writes for `entry`, and what is then sent."""
+  exported = json.loads(json.dumps(
+    quizzes.clean_for_import({'items': [{'position': 1, 'entry': entry}]})))
+  cleaned = exported['items'][0]['entry']
+  return cleaned, quizzes.ensure_uuids_in_entry(cleaned)
+
+def by_choice_text(entry, named):
+  """Replace the choice ids that are keys of `named` by the choices' texts."""
+  choices = entry['interaction_data']['choices']
+  texts = {choice['id']: choice['item_body'] for choice in (
+    choices.values() if isinstance(choices, dict) else choices)}
+  return {texts[choice_id]: value for choice_id, value in named.items()}
+
+@pytest.mark.parametrize("kind, value", [
+  ('choice', '11111111-0000-4000-8000-000000000001'),
+  ('multi-answer', ['11111111-0000-4000-8000-000000000001'])])
+def test_feedback_survives_export_and_import(kind, value):
+  feedback = {'neutral': '<p>Hint</p>', 'correct': '<p>C</p>',
+              'incorrect': '<p>I</p>'}
+  cleaned, imported = exported_and_imported(canvas_choice_entry(
+    interaction_type_slug=kind, scoring_data={'value': value},
+    feedback=feedback, answer_feedback=ANSWER_FEEDBACK))
+
+  assert cleaned['feedback'] == imported['feedback'] == feedback
+  assert cleaned['answer_feedback'] == {'1': '<p>Yes</p>', '2': '<p>No</p>'}
+  assert by_choice_text(imported, imported['answer_feedback']) == {
+    '<p>one</p>': '<p>Yes</p>', '<p>two</p>': '<p>No</p>'}
+
+def test_points_for_each_answer_survive_export_and_import():
+  first, second = ANSWER_FEEDBACK
+  cleaned, imported = exported_and_imported(canvas_choice_entry(
+    scoring_algorithm='VaryPointsByAnswer',
+    scoring_data={'value': second, 'values': [
+      {'value': first, 'points': 0.5}, {'value': second, 'points': 1}]}))
+
+  assert cleaned['scoring_data'] == {'value': 2, 'values': [
+    {'value': 1, 'points': 0.5}, {'value': 2, 'points': 1}]}
+  assert by_choice_text(imported, {
+    answer['value']: answer['points']
+    for answer in imported['scoring_data']['values']}) == {
+      '<p>one</p>': 0.5, '<p>two</p>': 1}
+  assert choice_answer_texts(imported) == ['<p>two</p>']
+
+def test_calculator_survives_export_and_import():
+  cleaned, imported = exported_and_imported(
+    canvas_choice_entry(calculator_type='basic'))
+  assert cleaned['calculator_type'] == imported['calculator_type'] == 'basic'
+
+def test_export_leaves_out_what_says_nothing():
+  cleaned, _ = exported_and_imported(canvas_choice_entry(
+    feedback={'neutral': '', 'correct': None}))
+  assert set(cleaned) == {
+    'title', 'item_body', 'interaction_type_slug', 'interaction_data',
+    'scoring_data', 'scoring_algorithm', 'properties'}
+
+def test_true_false_answer_feedback_keeps_its_keys():
+  feedback = {'true': '<p>T</p>', 'false': '<p>F</p>'}
+  cleaned, imported = exported_and_imported(canvas_choice_entry(
+    interaction_type_slug='true-false', scoring_data={'value': True},
+    interaction_data={'true_choice': 'True', 'false_choice': 'False'},
+    answer_feedback=feedback))
+  assert cleaned['answer_feedback'] == imported['answer_feedback'] == feedback
+
+def test_answer_feedback_follows_renamed_choices():
+  """An ordering question keeps its ids in the file and gets new ones."""
+  cleaned, imported = exported_and_imported(canvas_choice_entry(
+    interaction_type_slug='ordering', scoring_data={'value': ['b', 'a']},
+    interaction_data={'choices': {
+      'a': {'id': 'a', 'item_body': 'A'}, 'b': {'id': 'b', 'item_body': 'B'}}},
+    answer_feedback={'a': '<p>Last</p>'}))
+  assert cleaned['answer_feedback'] == {'a': '<p>Last</p>'}
+  assert by_choice_text(imported, imported['answer_feedback']) == {
+    'A': '<p>Last</p>'}
+
+def test_a_choice_id_is_not_mistaken_for_a_position():
+  """Ids written by hand may be numbers, in an order of their own."""
+  imported = quizzes.ensure_uuids_in_entry(canvas_choice_entry(
+    interaction_data={'choices': [
+      {'id': '2', 'item_body': 'A'}, {'id': '1', 'item_body': 'B'}]},
+    scoring_data={'value': '2'}, answer_feedback={'2': '<p>Yes</p>'}))
+  assert by_choice_text(imported, imported['answer_feedback']) == {
+    'A': '<p>Yes</p>'}
 @
 
 \subsubsection{Cleaning Classic Quiz exports}
