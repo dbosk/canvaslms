@@ -444,12 +444,15 @@ That is why we first resolve the owning course and then turn the group members
 into a set of identifiers.
 
 <<resolve [[group]] members in the owning [[course]]>>=
-try:
-  course = group.course
-except AttributeError:
-  course = group.category.course
-
+course = group_course(group)
 member_ids = group_member_ids(group)
+<<functions>>=
+def group_course(group):
+  """Return the course that `group` belongs to, directly or by its category"""
+  try:
+    return group.course
+  except AttributeError:
+    return group.category.course
 @
 
 There are two ways to learn who is in a group.
@@ -1920,10 +1923,14 @@ We note that we need the roles.
 Sometimes we want to be able to filter based on role.
 However, most of the time, we just want the students, so we'll default to that.
 
-The role only ever narrows the lookup by identifier, so it belongs to [[-u]];
-it says nothing about group membership, which Canvas already resolves for us.
-Selecting by group therefore ignores it, as we note in
-\cref{sec:user-or-group-option}.
+A role is a property of the enrolment in the course, so it applies to a lookup
+of the course's users.
+The members of a group come from somewhere else, and there the default must not
+narrow the selection: whoever asks for a group wants its members
+(\cref{sec:user-or-group-option}).
+But a role that the user asks for must apply to them too.
+The value alone cannot tell the two apart, since [[-r student]] sets what is
+the default anyway, so the option also notes that it was given.
 <<user roles option doc>>=
 The `role` option allows specifying which roles to include, for instance
 students or TAs.
@@ -1931,9 +1938,16 @@ students or TAs.
 parser.add_argument("-r", "--role",
   choices={"teacher", "student", "student_view",
            "ta", "observer", "designer"},
-  default="student",
+  default="student", action=RoleAction,
   help=argparse.SUPPRESS if suppress_help else
-    "Includes only users in this role, defaults to student.")
+    "Includes only users in this role, defaults to student. "
+    "Members of a group are of any role unless this is given.")
+<<functions>>=
+class RoleAction(argparse.Action):
+  """Store the role, and in `role_given` that the user asked for it"""
+  def __call__(self, parser, namespace, values, option_string=None):
+    setattr(namespace, self.dest, values)
+    namespace.role_given = True
 @
 
 \subsection{The group option}
@@ -2139,20 +2153,40 @@ and [[filter_users_by_regex]] treats both as matching everything, so the
 intersection degenerates to the plain group selection on its own.
 That is why the same two lines serve all three combinations.
 
-Note also what does \emph{not} carry over: [[-r]] restricts an enrolment
-lookup, and group membership is not one.
-Canvas has already decided who is in a group, so the role plays no part here.
+The role takes more, since a group lists its members without their
+enrolments.
+We used to ignore [[-r]] here, so [[-r ta -G 'Group X']] selected the students
+of the group as well, and with [[grade]] graded them.
+When a role was asked for---the default does not count, for the reason we gave
+where we defined the option---we look it up on the roster of the group's
+course, as the listing of users by group does, and keep the members found
+there.
+Without [[-r]], Canvas has already decided who is in a group, and we neither
+filter nor pay for the roster.
 <<return the group members matching the user regex>>=
 users = list()
+with_role = {}
 for group in process_group_options(canvas, args):
   group_users = list(group.get_users())
   for user in group_users:
     canvaslms.cli.utils.ensure_user_attrs(user)
+  if getattr(args, "role_given", False):
+    <<keep the [[group_users]] who have the role in the group's course>>
   users.extend(filter_users_by_regex(group_users, args.user))
 
 if not users:
   raise canvaslms.cli.EmptyListError("No users found in the specified groups")
 return users
+@
+
+Many groups share a course, so we look up each course once.
+<<keep the [[group_users]] who have the role in the group's course>>=
+course = group_course(group)
+if course.id not in with_role:
+  with_role[course.id] = {
+    user.id for user in list_users([course], [args.role])}
+group_users = [user for user in group_users
+               if user.id in with_role[course.id]]
 @
 
 Normalizing the members before matching is not optional:
@@ -2237,6 +2271,29 @@ def test_group_alone_keeps_every_member(self, monkeypatch):
     result = users_module.process_user_or_group_option(None, args)
 
     assert len(result) == 2
+@
+
+With a role the group of a student and a TA shrinks to one of them, also when
+the role asked for is the default one.
+The enrolments come from the course's roster, the members from the group.
+<<user or group option test methods>>=
+@pytest.mark.parametrize("role, name", [("ta", "Tove Assistant"),
+                                        ("student", "Alice Student")])
+def test_role_narrows_the_group_members(self, monkeypatch, role, name):
+    group = self.group_of(monkeypatch, "Tove Assistant", "Alice Student")
+    group.course = Course(MagicMock(), {"id": 1, "name": "Course",
+                                        "course_code": "C1"})
+    stub_canvas_method(group.course, "get_users", [
+        User(MagicMock(), {"id": 100 + index, "name": name,
+                           "enrollments": [{"type": kind}]})
+        for index, (name, kind) in enumerate([
+            ("Tove Assistant", "TaEnrollment"),
+            ("Alice Student", "StudentEnrollment")])])
+    args = self.parser().parse_args(["-G", "Group X", "-r", role])
+
+    result = users_module.process_user_or_group_option(None, args)
+
+    assert [user.name for user in result] == [name]
 @
 
 Finally, requiring a selection: a group alone must satisfy it, while a bare
