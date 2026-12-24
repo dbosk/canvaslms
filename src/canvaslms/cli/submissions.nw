@@ -93,6 +93,7 @@ from canvasapi.submission import Submission
 from canvasapi.user import User
 
 import canvasapi
+import json
 import responses
 import sys
 
@@ -5110,16 +5111,17 @@ def format_rubric(submission, json_format=False):
   else:
     result = ""
 
+  rubric = submission.assignment.rubric or []
+  names = dict(zip([criterion["id"] for criterion in rubric],
+                   rubric_entry_keys(rubric)))
   for crit_id, rating_data in submission.rubric_assessment.items():
-    criterion = get_criterion(crit_id, submission.assignment.rubric)
+    points = rating_data.get("points")
+    comments = rating_data.get("comments") or ""
+    criterion = get_criterion(crit_id, rubric)
     if criterion is None:
       <<handle missing criterion>>
       continue
     rating = get_rating(rating_data.get("rating_id"), criterion)
-    try:
-      comments = rating_data["comments"]
-    except KeyError:
-      comments = ""
 
     <<add [[criterion]], [[rating]] and [[comments]] to [[result]]>>
 
@@ -5129,43 +5131,67 @@ def format_rubric(submission, json_format=False):
   <<return [[result]] in the requested format>>
 @
 
+The points are those of the assessment, never those of the rating.
+The two are often equal, which is why this function could show the rating's
+points for a long time without anyone noticing.
+But a rating of a criterion with ranges covers many points
+(\cref{sec:rubric-resolve}): a student who got 3.5 points within a rating worth
+up to 5 was shown with 5.
+What is shown is also what [[--rubric-file]] reads back, so exporting an
+assessment and importing it unchanged raised that student to 5.
+And a grader who gives points that belong to no rating leaves an assessment
+without one, and then the points disappeared together with the rating.
+
+We name the criteria as the grading file does (\cref{sec:grade-interactive}):
+by the description, or by the ID when two criteria share a description, as the
+second would otherwise replace the first in the JSON output.
+
 Sometimes Canvas is missing some data.
 A rubric criterion referenced in the assessment may have been removed from the
 rubric after grading, in which case [[get_criterion]] returns [[None]].
 We output a placeholder for missing criteria so the user knows grading data
-existed for a now-deleted criterion.
+existed for a now-deleted criterion, and with it all that is left of it: the
+points and the comment.
 <<handle missing criterion>>=
 if json_format:
   result[f"[removed criterion {crit_id}]"] = {
     "rating": None,
-    "points": rating_data.get("points"),
-    "comments": rating_data.get("comments", "")
+    "points": points,
+    "comments": comments
   }
 else:
-  points = rating_data.get("points", "-")
-  result += f"- [removed criterion]: {points} points\n\n"
+  result += f"- [removed criterion]: {'-' if points is None else points} " \
+            f"points\n"
+  <<add [[comments]] to the Markdown [[result]]>>
+  result += "\n"
 @
 
-Similarly, an individual rating may be missing.
-So we add it only if it exists.
+Similarly, an individual rating may be missing, and so may the points: a
+grader can comment on a criterion without assessing it.
+So we show each of them only if it exists.
 <<add [[criterion]], [[rating]] and [[comments]] to [[result]]>>=
 if json_format:
-  result[criterion["description"]] = {
+  result[names[crit_id]] = {
     "rating": rating["description"] if rating else None,
-    "points": rating["points"] if rating else None,
+    "points": points,
     "comments": comments
   }
 else:
   result += f"- {criterion['description']}: "
   if rating:
-    result += f"{rating['description']} ({rating['points']})"
+    result += rating["description"]
+    if points is not None:
+      result += f" ({points})"
+  elif points is not None:
+    result += f"{points} points"
   else:
     result += "-"
   result += "\n"
-  if comments:
-    result += textwrap.indent(textwrap.fill(f"- Comment: {comments}"),
-                              "  ")
-    result += "\n"
+  <<add [[comments]] to the Markdown [[result]]>>
+<<add [[comments]] to the Markdown [[result]]>>=
+if comments:
+  result += textwrap.indent(textwrap.fill(f"- Comment: {comments}"), "  ")
+  result += "\n"
 @
 
 The two accumulators have different types, so they cannot share a return
@@ -5308,6 +5334,89 @@ class TestRubricOutput:
         assert "# Rubric assessment" in result
         assert "- Correctness: OK (1.0)" in result
         assert "- Comment: Well done" in result
+
+    <<awarded points test methods>>
+@
+
+Then the cases where the assessment says something else than the rubric.
+We assess a criterion with ranges at 3.5 points, one with points only, one
+with a comment only, two that share a description, and one that the rubric no
+longer has.
+<<awarded points test methods>>=
+UNEVEN_RUBRIC = [
+    {"id": "_r", "description": "Report", "points": 5.0,
+     "criterion_use_range": True,
+     "ratings": [{"id": "_good", "points": 5.0, "description": "Good"},
+                 {"id": "_weak", "points": 2.0, "description": "Weak"}]},
+    {"id": "_s", "description": "Style", "points": 5.0,
+     "ratings": [{"id": "_full", "points": 5.0, "description": "Full"}]},
+    {"id": "_n", "description": "Names", "points": 1.0, "ratings": []},
+    {"id": "_t1", "description": "Task", "points": 1.0, "ratings": []},
+    {"id": "_t2", "description": "Task", "points": 1.0, "ratings": []},
+]
+
+UNEVEN_ASSESSMENT = {
+    "_r": {"rating_id": "_good", "points": 3.5, "comments": None},
+    "_s": {"points": 4.0, "comments": "Almost"},
+    "_n": {"comments": "Not assessed"},
+    "_t1": {"points": 1.0},
+    "_t2": {"points": 0.0},
+}
+
+def make_uneven(self, **more):
+    """A submission whose awarded points are not those of the ratings"""
+    submission = self.make_submission()
+    submission.assignment.rubric = self.UNEVEN_RUBRIC
+    submission.rubric_assessment = {**self.UNEVEN_ASSESSMENT, **more}
+    return submission
+
+def test_the_awarded_points_are_shown(self):
+    """The points are the student's, not those of the rating"""
+    result = format_rubric(self.make_uneven())
+
+    assert "- Report: Good (3.5)" in result
+    assert "- Style: 4.0 points\n  - Comment: Almost" in result
+    assert "- Names: -\n  - Comment: Not assessed" in result
+
+def test_json_keeps_every_criterion_and_its_points(self):
+    result = format_rubric(self.make_uneven(), json_format=True)
+
+    assert {name: entry["points"] for name, entry in result.items()} == {
+        "Report": 3.5, "Style": 4.0, "Names": None, "_t1": 1.0, "_t2": 0.0}
+
+def test_exported_assessment_imports_unchanged(self):
+    """view --json followed by grade --rubric-file changes nothing"""
+    submission = self.make_uneven()
+    exported = format_submission(submission,
+                                 json_format=True)["rubric_assessment"]
+
+    update = resolve_rubric_specs(
+        rubric_specs_from_data(json.loads(json.dumps(exported))),
+        self.UNEVEN_RUBRIC)
+
+    def without_blanks(assessment):
+        return {criterion_id: {key: value for key, value in fields.items()
+                               if value not in (None, "")}
+                for criterion_id, fields in assessment.items()}
+    assert without_blanks(merge_rubric_assessment(
+        submission.rubric_assessment, update)) \
+        == without_blanks(self.UNEVEN_ASSESSMENT)
+
+def test_removed_criterion_keeps_its_comment(self):
+    """What the grader wrote outlives the criterion it was about"""
+    removed = {"_x": {"points": 1.0, "comments": "Too long"}}
+
+    result = format_rubric(self.make_uneven(**removed))
+
+    assert "- [removed criterion]: 1.0 points\n  - Comment: Too long" \
+        in result
+
+def test_assessment_of_a_removed_rubric(self):
+    """An assignment without its rubric still shows the assessment"""
+    submission = self.make_submission()
+    submission.assignment.rubric = None
+
+    assert "- [removed criterion]: 1.0 points" in format_rubric(submission)
 @
 
 
