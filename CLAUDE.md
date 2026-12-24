@@ -996,6 +996,7 @@ silently (`src/canvaslms/cli/quizzes.nw`):
   `quiz_settings_from_dict` and by the front matter readers), like those of an
   assignment: a time without a zone is local, an unreadable date is an error
   before anything is written. A new date setting goes in `QUIZ_DATES`.
+  `published` is read there too: the string "false" is false.
 - Warnings about the file go through `content.warn_once`, since one file is applied
   to many quizzes.
 
