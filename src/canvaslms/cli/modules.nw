@@ -2830,10 +2830,13 @@ def item_matcher(course, item_type, item_id):
     return (item.type, item.content_id) == ('Assignment', item_id)
   return is_assignment
 
+def find_module_items(module, matches):
+  """Return the items of `module` that `matches`, in order."""
+  return [item for item in list_module_items(module) if matches(item)]
+
 def find_module_item(module, matches):
   """Return the first item of `module` that `matches`, or None."""
-  return next((item for item in list_module_items(module) if matches(item)),
-              None)
+  return next(iter(find_module_items(module, matches)), None)
 @
 
 A failed lookup leaves us not knowing whether the quiz we met is ours.
@@ -3559,6 +3562,16 @@ What counts as \enquote{the same item} cannot mean one thing when we list an
 item's modules and another when we change them, so the test is the one of
 \cref{sec:item-matcher}.
 
+A module may have the same content twice.
+A teacher can do that in Canvas and with [[--allow-duplicate]] of
+[[modules add-item]], but we have also done it ourselves, before we
+recognised a renamed page and the quiz behind an assignment
+(\cref{sec:page-url-resolution,sec:assignment-items}).
+The list of modules in a file cannot express it: the item is in the module or
+it is not.
+So the first copy is the item that the file describes, and we keep the others
+in [[extra_copies]].
+
 The error is reported here rather than raised.
 Our callers have written the page or the assignment by now, some of them are in
 the middle of a loop over several, and to all of them the modules are the last
@@ -3566,11 +3579,14 @@ step: they have nothing better to do than to go on with the next.
 <<find the current item of each module>>=
 try:
   matches = item_matcher(course, item_type, item_id)
-  current_items = {module.id: find_module_item(module, matches)
-                   for module in all_modules}
+  copies = {module.id: find_module_items(module, matches)
+            for module in all_modules}
 except ModuleItemsError as e:
   canvaslms.cli.fail(f"{e}. The modules of the {kind} are left as they were")
   return added, removed, moved, required
+current_items = {module_id: next(iter(items), None)
+                 for module_id, items in copies.items()}
+extra_copies = {module_id: items[1:] for module_id, items in copies.items()}
 @
 
 Let's verify the duplicate this recognition exists to prevent.
@@ -3751,6 +3767,7 @@ for module in all_modules:
   item = current_items[module.id]
   if module.id not in matching_module_ids or item is None:
     continue
+  <<warn about the extra copies in [[module]]>>
   position = desired_positions.get(module.id, item.position)
   if item.position != position:
     with canvaslms.cli.or_fail(
@@ -3766,7 +3783,22 @@ for module in all_modules:
       required.append(module.name)
 @
 
+Where the item should be we leave the extra copies, since the teacher may want
+them, and say that they are there.
+[[modules remove-item]] can take one of them by its ID.
+<<warn about the extra copies in [[module]]>>=
+if extra_copies[module.id]:
+  extra = ", ".join(f"item {copy.id}" for copy in extra_copies[module.id])
+  canvaslms.cli.warn(
+    f"The {kind} is {1 + len(extra_copies[module.id])} times in module "
+    f"'{module.name}'. Only the first is changed; remove the rest ({extra}) "
+    "with 'canvaslms modules remove-item' if they are there by mistake")
+@
+
 When removing, we call [[delete()]] on the module item object.
+A file that says that the item is not in the module is only right when every
+copy is gone, so we delete them all, and count the module as done if none was
+refused.
 An item we keep because it is not where it should be is a removal the user
 asked for and did not get, so it is a failure, also when all that went wrong is
 a pattern without a module.
@@ -3781,10 +3813,14 @@ for module in all_modules:
     canvaslms.cli.fail(f"Kept the {kind} in module '{module.name}', since it "
                        "is not in all the modules it should be in instead")
     continue
-  with canvaslms.cli.or_fail(
-      f"remove the {kind} from module '{module.name}'"):
-    item.delete()
-    invalidate_module_items(module)
+  left = 1 + len(extra_copies[module.id])
+  for copy in [item, *extra_copies[module.id]]:
+    with canvaslms.cli.or_fail(
+        f"remove the {kind} from module '{module.name}'"):
+      copy.delete()
+      invalidate_module_items(module)
+      left -= 1
+  if not left:
     removed.append(module.name)
 @
 
@@ -4182,6 +4218,53 @@ def test_a_list_with_a_module_moves_the_quiz_of_an_assignment(failures):
 
   assert update_item_modules(course, 'Assignment', 2, ["^Week 2$"]) == (
     ["Week 2"], ["Week 1"], [], [])
+  assert failures == []
+@
+
+When the quiz is in Week~1 twice, both copies go.
+If one cannot be removed, the quiz is still in the module and we must not say
+otherwise.
+When the quiz stays, so do both copies, and the second is named.
+<<test functions>>=
+def two_copies(refuse_first=False):
+  """Return a course with two copies of quiz 22 in Week 1, and the copies."""
+  copies = [make_module_item(position, title="Test", item_type="Quiz",
+                             content_id=22, id=50 + position)
+            for position in (1, 2)]
+  if refuse_first:
+    copies[0].delete.side_effect = canvasapi.exceptions.Forbidden("no")
+  course = make_course([make_cached_module("Week 1", 11, copies),
+                        make_cached_module("Week 2", 12, [])])
+  return course, copies
+
+@pytest.mark.parametrize("specs, added", [([], []),
+                                          (["^Week 2$"], ["Week 2"])])
+def test_every_copy_of_an_item_is_removed(failures, caplog, specs, added):
+  course, copies = two_copies()
+
+  assert update_item_modules(course, 'Quiz', 22, specs) == (
+    added, ["Week 1"], [], [])
+  assert [copy.delete.call_count for copy in copies] == [1, 1]
+  assert failures == [] and caplog.text == ""
+
+def test_a_copy_that_cannot_be_removed_leaves_the_item_in_the_module(failures):
+  course, copies = two_copies(refuse_first=True)
+
+  assert update_item_modules(course, 'Quiz', 22, []) == ([], [], [], [])
+  assert [copy.delete.call_count for copy in copies] == [1, 1]
+  assert len(failures) == 1
+  assert "remove the quiz from module 'Week 1'" in failures[0]
+
+def test_extra_copies_of_a_kept_item_are_named(failures, caplog):
+  course, copies = two_copies()
+
+  assert update_item_modules(course, 'Quiz', 22, [
+    {"module": "^Week 1$", "position": 5}]) == ([], [], ["Week 1"], [])
+  copies[0].edit.assert_called_once_with(module_item={'position': 5})
+  copies[1].edit.assert_not_called()
+  assert [copy.delete.call_count for copy in copies] == [0, 0]
+  assert caplog.text.count("The quiz is 2 times in module 'Week 1'") == 1
+  assert "item 52" in caplog.text
   assert failures == []
 @
 
