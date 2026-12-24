@@ -938,6 +938,20 @@ the sandbox.
 
 - Raise `canvaslms.cli.EmptyListError` when no results match filters
 - Main CLI catches this and exits with code 1 (suppressed if `-q/--quiet`)
+- `err(rc, msg)` ends the program, `warn(msg)` leaves the exit status at 0.
+  A command that fails at one of several things reports it with `fail(msg)`, or
+  `with canvaslms.cli.or_fail("move X in Y"):` around the request, and does the
+  rest; `main()` then exits with 1. Never use `warn` for something the user
+  asked for and did not get
+- Module items are read through `modules.list_module_items`, which raises
+  `ModuleItemsError` (`main()` prints it and exits with 1); never treat an
+  unreadable module as an empty one
+- A module lists a graded Classic Quiz or discussion under the type and ID of
+  the quiz or topic: compare assignments with module items through
+  `modules.assignment_item_keys` or `modules.item_matcher`, never by
+  `content_id` alone
+- Find everything a command will change before changing anything
+  (`modules_to_change`, `items_to_change`)
 
 ### Cache Freshness
 
