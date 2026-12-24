@@ -893,12 +893,24 @@ def assignments_list_command(config, canvas, args):
 We then simply get the filtered list from the processing of the assignment 
 options, stored in [[assignment_list]] above.
 Then we will print the most useful attributes.
+
+The dates are those of the whole class (\cref{sec:base-dates}).
+Canvas gives us those of an override instead, and a list that shows one
+student's deadline as everyone's would be wrong.
+The help says so, and that some students may have other dates; a warning would
+come on every run in a course where a student has a longer deadline.
+It costs one request for each assignment with overrides, and none for the
+others.
 <<assignments help on output format>>=
 "Output, CSV-format: "
 "<course> <assignment group> <assignment name> "
-"<due date> <unlock at> <lock at>"
+"<due date> <unlock at> <lock at>. "
+"The dates are those of the whole class. Students, sections or groups that "
+"have been given other dates are not shown; if only they have dates, the "
+"dates are empty."
 <<write assignments by assignment group to output>>=
 for assignment in assignment_list:
+  assignment = with_base_dates_or_stop(assignment, warn=False)
   # Get assignment group name safely
   if hasattr(assignment, 'assignment_group') and assignment.assignment_group:
     group_name = assignment.assignment_group.name
@@ -1574,24 +1586,38 @@ def base_dates(course, assignment):
   return {field: getattr(assignment, field)
           for field in ASSIGNMENT_DATE_ATTRIBUTES}
 
-def with_base_dates(assignment):
+def with_base_dates(assignment, warn=True):
   """Return `assignment` with the dates of the whole class.
 
-  Warns if it has overrides, since they are not shown. The object given may
-  be the cached one, so it is not changed: the result is then a copy.
+  Warns if it has overrides, since they are not shown, unless `warn` is
+  false. The object given may be the cached one, so it is not changed: the
+  result is then a copy.
   """
   if not assignment.has_overrides:
     return assignment
   dates = base_dates(assignment.course, assignment)
-  canvaslms.cli.content.warn_once(
-      f"'{assignment.name}' in {assignment.course.course_code} has other "
-      f"dates for some students or sections. Only the dates of the whole "
-      f"class are shown here, the others are in the web interface: "
-      f"{assignment.html_url}")
+  if warn:
+    canvaslms.cli.content.warn_once(
+        f"'{assignment.name}' in {assignment.course.course_code} has other "
+        f"dates for some students or sections. Only the dates of the whole "
+        f"class are shown here, the others are in the web interface: "
+        f"{assignment.html_url}")
   assignment = copy.copy(assignment)
   for field, value in dates.items():
     setattr(assignment, field, value)
   return assignment
+@
+
+A command that only shows assignments stops if Canvas does not answer.
+The dates we do have are those of an override, and printing them would be the
+mistake that we are here to avoid.
+<<functions>>=
+def with_base_dates_or_stop(assignment, warn=True):
+  """Like with_base_dates, but end the command if Canvas does not answer."""
+  try:
+    return with_base_dates(assignment, warn)
+  except CanvasException as e:
+    canvaslms.cli.err(1, f"Cannot get the dates of '{assignment.name}': {e}")
 @
 
 Let's verify that the cached object keeps what Canvas said, that an
@@ -1630,6 +1656,33 @@ def test_an_assignment_without_overrides_is_not_fetched_again(
   assert base_dates(rubric_server.course, listed) == CLASS_DATES
   assert with_base_dates(listed) is listed
   assert caplog.records == []
+
+def test_the_list_has_the_dates_of_the_class(rubric_server, capsys, caplog):
+  rubric_server.add_assignment("Exam", due_at="2026-12-15T22:59:00Z")
+  number = lab_with_override(rubric_server)
+  with patch.object(rubric_server.course, "get_assignment",
+                    wraps=rubric_server.course.get_assignment) as fetched:
+    rows = [line.split("\t") for line in exported(
+        rubric_server, capsys, command="list").splitlines()]
+  shown = {row[2]: row[3:] for row in rows}
+  local = canvaslms.cli.utils.format_local_time
+  assert shown == {
+      "Exam": [local("2026-12-15T22:59:00Z"), local(None), local(None)],
+      "Lab": [local(CLASS_DATES[field])
+              for field in ("due_at", "unlock_at", "lock_at")]}
+  assert [call.args[0] for call in fetched.call_args_list] == [number]
+  assert caplog.records == []
+
+def test_the_list_never_has_the_dates_of_an_override(rubric_server, capsys,
+                                                     caplog):
+  lab_with_override(rubric_server)
+  with patch.object(rubric_server.course, "get_assignment",
+                    side_effect=CanvasException("Unavailable")), \
+       pytest.raises(SystemExit) as exit_info:
+    exported(rubric_server, capsys, command="list")
+  assert exit_info.value.code == 1
+  assert "Cannot get the dates of 'Lab'" in caplog.text
+  assert "Lab" not in capsys.readouterr().out
 @
 
 
@@ -1675,10 +1728,7 @@ All these forms show the dates of the whole class (\cref{sec:base-dates}).
 If Canvas doesn't give us those, we stop: a file with other dates would change
 the deadline when it is pushed.
 <<show the dates of the whole class>>=
-try:
-  assignment = with_base_dates(assignment)
-except CanvasException as e:
-  canvaslms.cli.err(1, f"Cannot get the dates of '{assignment.name}': {e}")
+assignment = with_base_dates_or_stop(assignment)
 @
 
 \subsection{Check if we should use styles}
@@ -2652,15 +2702,16 @@ def test_a_mistake_in_the_editor_can_be_corrected(rubric_server, user_who):
   assert shown[1] == wrong and shown[3] == wrong
   assert rubric_server.assignments[number]["name"] == "Exam"
 
-def exported(server, capsys, *arguments):
-  """Return what `assignments view` writes to a file."""
+def exported(server, capsys, *arguments, command="view"):
+  """Return what `assignments view`, or another command, writes to a file."""
   parser = argparse.ArgumentParser()
   add_command(parser.add_subparsers())
-  args = parser.parse_args(["assignments", "view", "-c", "SBX101",
-                            "--no-link-translation", *arguments])
+  args = parser.parse_args(["assignments", command, "-c", "SBX101",
+                            *arguments])
+  args.delimiter, args.no_link_translation = "\t", True
   with patch("canvaslms.cli.assignments.courses.process_course_option",
              return_value=[server.course]):
-    assignments_view_command({}, MagicMock(), args)
+    args.func({}, MagicMock(), args)
   return capsys.readouterr().out
 
 def test_no_file_is_written_without_the_dates_of_the_class(rubric_server,
