@@ -937,8 +937,11 @@ the sandbox.
 ### Files with Front Matter
 
 Pages, assignments, announcements and the syllabus share the functions in
-`content.nw` (quizzes read their front matter in `quizzes.nw`, which has none
-of these checks). Content is carried through or the user hears what is not:
+`content.nw`. Quizzes use its editor functions, `value_errors` and `warn_once`,
+but check their keys themselves (`quiz_front_matter_errors`, and
+`warn_unknown_settings`, which warns about a misspelt key and sends it, since
+Canvas takes quiz settings that it does not document); see Quiz Files. Content
+is carried through or the user hears what is not:
 - Their commands pass front matter through `content.attribute_errors` (a
   wrapper per type: `page_errors`, `assignment_errors`, ...) before anything
   is written, both for `-f` and as the `check` of the editor functions. A key
@@ -989,6 +992,10 @@ silently (`src/canvaslms/cli/quizzes.nw`):
 - Update a New Quiz only through `update_new_quiz`: Canvas replaces
   `multiple_attempts` and `result_view_settings` as a whole, so it merges them
   over a fresh read, and Canvas refuses `published` alone, so it adds the title.
+- Dates are read where the settings enter (`read_setting_values`, called by
+  `quiz_settings_from_dict` and by the front matter readers), like those of an
+  assignment: a time without a zone is local, an unreadable date is an error
+  before anything is written. A new date setting goes in `QUIZ_DATES`.
 - Warnings about the file go through `content.warn_once`, since one file is applied
   to many quizzes.
 

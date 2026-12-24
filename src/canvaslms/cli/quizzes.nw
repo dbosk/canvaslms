@@ -47,7 +47,8 @@ import re
 import shlex
 import sys
 import urllib.parse
-from datetime import datetime, timedelta
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -267,9 +268,10 @@ students to keep trying without revealing the answers.
 
 You can also schedule when students see whether their answers were right,
 using [[show_item_response_correctness_at]] and
-[[hide_item_response_correctness_at]] with ISO 8601 timestamps, and when they
-see their answers, using [[show_item_responses_at]] and
-[[hide_item_responses_at]].
+[[hide_item_response_correctness_at]], and when they see their answers, using
+[[show_item_responses_at]] and [[hide_item_responses_at]].  These are dates
+like [[due_at]], such as [[2027-01-15 13:00]], which is local time
+(\cref{sec:quiz-file-dates}).
 
 \subsection{Adding questions separately}
 
@@ -497,6 +499,7 @@ subcommands:
 <<[[quizzes.py]]>>=
 import argparse
 import contextlib
+import copy
 import csv
 import difflib
 import hashlib
@@ -8869,12 +8872,13 @@ CANVAS_ERRORS_BY_STATUS = {
 @
 
 A date can reach us as a Python object rather than a string.  YAML reads an
-unquoted [[due_at: 2026-11-27T23:59:00Z]], in a file or in the editor's front
-matter, as a [[datetime]], and [[2026-11-20]] as a [[date]].  The form
-encoding sent them as ISO 8601 strings, since [[canvasapi]] converted a
-[[datetime]] and [[requests]] wrote a [[date]] with [[str]].  [[json]]
-refuses both, which made the whole request fail, so we give them as the same
-ISO strings.
+unquoted [[2026-11-27T23:59:00Z]] as a [[datetime]] and [[2026-11-20]] as a
+[[date]].  Those of the date settings are strings by now
+(\cref{sec:quiz-file-dates}), but a quiz can also have a date for its
+[[title]].  The form encoding sent them as ISO 8601 strings, since
+[[canvasapi]] converted a [[datetime]] and [[requests]] wrote a [[date]] with
+[[str]].  [[json]] refuses both, which made the whole request fail, so we give
+them as the same ISO strings.
 <<functions>>=
 def json_date(value):
   """Return a date or time as its ISO 8601 string, for json.dumps"""
@@ -9031,23 +9035,20 @@ def test_a_failed_update_is_reported_as_a_failure(caplog):
 @
 
 The other settings must reach Canvas as the same JSON values the form used to
-carry, with the time limit still translated, and dates that YAML read as
-Python objects as ISO 8601 strings:
+carry, with the time limit still translated, and what YAML read as a date as
+an ISO 8601 string:
 <<test functions>>=
 @responses.activate
-def test_unquoted_yaml_dates_reach_canvas_as_iso_strings():
+def test_a_title_that_yaml_reads_as_a_date_reaches_canvas():
   posted = responses.post(f"{NEW_QUIZZES_API}/courses/1/quizzes",
                           json={'id': 7})
   course = wrapped_course()
-  settings = yaml.safe_load("title: Exam\n"
-                            "due_at: 2026-11-27T23:59:00Z\n"
-                            "unlock_at: 2026-11-20\n")
+  settings = yaml.safe_load("title: 2026-11-20\n")
 
   assert quizzes.create_new_quiz(course, course._requester, settings)
 
   sent = json.loads(posted.calls[0].request.body)['quiz']
-  assert sent['due_at'] == '2026-11-27T23:59:00+00:00'
-  assert sent['unlock_at'] == '2026-11-20'
+  assert sent['title'] == '2026-11-20'
 
 def test_json_body_nests_the_documented_parameter_names():
   params = quizzes.build_new_quiz_api_params(
@@ -9868,19 +9869,19 @@ QUIZ_SCHEMA = {
         'default': None,
         'required': False,
         'canvas_attr': 'due_at',
-        'description': 'Due date (ISO 8601 datetime)'
+        'description': 'Due date (local time unless it has a time zone)'
     },
     'unlock_at': {
         'default': None,
         'required': False,
         'canvas_attr': 'unlock_at',
-        'description': 'Available from date (ISO 8601 datetime)'
+        'description': 'Available from (local time unless it has a time zone)'
     },
     'lock_at': {
         'default': None,
         'required': False,
         'canvas_attr': 'lock_at',
-        'description': 'Available until date (ISO 8601 datetime)'
+        'description': 'Available until (local time unless it has a time zone)'
     },
     'points_possible': {
         'default': None,
@@ -10330,14 +10331,16 @@ def quiz_settings_from_dict(data, hoist_identifiers=False):
         hoist_identifiers: Accept top-level id/regex/title beside 'settings'
 
     Returns:
-        A new dictionary of settings; `data` is left untouched.
+        A new dictionary of settings, with the dates as Canvas wants them;
+        `data` is left untouched.
 
     Raises:
-        ValueError: If 'settings' is not a mapping
+        ValueError: If 'settings' is not a mapping or a date cannot be read
     """
     if 'settings' not in data:
-        return {key: value for key, value in data.items()
-                if key not in QUIZ_NON_SETTINGS_KEYS}
+        return read_setting_values({
+            key: value for key, value in data.items()
+            if key not in QUIZ_NON_SETTINGS_KEYS})
 
     if not isinstance(data['settings'], dict):
         raise ValueError("'settings' must be a mapping of quiz settings")
@@ -10347,7 +10350,7 @@ def quiz_settings_from_dict(data, hoist_identifiers=False):
         for key in QUIZ_IDENTIFYING_KEYS:
             if key in data and key not in settings:
                 settings[key] = data[key]
-    return settings
+    return read_setting_values(settings)
 @
 
 In the full shape, a key beside [[settings]] that is none of the above is read
@@ -10431,6 +10434,265 @@ def test_what_an_export_writes_beside_the_settings_is_not_named(caplog):
   quizzes.quiz_settings_from_dict(data, hoist_identifiers=True)
 
   assert not caplog.records
+@
+
+\subsection{The dates of a quiz file}
+\label{sec:quiz-file-dates}
+
+A date in a file is text that somebody wrote, and we used to send it to Canvas
+as it was.
+Then it was up to Canvas what [[2027-01-15 13:00]] means, and Canvas was not
+told in which zone it was written, nor did we ask whether it understood the
+date.
+If the two of us disagree, the exam is open at another time than its file says,
+and nobody is told.
+The files of assignments and announcements have such dates too, and there a
+time without a zone is local time and a date that can be read in several ways,
+or in none, is an error (\cref{sec:utils:date-parsing}).
+A quiz must not be different, so we use the same functions.
+
+What is special about a quiz is that its dates are in several places.
+Three are those of any assignment.
+A Classic Quiz has two more for when the correct answers are shown, and a New
+Quiz has four in the [[result_view_settings]].
+Everything that must know which settings are dates takes them from this list.
+A setting is named by its path, as in our warnings
+(\cref{sec:unknown-quiz-settings}).
+<<constants>>=
+DATES_OF_ANY_QUIZ = ('due_at', 'unlock_at', 'lock_at')
+CLASSIC_QUIZ_DATES = DATES_OF_ANY_QUIZ + (
+  'show_correct_answers_at', 'hide_correct_answers_at')
+QUIZ_DATES = CLASSIC_QUIZ_DATES + tuple(
+  f'quiz_settings.result_view_settings.{name}' for name in (
+    'show_item_responses_at', 'hide_item_responses_at',
+    'show_item_response_correctness_at', 'hide_item_response_correctness_at'))
+@
+
+We read the dates where the settings enter the program, not where they leave
+it.
+The settings are written last, after the questions, and one file may be for
+several quizzes, so a date refused on the way out would leave some of the work
+done.
+There are only two ways in: [[quiz_settings_from_dict]] for JSON and YAML, be
+it a file or the editor of [[--full-json]], and front matter, likewise from a
+file or an editor.
+
+[[content.value_errors]] says what is wrong with one value and names its
+setting.
+We collect what it says of all dates, so that the user can correct them in one
+go.
+A null and an empty string are no dates but requests to have none
+(\cref{sec:quiz-null-attributes}), so they stay.
+A date that Canvas exported is an instant in UTC, which comes out as it went
+in.
+<<functions>>=
+def setting_value_errors(settings):
+  """Return an error for each date in `settings` that cannot be read"""
+  return [error for path in QUIZ_DATES
+          for error in content.value_errors(
+            path, setting_at(settings, path), 'date')]
+
+def read_setting_values(settings):
+  """Return a copy of `settings` with its dates as Canvas wants them
+
+  A time without a time zone is local time.  Raises ValueError, which
+  names the settings, if there are dates that cannot be read.
+  """
+  errors = setting_value_errors(settings)
+  if errors:
+    raise ValueError("; ".join(errors))
+
+  settings = copy.deepcopy(settings)
+  for path in QUIZ_DATES:
+    above, _, name = path.rpartition('.')
+    date = setting_at(settings, path)
+    if date:
+      mapping = setting_at(settings, above) if above else settings
+      mapping[name] = canvaslms.cli.utils.format_canvas_time(date)
+  return settings
+@
+
+Let's verify that no date setting is forgotten in the list: Canvas's names for
+them all end with [[_at]].
+<<test functions>>=
+def test_every_date_setting_is_read():
+  documented = [place for is_new in (False, True)
+                for place in quizzes.quiz_setting_places(is_new).values()
+                if place.endswith('_at')]
+
+  assert set(documented) == set(quizzes.QUIZ_DATES)
+@
+
+Then the readings themselves.  A date in an export is an instant in UTC, and
+must come out as it went in, and so must what means \enquote{no date}.
+The other tests need to know the local zone, so they are in Stockholm.
+<<test functions>>=
+def settings_with(path, value):
+  """The settings of a quiz titled Exam, with `value` at `path`"""
+  *above, name = path.split('.')
+  settings = {name: value}
+  for key in reversed(above):
+    settings = {key: settings}
+  return {'title': 'Exam', **settings}
+
+@pytest.fixture
+def in_stockholm(monkeypatch):
+  """Let the local time zone be that of Stockholm"""
+  with monkeypatch.context() as patch:
+    patch.setenv("TZ", "Europe/Stockholm")
+    time.tzset()
+    yield
+  time.tzset()
+
+@pytest.mark.parametrize("path", quizzes.QUIZ_DATES)
+@pytest.mark.parametrize("stated,read", [
+  ('2027-01-15 13:00', '2027-01-15T12:00:00Z'),
+  ('2027-07-15 13:00', '2027-07-15T11:00:00Z'),
+  (datetime(2027, 1, 15, 13, 0), '2027-01-15T12:00:00Z'),
+  (date(2027, 1, 15), '2027-01-14T23:00:00Z'),
+  ('2027-01-15T13:00+03:00', '2027-01-15T10:00:00Z'),
+  ('2027-01-15T12:00:00Z', '2027-01-15T12:00:00Z'), (None, None), ('', '')])
+def test_dates_are_read_as_local_time(in_stockholm, caplog, path, stated,
+                                      read):
+  settings = settings_with(path, stated)
+
+  assert quizzes.read_setting_values(settings) == settings_with(path, read)
+  assert settings == settings_with(path, stated)
+  assert not caplog.records
+
+def test_every_unreadable_date_is_named():
+  with pytest.raises(ValueError) as error:
+    quizzes.read_setting_values({
+      'title': 'Exam', 'due_at': '05/06/2027', 'lock_at': False,
+      'unlock_at': '2027-01-15',
+      'quiz_settings': {'result_view_settings': {
+        'show_item_responses_at': 'after the exam'}}})
+
+  message = str(error.value)
+  assert "due_at: Could not parse date: '05/06/2027'" in message
+  assert "2027-05-06 or 2027-06-05" in message
+  assert "lock_at: cannot read 'False'" in message
+  assert ("quiz_settings.result_view_settings.show_item_responses_at: "
+          "Could not parse date: 'after the exam'") in message
+  assert "unlock_at" not in message.replace("lock_at: cannot", "")
+@
+
+Now the commands, with every format and both kinds of quiz: a local time
+reaches Canvas as the instant it is, and one date that cannot be read means
+that nothing is written, not even the questions that would be replaced before
+the settings.
+<<test functions>>=
+RESPONSES_AT = 'quiz_settings.result_view_settings.show_item_responses_at'
+
+def quiz_file(file_format, settings):
+  """The name and contents of a quiz file that states `settings`"""
+  if file_format == "front matter":
+    return "quiz.md", f"---\n{yaml.safe_dump(settings)}---\nRead.\n"
+  if file_format == "yaml":
+    return "quiz.yaml", yaml.safe_dump({'settings': settings})
+  return "quiz.json", json.dumps({'settings': settings})
+
+FILE_FORMATS = ("json", "yaml", "front matter")
+KIND_AND_DATE = [("new", 'due_at'), ("new", RESPONSES_AT),
+                 ("classic", 'due_at'), ("classic", 'show_correct_answers_at')]
+
+@responses.activate
+@pytest.mark.parametrize("file_format", FILE_FORMATS)
+@pytest.mark.parametrize("kind,path", KIND_AND_DATE)
+def test_edit_sends_a_local_time_as_the_instant_it_is(
+    in_stockholm, monkeypatch, tmp_path, file_format, kind, path):
+  quiz, write = quiz_on_canvas(kind)
+  name, contents = quiz_file(file_format,
+                             settings_with(path, '2027-01-15 13:00'))
+
+  run_edit_from_file(monkeypatch, tmp_path, quiz, name, contents)
+
+  assert quizzes.setting_at(fields_sent(write), path) == \
+    '2027-01-15T12:00:00Z'
+
+@responses.activate
+@pytest.mark.parametrize("file_format", FILE_FORMATS)
+@pytest.mark.parametrize("kind,path", KIND_AND_DATE)
+def test_edit_with_an_unreadable_date_writes_nothing(
+    monkeypatch, tmp_path, caplog, file_format, kind, path):
+  quiz, write = quiz_on_canvas(kind)
+  name, contents = quiz_file(file_format, settings_with(path, '05/06/2027'))
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, quiz, name, contents)
+
+  assert f"{path}: Could not parse date: '05/06/2027'" in caplog.text
+  assert not responses.calls
+
+@responses.activate
+@pytest.mark.parametrize("kind", ["new", "classic"])
+def test_an_unreadable_date_leaves_the_questions_alone(
+    monkeypatch, tmp_path, caplog, kind):
+  quiz, _ = quiz_on_canvas(kind)
+  contents = json.dumps(questions_file(kind, 'A', due_at='15 January'))
+
+  with pytest.raises(SystemExit):
+    run_edit_from_file(monkeypatch, tmp_path, quiz, 'quiz.json', contents,
+                       replace_items=True)
+
+  assert "due_at: Could not parse date: '15 January'" in caplog.text
+  assert not responses.calls
+
+@pytest.mark.parametrize("file_format", FILE_FORMATS)
+@pytest.mark.parametrize("kind,path", KIND_AND_DATE)
+def test_create_reads_the_dates(in_stockholm, monkeypatch, tmp_path, caplog,
+                                file_format, kind, path):
+  name, contents = quiz_file(file_format,
+                             settings_with(path, '2027-01-15 13:00'))
+  sent = create_quiz_from_file(monkeypatch, tmp_path, name, contents, kind)
+  assert quizzes.setting_at(sent, path) == '2027-01-15T12:00:00Z'
+
+  name, contents = quiz_file(file_format, settings_with(path, '15 January'))
+  sent = {}
+  with pytest.raises(SystemExit):
+    create_quiz_from_file(monkeypatch, tmp_path, name, contents, kind,
+                          sent=sent)
+  assert f"{path}: Could not parse date: '15 January'" in caplog.text
+  assert not sent
+@
+
+In both editors the user can correct the date.
+<<test functions>>=
+@responses.activate
+@pytest.mark.parametrize("kind,path", KIND_AND_DATE)
+def test_full_json_reads_the_dates(in_stockholm, monkeypatch, caplog, kind,
+                                   path):
+  quiz, write = quiz_on_canvas(kind)
+  responses.get(NEW_ITEMS if kind == "new" else CLASSIC_QUESTIONS, json=[])
+  dates = iter(['15 January', '2027-01-15 13:00'])
+  def change(data):
+    data['settings'] = settings_with(path, next(dates))
+
+  result, _ = run_full_json(monkeypatch, quiz, change, ('a', 'y', 'a'),
+                            replace_items=False)
+
+  assert result == 'updated'
+  assert f"{path}: Could not parse date: '15 January'" in caplog.text
+  assert quizzes.setting_at(fields_sent(write), path) == \
+    '2027-01-15T12:00:00Z'
+
+@responses.activate
+def test_the_editor_reads_the_dates(in_stockholm, monkeypatch, capsys):
+  quiz, write = quiz_on_canvas("classic")
+  leave_out_the_surroundings(monkeypatch)
+  texts = iter(f"---\ntitle: Exam\ndue_at: {stated}\n---\n"
+               for stated in ('15 January', '2027-01-15 13:00'))
+  monkeypatch.setattr(quizzes.canvaslms.cli.utils, "edit_text",
+                      lambda text, suffix=".txt": next(texts))
+  answers = iter(['e', 'a'])
+  monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+  assert quizzes.edit_quiz_interactive(
+    quiz, quiz.course._requester) == 'updated'
+
+  assert "due_at: Could not parse date: '15 January'" in \
+    capsys.readouterr().err
+  assert fields_sent(write)['due_at'] == '2027-01-15T12:00:00Z'
 @
 
 \subsection{Which quiz system a file is for}
@@ -10584,7 +10846,7 @@ def read_quiz_from_file(filepath):
         <<take the quiz system out of the front matter>>
         return {
             'format': 'frontmatter',
-            'settings': attributes,
+            'settings': read_setting_values(attributes),
             'instructions': body.strip() if body else '',
             'items': None,
             'quiz_type': declared
@@ -10643,6 +10905,8 @@ So the keys have a check of their own here, in the same form: it returns a list
 of errors, which is what the editor functions of [[content]] take.
 The [[modules]] list is in it for the reason given for pages: it is
 used last, when it is too late to refuse.
+The values that are dates are what we do check with the same function as the
+others (\cref{sec:quiz-file-dates}).
 <<functions>>=
 def quiz_front_matter_errors(attributes):
   """Return what is wrong with the front matter of a quiz"""
@@ -10650,7 +10914,7 @@ def quiz_front_matter_errors(attributes):
             for key in attributes if key in NOT_IN_FRONT_MATTER]
   if 'modules' in attributes:
     errors += modules.validate_module_specs(attributes['modules'])
-  return errors
+  return errors + setting_value_errors(attributes)
 @
 
 The editor of [[quizzes edit]] shows the same format, so it makes the same
@@ -11589,8 +11853,8 @@ def edit_quiz_interactive(quiz, requester, html_mode=False):
   final_attrs, final_body = result
 
   # Apply the changes
-  api_attrs = convert_front_matter_units(
-    without_untouched(final_attrs, current_attrs), is_new_quiz(quiz))
+  api_attrs = read_setting_values(convert_front_matter_units(
+    without_untouched(final_attrs, current_attrs), is_new_quiz(quiz)))
   success = apply_quiz_edit(quiz, api_attrs, final_body, requester, html_mode)
   if success:
     <<update quiz module membership interactively>>
@@ -13876,11 +14140,10 @@ shown without a time limit unless [[show_correct_answers_at]] or
 from a file used to stay on the quiz, and nothing said so.
 
 <<constants>>=
-QUIZ_DATE_KEYS = ('due_at', 'unlock_at', 'lock_at')
-NULL_MEANS_CLEAR = ('time_limit',) + QUIZ_DATE_KEYS
-CLASSIC_NULL_MEANS_CLEAR = NULL_MEANS_CLEAR + (
-  'access_code', 'ip_filter', 'hide_results', 'show_correct_answers_at',
-  'hide_correct_answers_at')
+NULL_MEANS_CLEAR = ('time_limit',) + DATES_OF_ANY_QUIZ
+CLASSIC_NULL_MEANS_CLEAR = (
+  'time_limit', 'access_code', 'ip_filter', 'hide_results'
+  ) + CLASSIC_QUIZ_DATES
 <<functions>>=
 def clearable_settings(is_new):
   """Return the top-level settings that a null clears"""
@@ -16859,11 +17122,26 @@ with it, along with [[QTI_SETTINGS]] (\cref{sec:qti-replace}).
 check_qti_import_options(args)
 data = args.file.read_bytes()
 title, count = read_qti_package(data)
-metadata = json.loads(args.update_metadata.read_text()) \
+metadata = read_qti_metadata(args.update_metadata) \
     if args.update_metadata else {}
-if not isinstance(metadata, dict) or set(metadata) - set(QTI_SETTINGS):
-  raise QtiImportError("Metadata must be a JSON object of supported quiz "
-                       "settings; type, publication and identity are fixed")
+<<functions>>=
+def read_qti_metadata(path):
+  """Returns the settings patch in the JSON file `path`"""
+  metadata = json.loads(path.read_text())
+  if not isinstance(metadata, dict) or set(metadata) - set(QTI_SETTINGS):
+    raise QtiImportError("Metadata must be a JSON object of supported quiz "
+                         "settings; type, publication and identity are fixed")
+  return read_setting_values(metadata)
+<<test functions>>=
+def test_the_dates_of_a_settings_patch_are_read(in_stockholm, tmp_path):
+  patch = tmp_path / "patch.json"
+  patch.write_text('{"due_at": "2027-01-15 13:00", "lock_at": null}')
+  assert quizzes.read_qti_metadata(patch) == {
+    'due_at': '2027-01-15T12:00:00Z', 'lock_at': None}
+
+  patch.write_text('{"due_at": "15 January"}')
+  with pytest.raises(ValueError, match="due_at: Could not parse date"):
+    quizzes.read_qti_metadata(patch)
 @
 
 \subsection{Reading the package}
@@ -17659,8 +17937,9 @@ an explicit patch, a JSON object such as
 [[{"time_limit": 60, "shuffle_answers": true}]], restricted to the settings
 listed below.  The quiz type, publication, assignment identity and
 third-party integration flags are not among them, because changing those is
-not a matter of content.  Dates must carry an explicit UTC offset, so that
-they mean the same instant to us and to Canvas.
+not a matter of content.  Dates are read as those of a quiz file
+(\cref{sec:quiz-file-dates}), so that they mean the same instant to us and to
+Canvas.
 <<constants>>=
 QTI_SETTINGS = (
   'title', 'description', 'time_limit', 'allowed_attempts', 'scoring_policy',
@@ -18020,14 +18299,9 @@ Dates are the other representational trap: Canvas returns
 <<functions>>=
 def qti_setting_matches(key, expected, actual):
   """Tells whether setting `key` has the `expected` value in Canvas"""
-  if key in QTI_DATES and expected and actual:
+  if key in QUIZ_DATES and expected and actual:
     return arrow.get(expected) == arrow.get(actual)
   return qti_normalize(expected) == qti_normalize(actual)
-<<constants>>=
-QTI_DATES = {
-  'due_at', 'unlock_at', 'lock_at', 'show_correct_answers_at',
-  'hide_correct_answers_at',
-}
 @
 
 Let us verify that the comparison ignores what Canvas rewrites and notices
@@ -21480,7 +21754,8 @@ def print_full_quiz_example_json():
   print("  instructions       - HTML instructions shown to students")
   print("  time_limit         - Time limit in SECONDS (or null)")
   print("  points_possible    - Total points")
-  print("  due_at/unlock_at/lock_at - ISO 8601 dates (or null)")
+  print("  due_at/unlock_at/lock_at - Dates, such as 2027-01-15T12:00:00Z or")
+  print("                       2027-01-15 13:00 in local time (or null)")
   print()
   print("QUIZ SETTINGS (in 'settings.quiz_settings'):")
   print()
@@ -21523,9 +21798,9 @@ def print_full_quiz_example_json():
   print("    display_item_feedback: true/false - Show per-question feedback")
   print("    display_points_awarded: true/false - Show points earned")
   print("    display_points_possible: true/false - Show max points")
-  print("    show_item_response_correctness_at: ISO date or null - When to "
+  print("    show_item_response_correctness_at: date or null - When to "
         "show right/wrong")
-  print("    hide_item_response_correctness_at: ISO date or null - When to "
+  print("    hide_item_response_correctness_at: date or null - When to "
         "hide it again")
   print()
   print("SCORING:")
