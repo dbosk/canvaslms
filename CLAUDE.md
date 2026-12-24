@@ -724,7 +724,7 @@ rule is in `results.nw` only (`is_excused`, used by `summarize_students` and
 teacher's own `-S` module looks for excuses. A module whose grade rests on
 something else than every assignment that is not a survey defines
 `carries_grade(assignment)`; without it, a student excused from the exam could
-pass on the rest. A new grading module must be added to `CARRIES_AND_REST` in the
+pass on the rest. A new grading module must be added to `GRADE_RESTS_ON` in the
 tests of `results.nw`.
 
 ## Adding a New Subcommand
