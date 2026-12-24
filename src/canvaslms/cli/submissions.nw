@@ -127,6 +127,7 @@ from canvaslms.cli.submissions import (
     rubric_specs_from_data,
     speedgrader,
     students_by_course,
+    submission_subdirs,
     submissions_grade_command,
 )
 
@@ -905,8 +906,9 @@ console = rich.console.Console()
 <<create [[tmpdir]]>>
 fbf_viewer = make_fbf_viewer(config, canvas, args)
 try:
-  for submission in submission_list:
-    view_submission(submission, args, tmpdir, console, fbf_viewer)
+  for submission, subdir in zip(
+      submission_list, submission_subdirs(submission_list, args.sort_order)):
+    view_submission(submission, args, tmpdir/subdir, console, fbf_viewer)
 finally:
   close_fbf_viewer(fbf_viewer)
 @
@@ -917,29 +919,30 @@ shows the submissions one at a time, each followed by its grading.
 It takes the same view options, so a grader sees a submission exactly as
 [[submissions view]] would show it.
 <<functions>>=
-def view_submission(submission, args, tmpdir, console, fbf_viewer=None):
+def view_submission(submission, args, directory, console, fbf_viewer=None):
   """Show `submission` like `submissions view`, following the options in `args`.
 
-  Files are written below `tmpdir`, output goes through `console`.
+  Files are written to `directory`, which should be this submission's own,
+  see `submission_subdirs`; output goes through `console`.
   `fbf_viewer`, from `make_fbf_viewer`, adds the FeedbackFruits work.
   """
-  <<let [[subdir]] be the subdir for [[submission]]'s files>>
+  directory.mkdir(parents=True, exist_ok=True)
   output = format_submission(submission,
                              history=args.history,
-                             tmpdir=tmpdir/subdir,
+                             tmpdir=directory,
                              json_format=args.json,
                              fbf_viewer=fbf_viewer,
                              <<args for diff option>>)
 
-  <<write [[output]] to file in [[tmpdir/subdir]]>>
+  <<write [[output]] to file in [[directory]]>>
 
   if args.open == "open":
-    <<open [[tmpdir/subdir]] for the user>>
+    <<open [[directory]] for the user>>
   elif args.open == "all":
-    <<open all files in [[tmpdir/subdir]] for the user>>
+    <<open all files in [[directory]] for the user>>
 
   if <<condition that [[args.open]] tells us to spawn a shell>>:
-    <<spawn shell in [[tmpdir/subdir]] for the user>>
+    <<spawn shell in [[directory]] for the user>>
   elif args.output_dir:
     pass
   elif sys.stdout.isatty():
@@ -996,31 +999,154 @@ The two most interesting options are:
 [[student/course/assignment]]; or
 \item to group by course, that is we get [[course/assignment/student]].
 \end{enumerate}
-This affects both
-[[<<write [[output]] to file in [[args.output_dir]]>>]]
-and
-[[<<[[tmpdir]] for [[format_submission]]>>]].
+The choice decides both where we write the output and where
+[[format_submission]] puts the files.
 
 We'll introduce an option that lets us choose between these two options.
 The [[--sort-order]] option is added by [[add_view_options]].
-<<let [[subdir]] be the subdir for [[submission]]'s files>>=
-if args.sort_order == "student":
-  subdir = f"{submission.user.login_id}" \
-           f"/{submission.assignment.course.course_code}" \
-           f"/{submission.assignment.name}"
-else:
-  subdir = f"{submission.assignment.course.course_code}" \
-           f"/{submission.assignment.name}" \
-           f"/{submission.user.login_id}"
 
-(tmpdir / subdir).mkdir(parents=True, exist_ok=True)
-<<write [[output]] to file in [[tmpdir/subdir]]>>=
+\paragraph{No two submissions in one directory.}
+The names in these paths are for people, and Canvas does not promise that
+they differ.
+Two rounds of a course may share a course code, a course may have two
+assignments named \enquote{The terminal}, and a student may have no login ID.
+We used to take the names as they were: every student without a login ID
+ended up in a directory named [[None]], each overwriting the one before, and a
+teacher who had asked for all the submissions got one of them, without a word.
+
+For the student we therefore use the unique identifier of
+\cref{UserUniqueID}, which is the login ID when there is one.
+When two courses, assignments or students of the same command would still
+share a name, we add the Canvas ID to it, and only then, so that the paths
+that scripts already rely on stay as they are.
+Adding it to \emph{all} that share the name, and not only to the second, makes
+the paths depend on what is shown and not on the order it comes in.
+What we cannot see is what an earlier command wrote to the same directory: to
+keep two such courses apart, view them in one command or give each a
+directory of its own.
+<<functions>>=
+def distinct_names(names, ids, rename="{}-{}".format, reserved=()):
+  """Return `names` with those shared by different `ids` renamed.
+
+  `names` and `ids` are parallel lists. A name that is used for several IDs,
+  or is among `reserved`, becomes `rename(name, id)`.
+  """
+  ids_of = {}
+  for name, id in zip(names, ids):
+    ids_of.setdefault(name, set()).add(id)
+  return [rename(name, id) if len(ids_of[name]) > 1 or name in reserved
+          else name
+          for name, id in zip(names, ids)]
+
+def submission_subdirs(submission_list, sort_order):
+  """Return the directory of each submission in `submission_list`, in order.
+
+  The paths are relative, `student/course/assignment` if `sort_order` is
+  `student`, otherwise `course/assignment/student`.
+  """
+  assignment_list = [submission.assignment for submission in submission_list]
+  course_dirs = distinct_names(
+    [assignment.course.course_code for assignment in assignment_list],
+    [assignment.course.id for assignment in assignment_list])
+  assignment_dirs = distinct_names(
+    [f"{course_dir}/{assignment.name}"
+     for course_dir, assignment in zip(course_dirs, assignment_list)],
+    [assignment.id for assignment in assignment_list])
+  student_dirs = distinct_names(
+    [str(users.get_uid(submission.user)) for submission in submission_list],
+    [submission.user.id for submission in submission_list])
+
+  if sort_order == "student":
+    return [f"{student_dir}/{assignment_dir}" for student_dir, assignment_dir
+            in zip(student_dirs, assignment_dirs)]
+  return [f"{assignment_dir}/{student_dir}" for student_dir, assignment_dir
+          in zip(student_dirs, assignment_dirs)]
+@
+
+An assignment's directory lies in that of its course, so its name must only be
+unique there, which is why we compare the assignments by the whole path.
+
+Let us verify first that nothing changes when the names do differ, and then
+that each kind of clash gives every submission a place of its own.
+<<test functions>>=
+class TestSubmissionSubdirs:
+    """Every submission gets a directory of its own"""
+
+    def make_submission(self, course_id=1, assignment_id=2, name="Lab",
+                        user_id=5, **user):
+        course = make_course("DD1310")
+        course.id = course_id
+        submission = make_canvas_submission(
+            make_assignment(course, id=assignment_id, name=name),
+            user_id=user_id)
+        submission.user = make_user(user_id, **user)
+        return submission
+
+    def test_distinct_names_are_kept(self):
+        """The paths that scripts use do not change"""
+        ada = self.make_submission(login_id="ada")
+        lab2 = self.make_submission(login_id="ada", assignment_id=3,
+                                    name="Lab 2")
+        assert submission_subdirs([ada, lab2], "student") == [
+            "ada/DD1310/Lab", "ada/DD1310/Lab 2"]
+        assert submission_subdirs([ada, lab2], "course") == [
+            "DD1310/Lab/ada", "DD1310/Lab 2/ada"]
+
+    def test_students_without_login_id(self):
+        """The Canvas ID replaces a missing login ID"""
+        assert submission_subdirs(
+            [self.make_submission(user_id=5),
+             self.make_submission(user_id=6)], "student") == [
+            "5/DD1310/Lab", "6/DD1310/Lab"]
+
+    @pytest.mark.parametrize("sort_order, expected", [
+        ("student", ["ada/DD1310-1/Lab", "ada/DD1310-7/Lab"]),
+        ("course", ["DD1310-1/Lab/ada", "DD1310-7/Lab/ada"])])
+    def test_courses_with_the_same_code(self, sort_order, expected):
+        assert submission_subdirs(
+            [self.make_submission(course_id=1, login_id="ada"),
+             self.make_submission(course_id=7, assignment_id=8,
+                                  login_id="ada")],
+            sort_order) == expected
+
+    def test_assignments_with_the_same_name(self):
+        assert submission_subdirs(
+            [self.make_submission(assignment_id=2, login_id="ada"),
+             self.make_submission(assignment_id=3, login_id="ada")],
+            "student") == ["ada/DD1310/Lab-2", "ada/DD1310/Lab-3"]
+
+    def test_view_writes_every_submission(self, monkeypatch, tmp_path):
+        """What the command leaves in the output directory"""
+        submissions = []
+        for user_id in (5, 6):
+            submission = self.make_submission(user_id=user_id)
+            submission.assignment.course = make_course(
+                users=[submission.user])
+            submission.body = f"answer of {user_id}"
+            submissions.append(submission)
+        monkeypatch.setattr(
+            "canvaslms.cli.submissions.process_submission_options",
+            lambda canvas, args: submissions)
+        parser = argparse.ArgumentParser()
+        add_view_options(parser)
+
+        submissions_view_command({}, None, parser.parse_args(
+            ["-o", str(tmp_path), "--no-fbf"]))
+
+        written = [path.read_text() for path in tmp_path.rglob("*.md")]
+        assert len(written) == 2
+        assert all(any(f"answer of {user_id}" in text for text in written)
+                   for user_id in (5, 6))
+@
+
+The output itself goes next to the files.
+<<write [[output]] to file in [[directory]]>>=
 if args.json:
   filename = "metadata.json"
   output = json.dumps(output, indent=2)
 else:
   filename = "metadata.md"
-with open(tmpdir/subdir/filename, "w") as f:
+with open(directory/filename, "w") as f:
   f.write(output)
 @
 
@@ -1030,14 +1156,14 @@ Sometimes we want to open the directory.
 There are several ways we can do this.
 We can open the directory with the system file explorer, that way the user can 
 open files while reading the stdout output using a pager.
-<<open [[tmpdir/subdir]] for the user>>=
-subprocess.run(["open", tmpdir/subdir])
+<<open [[directory]] for the user>>=
+subprocess.run(["open", directory])
 @
 
 If we instead want to open all files contained in the directory, we can need to 
 iterate all the files and open them one by one.
-<<open all files in [[tmpdir/subdir]] for the user>>=
-for file in (tmpdir/subdir).iterdir():
+<<open all files in [[directory]] for the user>>=
+for file in directory.iterdir():
   subprocess.run(["open", file])
 @
 
@@ -1050,11 +1176,11 @@ container.
 This would be the [[docker]] option.
 <<define [[choices_for_shells]]>>=
 choices_for_shells = ["shell", "docker"]
-<<spawn shell in [[tmpdir/subdir]] for the user>>=
+<<spawn shell in [[directory]] for the user>>=
 if args.open == "shell":
-  <<spawn sub-shell in [[tmpdir/subdir]] for the user>>
+  <<spawn sub-shell in [[directory]] for the user>>
 elif args.open == "docker":
-  <<run a Docker container with [[tmpdir/subdir]] mounted in the container>>
+  <<run a Docker container with [[directory]] mounted in the container>>
 @
 
 In both cases, we want to print some useful info for the user, so that they can 
@@ -1064,22 +1190,22 @@ the directory.
 At exit, we print a message that the shell has terminated and that the files 
 are left in the directory, so the user can go back without executing the 
 command again.
-<<spawn sub-shell in [[tmpdir/subdir]] for the user>>=
-print(f"---> Spawning a shell ({os.environ['SHELL']}) in {tmpdir/subdir}")
+<<spawn sub-shell in [[directory]] for the user>>=
+print(f"---> Spawning a shell ({os.environ['SHELL']}) in {directory}")
 
 subprocess.run([
-  "sh", "-c", f"cd '{tmpdir/subdir}' && exec {os.environ['SHELL']}"
+  "sh", "-c", f"cd '{directory}' && exec {os.environ['SHELL']}"
 ])
 
 print(f"<--- canvaslms submission shell terminated.\n"
-      f"---- Files left in {tmpdir/subdir}.")
+      f"---- Files left in {directory}.")
 @
 
 We want to do the same for Docker.
 However, this is a bit more complicated.
 We need to know which image to use and which command to run in the container.
 We also need to know any other options that we might want to pass to Docker.
-<<run a Docker container with [[tmpdir/subdir]] mounted in the container>>=
+<<run a Docker container with [[directory]] mounted in the container>>=
 print(f"---> Running a Docker container, files mounted in /mnt.")
 
 cmd = [
@@ -1088,14 +1214,14 @@ cmd = [
 if args.docker_args:
   cmd += args.docker_args
 cmd += [
-  "-v", f"{tmpdir/subdir}:/mnt",
+  "-v", f"{directory}:/mnt",
   args.docker_image, args.docker_cmd
 ]
 
 subprocess.run(cmd)
 
 print(f"<--- canvaslms submission Docker container terminated.\n"
-      f"---- Files left in {tmpdir/subdir}.\n"
+      f"---- Files left in {directory}.\n"
       f"---- To rerun the container, run:\n"
       f"`{' '.join(map(shlex.quote, cmd))}`")
 @
@@ -1329,6 +1455,8 @@ def add_view_options(parser):
     help="Determines the order in which directories are created "
          "in `output_dir`. `student` results in `student/course/assignment` "
          "and `course` results in `course/assignment/student`. "
+         "Names that several students, courses or assignments share get the "
+         "Canvas ID added, as do attachments with the same file name. "
          "Default: %(default)s")
 
   parser.add_argument("--docker-image", required=False,
@@ -2722,8 +2850,9 @@ every [[AttributeError]] inside the loop to reach the caller.
 <<attachment iteration variables>>
 if json_format:
   attachments = {}
-for attachment in submission.attachments or []:
-  filename = attachment.filename
+submission_attachments = submission.attachments or []
+for attachment, filename in zip(submission_attachments,
+                                attachment_filenames(submission_attachments)):
   <<let [[tmpdir]] be a fresh temporary directory>>
   <<let [[contents]] be the converted [[attachment]]>>
   formatted_attachment = format_section(filename, contents,
@@ -2764,7 +2893,7 @@ class TestAttachmentErrorsAreNotSwallowed:
         """A file whose name cannot be read must not look like no files."""
         monkeypatch.setattr(
             "canvaslms.cli.submissions.convert_to_md",
-            lambda attachment, tmpdir: "contents")
+            lambda attachment, tmpdir, filename: "contents")
 
         class BrokenAttachment:
             """An attachment whose file name cannot be read."""
@@ -2889,7 +3018,7 @@ class TestAttachmentTempDir:
             "canvaslms.cli.submissions.tempfile.mkdtemp", fake_mkdtemp)
         monkeypatch.setattr(
             "canvaslms.cli.submissions.convert_to_md",
-            lambda attachment, tmpdir: str(tmpdir))
+            lambda attachment, tmpdir, filename: str(tmpdir))
 
         attachment = make_file(1, "solution.py")
         submission = self.make_submission()
@@ -2909,6 +3038,83 @@ class TestAttachmentTempDir:
         assert version_dir.is_dir()
 @
 
+\subsection{Files with the same name}\label{sec:attachment-filenames}
+
+Canvas lets a student hand in two files with the same name, say the
+[[main.py]] of each of two tasks.
+Stored under that name, the second replaced the first, on disk and in the JSON
+output, where the name is the key.
+So we do as with the directories: a name that several files share gets the
+Canvas ID, here before the extension so that the file still opens as what it
+is, [[main-17.py]].
+We treat a file named like the one we write the output to
+the same way, since the output would otherwise replace the student's file.
+<<constants>>=
+OUTPUT_FILENAMES = ("metadata.json", "metadata.md")
+<<functions>>=
+def attachment_filenames(attachments):
+  """Return a name for each of `attachments`, in order, no two the same"""
+  def with_id(filename, attachment_id):
+    path = pathlib.PurePath(filename)
+    return f"{path.stem}-{attachment_id}{path.suffix}"
+
+  return distinct_names(
+    [attachment.filename for attachment in attachments],
+    [getattr(attachment, "id", None) for attachment in attachments],
+    rename=with_id, reserved=OUTPUT_FILENAMES)
+@
+
+Both the view and the comparison of versions (\cref{TextExtractionForDiff})
+take their names from here, and must store the file under the name they show,
+so [[convert_to_md]] takes the name as an argument.
+We let the downloads write real files, so that the test sees what is on disk
+as well as what is shown.
+<<test functions>>=
+class TestFilesWithTheSameName:
+    """Two files named alike are both kept, on disk and in the output"""
+
+    CONTENTS = {17: "first", 18: "second", 19: "data"}
+
+    @pytest.fixture(autouse=True)
+    def downloads(self, monkeypatch):
+        """The attachment cache holds the files' contents"""
+        def restore(attachment_id, outfile):
+            outfile.write_text(self.CONTENTS[attachment_id])
+            return True
+        monkeypatch.setattr("canvaslms.cli.submissions.attachment_cache"
+                            ".restore_cached_attachment", restore)
+
+    def make_submission(self):
+        submission = make_canvas_submission(
+            grader_id=None, grade=None, submitted_at=None, graded_at=None,
+            body=None)
+        submission.attachments = [
+            make_file(17, "main.py", **{"content-type": "text/x-python"}),
+            make_file(18, "main.py", **{"content-type": "text/x-python"}),
+            make_file(19, "metadata.md", **{"content-type": "text/plain"})]
+        return submission
+
+    def test_view(self, tmp_path):
+        output = format_submission(self.make_submission(), json_format=True,
+                                   tmpdir=tmp_path)
+
+        assert {name: "first" in text or "second" in text
+                for name, text in output["attachments"].items()} == {
+            "main-17.py": True, "main-18.py": True, "metadata-19.md": False}
+        assert (tmp_path / "main-17.py").read_text() == "first"
+        assert (tmp_path / "main-18.py").read_text() == "second"
+        assert not (tmp_path / "metadata.md").exists()
+
+    def test_comparison_of_versions(self, tmp_path):
+        content = extract_submission_text(self.make_submission(), tmp_path)
+
+        assert content["attachments"] == {
+            "main-17.py": "first", "main-18.py": "second",
+            "metadata-19.md": "data"}
+@
+
+\subsection{From file to Markdown}
+
 We'll use [[tmpdir]] as the temporary directory to store the files when we try 
 to convert them.
 
@@ -2920,11 +3126,12 @@ no Canvas attachment behind it (\cref{sec:fbf-in-view}), and goes through the
 same conversion.
 <<functions>>=
 def convert_to_md(attachment: canvasapi.file.File,
-                  tmpdir: pathlib.Path) -> str:
+                  tmpdir: pathlib.Path, filename: str = None) -> str:
   """
   Converts `attachment` to Markdown. Returns the Markdown string.
 
-  Store a file version in `tmpdir`.
+  Store a file version in `tmpdir`, named `filename`, by default the name of
+  the attachment.
   """
   <<download [[attachment]] to [[outfile]] in [[tmpdir]]>>
   <<let [[content_type]] be the attachment's content type>>
@@ -2976,7 +3183,7 @@ This text, by contrast, is read by a human who needs to know why a file is
 missing, so we name the error and also warn on standard error.
 <<let [[contents]] be the converted [[attachment]]>>=
 try:
-  contents = convert_to_md(attachment, tmpdir)
+  contents = convert_to_md(attachment, tmpdir, filename)
 except Exception as err:
   canvaslms.cli.warn(f"could not convert attachment {filename}: {err}")
   contents = f"[Could not convert attachment: {err}]"
@@ -2990,8 +3197,8 @@ graded, cached submission once held instead of [[File]] objects
 (\cref{SubmissionEditAttachments}, issue~\#503)---the handler raised the same
 [[AttributeError]] again, so the traceback ended on the handler's error
 instead of the one that actually stopped the conversion.
-So the loop above reads the name once, before converting, into [[filename]],
-which the handler and the section title then share.
+So the loop above gets the names before converting anything, in
+[[filename]], which the handler and the section title then share.
 An attachment without a name fails right there, once, with its own error---the
 propagation that [[TestAttachmentErrorsAreNotSwallowed]] demands of a broken
 object---and the handler only ever sees conversion errors, naming the file by
@@ -3022,7 +3229,7 @@ class TestConversionHandlerDoesNotRaiseAgain:
         """The escaping error is the original one, not a second one."""
         monkeypatch.setattr(
             "canvaslms.cli.submissions.convert_to_md",
-            lambda attachment, tmpdir: str(tmpdir / attachment.filename))
+            lambda attachment, tmpdir, filename: str(tmpdir / attachment.filename))
 
         with pytest.raises(AttributeError, match="filename") as excinfo:
             format_submission(self.make_submission(), tmpdir=tmp_path)
@@ -3051,7 +3258,7 @@ class TestAttachmentConversionFailures:
 
     def convert_all_but_the_first(self, monkeypatch):
         """Make conversion fail for broken.bin and succeed otherwise."""
-        def convert_to_md(attachment, tmpdir):
+        def convert_to_md(attachment, tmpdir, filename):
             if attachment.filename == "broken.bin":
                 raise AttributeError("content-type")
             return "essay contents"
@@ -3093,7 +3300,7 @@ if a student submits version N+1, we already have the attachments from versions
 N, N-1, \ldots cached locally, so we only need to download version N+1.
 
 <<download [[attachment]] to [[outfile]] in [[tmpdir]]>>=
-outfile = tmpdir / attachment.filename
+outfile = tmpdir / (filename or attachment.filename)
 
 if not attachment_cache.restore_cached_attachment(attachment.id, outfile):
   # Download and cache for future use
@@ -3661,8 +3868,8 @@ def test_view_submission_hands_the_viewer_on(self, tmp_path):
     submission = self.make_submission()
     submission.user = make_user(login_id="ada")
     args = self.view_args("-o", str(tmp_path))
-    view_submission(submission, args, tmp_path, None, StandInViewer())
     directory = tmp_path / "ada" / "C1" / "A1"
+    view_submission(submission, args, directory, None, StandInViewer())
     assert "# FeedbackFruits submission" \
         in (directory / "metadata.md").read_text()
     assert (directory / "lab.py").is_file()
@@ -4450,18 +4657,19 @@ since the diff itself will be wrapped in a code block later.
 Removing the markers prevents nested code blocks and ensures clean line-by-line
 comparison.
 
-The file name is the key of the result, and the handler needs it too, so we
-read it once, before converting, as [[format_submission]] does.
+The file name (\cref{sec:attachment-filenames}) is the key of the result, and
+the handler needs it too, so we get it before converting, as
+[[format_submission]] does.
 The handler then only ever sees conversion errors, which cost one file a
 placeholder text.
 An attachment whose name cannot be read fails at that read, with its own
 error: the handler used to read the name a second time and raise again,
 hiding the original error (issue~\#524).
 <<process each attachment>>=
-for attachment in submission_attachments:
-  filename = attachment.filename
+for attachment, filename in zip(submission_attachments,
+                                attachment_filenames(submission_attachments)):
   try:
-    attachment_content = convert_to_md(attachment, tmpdir)
+    attachment_content = convert_to_md(attachment, tmpdir, filename)
     lines = attachment_content.split('\n')
     if len(lines) > 2  and lines[0].startswith('```') \
                        and lines[-1].endswith('```'):
@@ -4493,7 +4701,7 @@ class TestDiffAttachmentErrorsAreNotSwallowed:
         """A nameless file fails once, not again in the handler."""
         monkeypatch.setattr(
             "canvaslms.cli.submissions.convert_to_md",
-            lambda attachment, tmpdir: "contents")
+            lambda attachment, tmpdir, filename: "contents")
 
         class BrokenAttachment:
             """An attachment whose file name cannot be read."""
@@ -4511,7 +4719,7 @@ class TestDiffAttachmentErrorsAreNotSwallowed:
 
     def test_failed_conversion_costs_one_file(self, monkeypatch, tmp_path):
         """An unconvertible file gets a placeholder; the others remain."""
-        def convert(attachment, tmpdir):
+        def convert(attachment, tmpdir, filename):
             if attachment.filename == "broken.pdf":
                 raise RuntimeError("pandoc failed")
             return "print(1)"
@@ -6733,9 +6941,11 @@ def grade_interactively(submission_list, args, fbf_viewer=None):
   console = rich.console.Console()
   <<create [[tmpdir]]>>
   try:
-    for submission in submission_list:
+    for submission, subdir in zip(
+        submission_list,
+        submission_subdirs(submission_list, args.sort_order)):
       <<make sure [[submission]] holds Canvas's current assessment>>
-      view_submission(submission, args, tmpdir, console, fbf_viewer)
+      view_submission(submission, args, tmpdir/subdir, console, fbf_viewer)
       grading = ask_for_grading(submission)
       if grading:
         grade_submission(submission, *grading)
