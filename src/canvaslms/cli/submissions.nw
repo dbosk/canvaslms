@@ -12,14 +12,15 @@ The [[submissions view]] subcommand displays detailed information about
 individual submissions, including attachments, comments, and submission history.
 
 The [[submissions grade]] subcommand allows grading of submissions, either 
-by setting grades, comments and rubric assessments programmatically or by
-opening the Canvas SpeedGrader interface.
+by setting grades, comments (with files attached) and rubric assessments
+programmatically or by opening the Canvas SpeedGrader interface.
 
 We outline the module:
 <<[[submissions.py]]>>=
 import canvasapi.exceptions
 import canvasapi.file
 import canvasapi.submission
+import canvasapi.upload
 
 import canvaslms.cli
 import canvaslms.cli.assignments as assignments
@@ -94,8 +95,10 @@ from canvasapi.user import User
 
 import canvasapi
 import json
+import re
 import responses
 import sys
+from urllib.parse import parse_qs
 
 import canvaslms.cli
 
@@ -1396,6 +1399,11 @@ def add_grading_options(parser):
     help="The grade to set for the submissions, '' removes the grade")
   grade_options.add_argument("-m", "--message",
     help="A comment to the student")
+  grade_options.add_argument("--attach", action="append", metavar="FILE",
+    help="Attach FILE to the comment. Can be repeated. All the selected "
+         "students get the same files. Without -m, Canvas writes the text "
+         "of the comment. If a file cannot be uploaded, nothing is sent to "
+         "any student.")
   grade_options.add_argument("-R", "--rubric", action="append", nargs="+",
     metavar=("CRITERION VALUE", "COMMENT"),
     help="Assess a rubric criterion: CRITERION matches the criterion's "
@@ -4023,7 +4031,7 @@ def test_the_viewer_is_closed_and_told_to_refresh(self, fbf_with_view,
         submissions_view_command({}, None, args)
     viewer, = sys.modules["fbf.view"].VIEWERS
     assert viewer.refresh and viewer.closed
-    vars(args).update(grade=None, message=None, rubric=None,
+    vars(args).update(grade=None, message=None, attach=None, rubric=None,
                       rubric_file=None, interactive=True)
     submission.assignment = make_assignment(
         rubric=None, grading_type="points", points_possible=10)
@@ -4083,7 +4091,7 @@ def test_grade_i_shows_the_work(self, fbf_with_view, monkeypatch, tmp_path):
                         lambda text, suffix: "no front matter")
     monkeypatch.setattr("builtins.input", lambda prompt: "s")
     args = self.view_args("-o", str(tmp_path))
-    vars(args).update(grade=None, message=None, rubric=None,
+    vars(args).update(grade=None, message=None, attach=None, rubric=None,
                       rubric_file=None, interactive=True)
     submissions_grade_command({}, None, args)
     assert "# FeedbackFruits grade" \
@@ -6000,6 +6008,8 @@ grades and will convert accordingly.
 An empty grade removes the one there is.
 \item [[-m]] or [[--message]], which sets a comment.
 \end{itemize}
+A comment can carry files, which [[--attach]] adds; how they get there is the
+subject of \cref{sec:grade-attach}.
 Assignments graded with a rubric need more than that, so there are also
 [[-R]]/[[--rubric]] and [[--rubric-file]], which set the rubric assessment one
 criterion at a time.
@@ -6028,6 +6038,7 @@ if args.message:
   results["comment"] = {"text_comment": args.message}
 <<resolve the rubric options for every assignment>>
 <<refuse a grade that Canvas would not understand>>
+canvaslms.cli.utils.require_local_files(args.attach or [])
 @
 
 The two tests above differ on purpose.
@@ -6046,14 +6057,15 @@ an error message, not a browser window for each student.
 <<grade the submissions>>=
 if args.interactive:
   <<grade the submissions interactively>>
-elif (args.grade is None and args.message is None
+elif (args.grade is None and args.message is None and not args.attach
       and not args.rubric and not args.rubric_file):
   for submission in submission_list:
     <<open [[submission]] in SpeedGrader>>
-elif not results and not rubric_updates:
+elif not results and not rubric_updates and not args.attach:
   canvaslms.cli.err(1, "Nothing to set: the comment or the rubric "
                        "assessment given is empty")
 else:
+  file_ids = upload_comment_files(submission_list, args.attach or [])
   <<grade [[submission_list]] with [[results]] and [[rubric_updates]]>>
 @
 
@@ -6069,11 +6081,12 @@ def grade_submission(submission, results, rubric_update=None):
 
   `results` holds keyword arguments for `Submission.edit` (grade, comment);
   `rubric_update` maps criterion IDs to the fields to change.
-  Returns whether Canvas set the grade that was asked for, if any, and warns
-  if it did not.
+  Returns whether Canvas set the grade and attached the files that were asked
+  for, if any, and warns if it did not.
   """
   <<log the grading of [[submission]]>>
   <<grade submission with error handling>>
+  <<set [[files_attached]] to whether the comment has its files>>
   <<return whether Canvas set the grade asked for>>
 @
 
@@ -6129,7 +6142,10 @@ if "submission" in results:
   logger.info(f"  Setting grade to: "
               f"{results['submission']['posted_grade']}")
 if "comment" in results:
-  logger.info(f"  Adding comment: {results['comment']['text_comment']}")
+  logger.info(f"  Adding comment: "
+              f"{results['comment'].get('text_comment', '')}")
+  logger.info(f"  Files attached to it: "
+              f"{len(results['comment'].get('file_ids', []))}")
 for criterion_id, update in (rubric_update or {}).items():
   criterion = get_criterion(criterion_id, submission.assignment.rubric)
   logger.info(f"  Assessing {criterion['description']}: {update}")
@@ -6150,7 +6166,7 @@ try:
   <<set the rubric assessment of [[submission]]>>
   <<remember the grade of [[submission]] as [[before]]>>
   if results:
-    submission.edit(**results)
+    written = submission.edit(**results)
 except canvasapi.exceptions.Forbidden as err:
   canvaslms.cli.err(1,
     f"Permission denied when grading {submission.assignment.name} "
@@ -6338,14 +6354,14 @@ On a cached submission that may fetch it anew, which is worth it in this rare
 case and only there, so we do not do it for every grade we set.
 <<return whether Canvas set the grade asked for>>=
 if "submission" not in results:
-  return True
+  return files_attached
 canvaslms.cli.utils.ensure_submission_attrs(submission)
 asked = results["submission"]["posted_grade"]
 answer = submission.entered_grade
 if asked and answer in (None, ""):
   answer = submission.grade
 if is_grade_set(asked, answer, submission.assignment):
-  return True
+  return files_attached
 
 canvaslms.cli.warn(
   f"{submission.assignment.name}: Canvas did not set the grade '{asked}' for "
@@ -6363,13 +6379,17 @@ in the same assignment, and every attempt costs a student the grade they had.
 So we leave the rest of that assignment alone, carry on with the other
 assignments, and end by saying what was not done, with an exit status that
 tells a script so.
+The same goes for a comment that lost its files (\cref{sec:grade-attach}):
+the next student would get one without them, too.
 <<grade [[submission_list]] with [[results]] and [[rubric_updates]]>>=
 left_alone = {}
 for submission in submission_list:
   assignment = submission.assignment
   if assignment.id in left_alone:
     left_alone[assignment.id].append(submission)
-  elif not grade_submission(submission, results,
+  elif not grade_submission(submission,
+                            add_comment_files(results,
+                                              file_ids[assignment.id]),
                             rubric_updates.get(assignment.id)):
     left_alone[assignment.id] = []
 
@@ -6378,7 +6398,7 @@ for submissions in left_alone.values():
     canvaslms.cli.warn(
       f"{submissions[0].assignment.name}: did not grade "
       + ", ".join(str(submission.user) for submission in submissions)
-      + ", since Canvas did not take the grade")
+      + ", since Canvas did not take everything for the student before")
 if left_alone:
   canvaslms.cli.err(1, "Not all submissions were graded")
 @
@@ -6564,6 +6584,380 @@ def test_impossible_grade_is_not_sent(self, monkeypatch, caplog):
 
     assert not any(submission.edit.called for submission in submissions)
     assert "complete" in caplog.text
+@
+
+
+\subsection{Attaching files to the comment}\label{sec:grade-attach}
+
+Some feedback is a file: an annotated copy of the work, or a challenge
+generated for one student.
+[[--attach]] sends it with the comment:
+\begin{minted}{text}
+canvaslms submissions grade -c DD2520 -a Lab1 -u "^alice$" \
+  -m 'Here is your challenge' --attach challenge.json
+\end{minted}
+The option can be repeated, and the student gets one comment with the text and
+all the files.
+Everyone selected gets the same files, so personal files take one command per
+student.
+Scripts look for the option in the output of [[submissions grade --help]], so
+its name should not change.
+
+[[canvasapi]] has a method for this, [[Submission.upload_comment]], but it
+posts the file at once, in a comment of its own.
+Two files and a text would become three comments, and a failure on the way
+would leave the student with some of them.
+Canvas itself separates the two steps: a file is first uploaded, which nobody
+is told about, and a comment then names the files it has by their IDs, in
+[[file_ids]].
+We therefore use only the uploading half of [[canvasapi]] and let the comment
+go out as before, with the IDs added.
+
+\paragraph{Uploading everything first.}
+An upload can fail: the file is empty, which Canvas refuses, or the network is
+down.
+If that happened to the tenth student, nine would have their comment, and
+running the command again would send it to them twice.
+So we upload the files for all submissions before we write to any of them, and
+a failed upload ends the program with nothing sent.
+
+That does not take one upload per student.
+Canvas keeps the files on the assignment, not on the
+submission\footnote{%
+  The method [[attachments]] in [[app/models/submission_comment.rb]] of
+  \url{https://github.com/instructure/canvas-lms}, read in December 2026.
+}, and when we uploaded the same file for two students in the sandbox, both
+uploads got the same ID.
+One upload per assignment is thus enough, whether the class has two students or
+two hundred.
+The upload is addressed to one of the students all the same, since Canvas has
+no other address for it.
+<<functions>>=
+def upload_comment_files(submissions, paths):
+  """Upload `paths` for use in comments on `submissions`.
+
+  Returns the IDs of the files as a list for each assignment ID.  No comment
+  is posted.  Exits with an error if any of the uploads fails.
+  """
+  file_ids = {}
+  for submission in submissions:
+    assignment = submission.assignment
+    if assignment.id not in file_ids:
+      file_ids[assignment.id] = [upload_comment_file(submission, path)
+                                 for path in paths]
+  return file_ids
+
+def upload_comment_file(submission, path):
+  """Upload `path` for a comment on `submission` and return the file's ID"""
+  assignment = submission.assignment
+  logger.info(f"Uploading {path} to {assignment.name}")
+  try:
+    return canvaslms.cli.utils.uploaded_file(canvasapi.upload.Uploader(
+      assignment._requester,
+      f"courses/{assignment.course_id}/assignments/{assignment.id}"
+      f"/submissions/{submission.user_id}/comments/files",
+      path).start())["id"]
+  except Exception as error:
+    canvaslms.cli.err(1, f"Could not upload {path} to {assignment.name}, so "
+                         f"nothing was sent to any student: {error}")
+@
+
+We catch every [[Exception]] here, unlike when we write a grade.
+A refusal comes as an exception from [[canvasapi]], but the file goes to a
+storage server whose answers [[canvasapi]] does not expect to be anything but
+JSON, and the reader of the message needs the same assurance in all cases:
+nothing was sent.
+
+The options are the same for all submissions, but the IDs differ between the
+assignments, so they are added to a copy of [[results]].
+Without [[-m]] there is no text to go with the files.
+Canvas then writes \enquote{Please see attached files.} itself, in our sandbox
+at least, and we leave it at that.
+<<functions>>=
+def add_comment_files(results, file_ids):
+  """Return `results` with a comment that has the files `file_ids`, if any"""
+  if not file_ids:
+    return results
+  return {**results,
+          "comment": {**results.get("comment", {}), "file_ids": file_ids}}
+@
+
+\paragraph{Checking that the files arrived.}
+As with the grades (\cref{sec:grade-not-understood}), success from Canvas does
+not mean that it did what we asked.
+When we named a file that had been uploaded to another assignment, Canvas
+posted the comment without the file and reported no error.
+We never do that, but the student would be told of a file that is not there,
+so we look at the answer.
+It has all the comments on the submission, and ours is the one with the
+highest ID, unless someone else commented in the same moment; then the worst
+that happens is a warning too many.
+
+We read the answer from what [[submission.edit]] returned, [[written]], and not
+from [[submission]].
+The two hold the same data, but [[submission]] may be a cached submission,
+which fetches itself again when it is old and somebody reads its comments
+(\cref{sec:lazy-submission-class}).
+That would cost a request per student, and if it failed we would stop halfway
+through the class, although the comment had arrived.
+<<functions>>=
+def has_comment_files(submission, file_ids):
+  """Tell whether the newest comment on `submission` has all of `file_ids`"""
+  newest = max(submission.submission_comments or [],
+               key=lambda comment: comment["id"], default={})
+  return set(file_ids) <= {attachment["id"] for attachment
+                           in newest.get("attachments") or []}
+<<set [[files_attached]] to whether the comment has its files>>=
+files_attached = True
+if results.get("comment", {}).get("file_ids"):
+  files_attached = has_comment_files(
+    canvaslms.cli.utils.ensure_submission_attrs(written),
+    results["comment"]["file_ids"])
+  if not files_attached:
+    canvaslms.cli.warn(
+      f"{submission.assignment.name}: Canvas sent the comment to "
+      f"{submission.user} but left out files; the text was sent, so do not "
+      f"send it again")
+@
+
+\paragraph{Verifying it.}
+The interesting parts are in what we send, and in what order, so the tests run
+the real [[canvasapi]] and answer its requests as Canvas answered ours in the
+sandbox.
+The stand-in keeps a file on the assignment it was uploaded to and attaches it
+to comments there only.
+It leaves a file named [[lost.txt]] out of every comment, the storage does not
+confirm one named [[refused.txt]], and a test can name assignments that take
+no files at all.
+<<test functions>>=
+class CanvasWithCommentFiles:
+    """Answers uploads, comments and grades; remembers what was posted"""
+
+    def __init__(self):
+        self.files = {}
+        self.uploaded = []
+        self.comments = []
+        self.refusing_assignments = []
+        submission = (re.escape(f"{API}/courses/1/assignments/")
+                      + r"(\d+)/submissions/(\d+)")
+        for method, url, answer in [
+                ("POST", submission + "/comments/files$", self.prepare),
+                ("POST", re.escape(f"{URL}/store/") + r"(\d+)$", self.store),
+                ("PUT", submission + "$", self.post)]:
+            responses.add_callback(method, re.compile(url),
+                                   self.answer_with(answer, url))
+
+    def answer_with(self, answer, url):
+        """Return a callback that calls `answer` with the IDs in the URL"""
+        def callback(request):
+            ids = [int(part) for part in re.match(url, request.url).groups()]
+            if ids[0] in self.refusing_assignments:
+                return 400, {}, json.dumps({"error": "Empty file uploaded"})
+            return 200, {}, json.dumps(answer(request, *ids))
+        return callback
+
+    def prepare(self, request, assignment_id, user_id):
+        """Canvas says where to send the file"""
+        name, = parse_qs(request.body)["name"]
+        file_id = 100 + len(self.files)
+        self.files[file_id] = (assignment_id, name)
+        return {"upload_url": f"{URL}/store/{file_id}",
+                "upload_params": {"key": "SYNTHETIC"}}
+
+    def store(self, request, file_id):
+        """The file storage takes the file"""
+        assignment_id, name = self.files[file_id]
+        if name == "refused.txt":
+            return {"message": "storage is full"}
+        assert f"This is {name}".encode() in request.body
+        self.uploaded.append((assignment_id, name))
+        return {"id": file_id, "display_name": name, "url": f"{URL}/f"}
+
+    def post(self, request, assignment_id, user_id):
+        """Canvas posts the comment, with the files it finds"""
+        sent = parse_qs(request.body)
+        attached = {file_id: self.files[file_id][1] for file_id
+                    in map(int, sent.get("comment[file_ids][]", []))
+                    if self.files[file_id][0] == assignment_id
+                    and self.files[file_id][1] != "lost.txt"}
+        text = sent.get("comment[text_comment]", [None])[0]
+        grade = sent.get("submission[posted_grade]", [None])[0]
+        self.comments.append((assignment_id, user_id, text, grade,
+                              list(attached.values())))
+        return {
+            "id": 1, "user_id": user_id, "assignment_id": assignment_id,
+            "grade": grade, "entered_grade": grade,
+            "submission_comments": [
+                {"id": 8, "comment": text, "attachments": [
+                    {"id": file_id, "display_name": name}
+                    for file_id, name in attached.items()]},
+                {"id": 7, "comment": "An older one"}]}
+@
+
+The command gets two students in each of the assignments that a test asks for.
+<<test functions>>=
+class TestAttachingFiles:
+    """Files are uploaded first, then posted with the comment"""
+
+    @pytest.fixture
+    def canvas(self):
+        with responses.mock:
+            yield CanvasWithCommentFiles()
+
+    @pytest.fixture
+    def grade(self, monkeypatch, tmp_path):
+        """Return a function that grades and returns the exit status"""
+        monkeypatch.chdir(tmp_path)
+        for name in ("a.txt", "b.txt", "lost.txt", "refused.txt"):
+            (tmp_path / name).write_text(f"This is {name}")
+        requester = canvasapi.Canvas(URL, "token")._Canvas__requester
+
+        def run(*options, assignment_ids=(2,), wrap=lambda each: each):
+            submissions = []
+            for assignment_id in assignment_ids:
+                assignment = Assignment(requester, {
+                    "id": assignment_id, "name": f"Lab {assignment_id}",
+                    "course_id": 1, "grading_type": "letter_grade",
+                    "points_possible": 1})
+                assignment.course = make_course()
+                for user_id in (5, 6):
+                    submission = Submission(requester, {
+                        "id": 1, "user_id": user_id, "course_id": 1,
+                        "assignment_id": assignment_id})
+                    submission.assignment = assignment
+                    submission.user = make_user(user_id, f"Student {user_id}")
+                    submissions.append(wrap(submission))
+            monkeypatch.setattr(
+                "canvaslms.cli.submissions.process_submission_options",
+                lambda canvas, args: submissions)
+            parser = argparse.ArgumentParser()
+            add_grading_options(parser)
+            try:
+                submissions_grade_command({}, None,
+                                          parser.parse_args(options))
+            except SystemExit as stop:
+                return stop.code
+            return 0
+        return run
+
+    <<attaching files test methods>>
+@
+
+First what should come out: one comment for each student, with everything in
+it, and one upload of each file for each assignment.
+<<attaching files test methods>>=
+def test_one_comment_with_text_grade_and_files(self, canvas, grade, caplog):
+    assert grade("-m", "See files", "-g", "A", "--attach", "a.txt",
+                 "--attach", "b.txt") == 0
+
+    assert canvas.comments == [
+        (2, user_id, "See files", "A", ["a.txt", "b.txt"])
+        for user_id in (5, 6)]
+    assert canvas.uploaded == [(2, "a.txt"), (2, "b.txt")]
+    assert not caplog.records
+
+@pytest.mark.parametrize("options", [[], ["-m", ""]])
+def test_files_need_no_text(self, canvas, grade, options):
+    """No text is sent, and SpeedGrader is not opened"""
+    assert grade("--attach", "a.txt", *options) == 0
+    assert canvas.comments == [(2, 5, None, None, ["a.txt"]),
+                               (2, 6, None, None, ["a.txt"])]
+
+def test_every_assignment_gets_its_own_upload(self, canvas, grade):
+    """Canvas would leave out a file uploaded to another assignment"""
+    assert grade("-m", "Hi", "--attach", "a.txt", assignment_ids=(2, 3)) == 0
+    assert canvas.uploaded == [(2, "a.txt"), (3, "a.txt")]
+    assert [comment[-1] for comment in canvas.comments] == [["a.txt"]] * 4
+@
+
+Then what happens when something is wrong.
+A file that cannot be uploaded, whatever the reason and wherever in the order
+it comes, means that no student gets anything.
+<<attaching files test methods>>=
+def test_unconfirmed_upload_posts_nothing(self, canvas, grade, caplog):
+    assert grade("-m", "Hi", "--attach", "a.txt", "--attach",
+                 "refused.txt") == 1
+    assert canvas.uploaded == [(2, "a.txt")]
+    assert canvas.comments == []
+    assert "refused.txt to Lab 2" in caplog.text
+    assert "nothing was sent" in caplog.text
+    assert "storage is full" in caplog.text
+
+def test_refused_upload_to_the_second_assignment(self, canvas, grade, caplog):
+    """The students in the first assignment get nothing either"""
+    canvas.refusing_assignments = [3]
+    assert grade("-m", "Hi", "--attach", "a.txt", assignment_ids=(2, 3)) == 1
+    assert canvas.uploaded == [(2, "a.txt")]
+    assert canvas.comments == []
+    assert "Empty file uploaded" in caplog.text
+
+def test_missing_file_uploads_nothing(self, canvas, grade, caplog):
+    assert grade("-m", "Hi", "--attach", "a.txt", "--attach", "c.txt") == 1
+    assert len(responses.calls) == 0
+    assert "No such file: c.txt" in caplog.text
+@
+
+Finally the file that Canvas leaves out: the first student gets a comment
+without it, the second is spared, and the exit status tells.
+A grade in the same request makes no difference.
+<<attaching files test methods>>=
+@pytest.mark.parametrize("options", [[], ["-g", "A"]])
+def test_file_left_out_by_canvas(self, canvas, grade, caplog, options):
+    assert grade("-m", "Hi", "--attach", "a.txt", "--attach", "lost.txt",
+                 *options) == 1
+    assert [comment[1] for comment in canvas.comments] == [5]
+    assert "sent the comment to Student 5" in caplog.text
+    assert "but left out files" in caplog.text
+    assert "did not grade Student 6" in caplog.text
+@
+
+The submissions usually come from the cache, and a cached submission that has
+grown old asks Canvas again as soon as its comments are read.
+The check must not do that: Canvas has just answered.
+<<attaching files test methods>>=
+def test_an_old_cached_submission_is_not_fetched_again(self, canvas, grade):
+    from datetime import datetime, timedelta
+    from canvaslms.hacks.canvasapi import LazySubmission
+
+    def fetch_again(*args, **kwargs):
+        raise AssertionError("fetched the submission again")
+
+    def cached_long_ago(submission):
+        lazy = LazySubmission(submission, submission.assignment, set(),
+                              fetch_again)
+        object.__setattr__(lazy, "_last_refresh",
+                           datetime.now() - timedelta(days=1))
+        return lazy
+
+    assert grade("-m", "Hi", "--attach", "a.txt", wrap=cached_long_ago) == 0
+    assert [comment[1] for comment in canvas.comments] == [5, 6]
+@
+
+The command has an alias, and the options have to get all the way from the
+command line, so we also run both through [[main]].
+<<test functions>>=
+@pytest.mark.parametrize("command", [["submissions", "grade"], ["grade"]])
+@responses.activate
+def test_attaching_a_file_from_the_command_line(run_cli, tmp_path, command):
+    responses.get(f"{API}/courses",
+                  json=[{"id": 1, "name": "Course", "course_code": "C1"}])
+    responses.get(f"{API}/courses/1/assignments",
+                  json=[{"id": 2, "name": "Lab", "course_id": 1,
+                         "published": True}])
+    responses.get(f"{API}/courses/1/search_users",
+                  json=[{"id": 5, "name": "Anna Andersson", "login_id": "anna",
+                         "enrollments": [{"type": "StudentEnrollment"}]}])
+    responses.get(f"{API}/courses/1/students/submissions",
+                  json=[{"id": 9, "user_id": 5, "assignment_id": 2,
+                         "grade": None, "workflow_state": "unsubmitted"}])
+    canvas = CanvasWithCommentFiles()
+    path = tmp_path / "a.txt"
+    path.write_text("This is a.txt")
+
+    run_cli(*command, "-c", "C1", "-a", "Lab", "-u", "^anna$",
+            "-m", "Hi", "--attach", str(path))
+
+    assert canvas.comments == [(2, 5, "Hi", None, ["a.txt"])]
 @
 
 
@@ -7404,8 +7798,9 @@ class TestGradeWithRubric:
         monkeypatch.setattr(
             "canvaslms.cli.submissions.webbrowser.open",
             Mock(side_effect=AssertionError("SpeedGrader opened")))
-        args = argparse.Namespace(grade=None, message=None, rubric=None,
-                                  rubric_file=None, interactive=False)
+        args = argparse.Namespace(grade=None, message=None, attach=None,
+                                  rubric=None, rubric_file=None,
+                                  interactive=False)
         for name, value in options.items():
             setattr(args, name, value)
         submissions_grade_command(None, None, args)
@@ -7585,9 +7980,10 @@ the grading file, reading it back, and the editing session in between.
 Interactive grading replaces the option values with the editor, so combining
 it with them has no sensible meaning; we refuse rather than guess.
 <<grade the submissions interactively>>=
-if results or rubric_updates:
-  canvaslms.cli.err(1, "-i cannot be combined with -g, -m, -R or "
-                       "--rubric-file: the editor sets those")
+if results or rubric_updates or args.attach:
+  canvaslms.cli.err(1, "-i cannot be combined with -g, -m, --attach, -R or "
+                       "--rubric-file: the comment and the rest come from "
+                       "the editor")
 fbf_viewer = make_fbf_viewer(config, canvas, args)
 try:
   grade_interactively(submission_list, args, fbf_viewer)
@@ -8165,8 +8561,10 @@ class TestAskForGrading:
         monkeypatch.setattr(
             "canvaslms.cli.submissions.process_submission_options",
             lambda canvas, args: [])
-        args = argparse.Namespace(grade="P", message=None, rubric=None,
-                                  rubric_file=None, interactive=True)
-        with pytest.raises(SystemExit):
-            submissions_grade_command(None, None, args)
+        for options in (["-g", "P"], ["--attach", __file__]):
+            parser = argparse.ArgumentParser()
+            add_grading_options(parser)
+            with pytest.raises(SystemExit):
+                submissions_grade_command(
+                    None, None, parser.parse_args(["-i", *options]))
 @
