@@ -759,7 +759,8 @@ edit_parser = assignments_subp.add_parser("edit",
       "peer_reviews and automatic_peer_reviews; "
       "see https://canvas.instructure.com/doc/api/assignments.html. "
       "Like assignment_group, grading_standard is a regex naming the "
-      "grading scheme by its title or Canvas ID. "
+      "grading scheme by its title or Canvas ID; [] removes the scheme, "
+      "and without the key (or with null) it is left alone. "
       "A list of criteria under rubric creates the assignment's rubric or "
       "edits it in place; a regex attaches the rubric of the course with "
       "that title or Canvas ID, [] removes the rubric, and without the key "
@@ -1145,6 +1146,13 @@ class TestAssignmentGroupSpec:
     course = course_with_groups((31, "Labs"), (32, "Surveys"))
     assert resolve_assignment_group(course, 31) == 31
 
+  @pytest.mark.parametrize("spec", [["^Surveys$"], [], {"name": "Surveys"}])
+  def test_a_list_or_mapping_is_not_a_regex(self, spec):
+    """As a regex, the first list would match Labs too"""
+    course = course_with_groups((31, "Labs"), (32, "Exam"))
+    with pytest.raises(ValueError, match="assignment_group: expected a regex"):
+      resolve_assignment_group(course, spec)
+
   def test_no_match_is_an_error(self):
     course = course_with_groups((31, "Labs"))
     with pytest.raises(ValueError, match="no assignment group matches"):
@@ -1399,13 +1407,27 @@ is written and the same exception for equally named schemes.
 The key is the API's field without its [[_id]], as [[assignment_group]] is,
 so the Assignments API documentation still says what it means.
 
-As for the other grading settings, an empty key leaves the scheme alone.
-Canvas has a way back to its default scheme, an empty
-[[grading_standard_id]] (sandbox, October 2026), but the default has no title
-to name, so an export of an assignment that uses it has nothing to write,
-and pushing that export must not change the scheme of another assignment.
-A file therefore cannot switch an assignment back to the default scheme;
-that takes the web interface.
+An empty key, [[null]] or [['']], leaves the scheme alone.
+An export must be able to say \enquote{nothing to tell}: it writes [[null]]
+for an assignment without a scheme of its own, since the default has no title
+to name, but also, with a warning, when it cannot find the title of the one
+there is.
+If [[null]] removed the scheme, pushing the second kind of file would remove a
+scheme that nobody meant to touch.
+
+A scheme can still be unwanted, for instance on a lab that was once graded
+with letters and now with points (issue~\#694).
+An empty list removes it,
+\begin{verbatim}
+grading_standard: []
+\end{verbatim}
+as [[rubric: []]] and [[modules: []]] remove what they name.
+No export writes that, so it is only there if someone meant it.
+For Canvas, the removal is an empty [[grading_standard_id]]: it took the
+scheme from assignments graded with points and with letters alike, and did
+nothing to a new assignment (sandbox, December 2026).
+What is left is Canvas's default scheme, which matters only if the assignment
+is graded with letters.
 
 We list the schemes with [[get_grading_standards]], which gives those the
 course itself defines.
@@ -1440,14 +1462,18 @@ def course_grading_standards(course):
                      f"standards: {e}")
 
 def resolve_grading_standard(course, spec, current=None):
-  """Return the ID of the one grading standard of `course` matching `spec`.
+  """Return the `grading_standard_id` that `spec` asks for.
 
-  `spec` is a regex matched against the standards' titles and IDs, or an
-  integer ID. `current` is the ID of the standard in use now, kept when
-  `spec` matches several standards including it.
+  That is the ID of the one grading standard of `course` matching `spec`, a
+  regex matched against the standards' titles and IDs, or an integer ID. An
+  empty list asks for no standard, which Canvas takes as ''. `current` is the
+  ID of the standard in use now, kept when `spec` matches several standards
+  including it.
   Raises ValueError when no standard or several standards match, when the
   regex is invalid, or when the standards cannot be listed.
   """
+  if spec == []:
+    return ''
   return canvaslms.cli.content.resolve_named_item(
       course_grading_standards(course), spec, 'grading_standard',
       'grading standard', current, name_attr='title')
@@ -1474,9 +1500,10 @@ def grading_standard_spec(course, standard_id):
 Let's verify both directions on real [[GradingStandard]] objects, through a
 title with the slashes and parentheses that scheme titles tend to have.
 The course is a [[MagicMock]], as for the groups, only to hand them over.
-One test makes sure that an assignment without a scheme, which is most
-of them, costs no request; the last that a refused listing fails a write
-before it starts but only costs an export its spec.
+Most assignments have no scheme, so one test makes sure that exporting them
+costs no request; removing a scheme needs none either.
+The last test makes sure that a refused listing fails a write before it starts
+but only costs an export its spec.
 <<test functions>>=
 def course_with_standards(*standards):
   """A course whose grading standards are `standards`, (id, title) pairs."""
@@ -1520,6 +1547,16 @@ class TestGradingStandardSpec:
     assert grading_standard_spec(course, None) is None
     course.get_grading_standards.assert_not_called()
     assert caplog.records == []
+
+  def test_empty_list_removes_the_standard_and_costs_no_request(self):
+    course = course_with_standards((101, "P/F"))
+    assert resolve_grading_standard(course, [], current=101) == ''
+    course.get_grading_standards.assert_not_called()
+
+  def test_a_list_with_a_regex_in_it_is_an_error(self):
+    course = course_with_standards((101, "P/F"), (102, "P/F/Fx"))
+    with pytest.raises(ValueError, match="grading_standard: expected a regex"):
+      resolve_grading_standard(course, ["^A-F$"])
 
   def test_an_unlisted_standard_has_no_spec_but_a_warning(self, caplog):
     course = course_with_standards((101, "P/F"))
@@ -3188,7 +3225,7 @@ the ambiguous case; an empty spec, [[null]] or [['']], leaves the group
 alone, since an assignment cannot be in no group.
 A [[grading_standard]] spec (\cref{sec:grading-standard-spec}) is resolved
 to a [[grading_standard_id]] the same way, with the assignment's present
-scheme for the ambiguous case.
+scheme for the ambiguous case; an empty list removes the scheme.
 A spec that names no group, or several, raises [[ValueError]], as an
 unparseable date does, and each caller turns that into a message before it
 writes anything.
@@ -3238,7 +3275,7 @@ def assignment_attributes_to_params(attributes, course=None,
   resolved against `course` to an `assignment_group_id`; `current_group`
   is the assignment's present group, kept when the spec is ambiguous.
   A `grading_standard` spec is resolved to a `grading_standard_id` in the
-  same way, with `current_standard`.
+  same way, with `current_standard`; an empty list removes the standard.
   Raises ValueError for a date or spec Canvas cannot be given.
   """
   params = {}
@@ -3409,6 +3446,17 @@ def test_file_sets_the_named_grading_standard(tmp_path):
 
   assert sent["assignment[grading_standard_id]"] == 102
   assert "assignment[grading_standard]" not in sent
+
+@pytest.mark.parametrize("written, sent_id", [
+    ("[]", {"assignment[grading_standard_id]": ""}), ("null", {})])
+def test_file_removes_the_grading_standard_only_with_a_list(
+    tmp_path, written, sent_id):
+  sent = edit_assignment_from_file(
+      tmp_path, f"regex: ^Lab$\nname: Lab\ngrading_standard: {written}\n",
+      grading_standard_id=101)
+
+  assert {key: value for key, value in sent.items()
+          if "standard" in key} == sent_id
 
 def test_file_naming_no_grading_standard_writes_nothing(tmp_path):
   with pytest.raises(SystemExit):
